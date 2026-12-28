@@ -1,0 +1,6 @@
+Package {
+    name: "order_created"
+    version: "0.3.0"
+    entry: "order_created.main"
+    deps: [Dep { name: "blood_es", source: .Path { path: "../../blood_es" } }]
+}

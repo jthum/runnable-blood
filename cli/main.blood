@@ -1,0 +1,39 @@
+namespace blood_es_cli
+
+priv const USAGE: str = "usage: blood-es <script.js>   (or pipe a script on stdin)\n"
+
+priv fn write_err(msg: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_err_bytes(msg) catch { _ => () }
+}
+
+// Runs one ES script read from a file (or stdin) and prints its completion value unless it is undefined.
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() > 1u64 || (args.len() == 1u64 && (args[0] == "-h" || args[0] == "--help")) {
+            write_err(USAGE)
+            return if args.len() > 1u64 { 2u8 } else { 0u8 }
+        }
+        let loaded: Option<str> = if args.len() == 1u64 {
+            try { std.sys.Fs.read_text(args[0])? }
+        } else {
+            try { std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()? }
+        }
+        let .Some(source) = loaded else {
+            let what = if args.len() == 1u64 { args[0].clone() } else { "stdin" }
+            write_err("blood-es: cannot read $what\n")
+            return 1u8
+        }
+        let vm = blood_es.Vm.new(blood_es.Limits.default())
+        let outcome = try { vm.eval(source)? }
+        if outcome is .Err(e) {
+            write_err("${e.message()}\n")
+            return 1u8
+        }
+        let .Ok(result) = outcome else { return 1u8 }
+        if !(result is .Undefined) {
+            std.sys.Stdio.write_out("${vm.to_str(result)}\n") catch { _ => () }
+        }
+        0u8
+    }
+}

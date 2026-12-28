@@ -1,6 +1,7 @@
 namespace blood_es
 
-pub fn order_hook_script() -> str {
+// Test fixtures: the order.created hook and a host-side order builder.
+priv fn order_hook_script() -> str {
     "import { on } from \"hooks\"\n"
         .concat("import { send } from \"mail\"\n\n")
         .concat("on(\"order.created\", (order) => {\n")
@@ -44,128 +45,6 @@ priv fn build_order(mut vm: Vm, email: str, tier: Option<str>, items_spec: Vec<(
     order
 }
 
-priv fn run_order_demo() -> str needs { std.sys.Clock } fails { EsError } {
-    let vm = Vm.new(Limits.default())
-    vm.mount("hooks", ["on"])
-    vm.mount("mail", ["send"])
-
-    let hooks: Map<str, Value> = Map.new()
-    let sent: Vec<str> = []
-
-    let _ = vm.eval_with(order_hook_script()) { mod_name, fn_name, args, mut v =>
-        if mod_name == "hooks" && fn_name == "on" {
-            hooks.insert(v.as_str(args[0])?, args[1])
-        }
-        Value.Undefined
-    }?
-
-    let cb = hooks.get_cloned_str("order.created") ?? Value.Undefined
-
-    let vip_order = build_order(mut vm, "ada@example.com", .Some("vip"), [
-        ("digital", "Blood Pocket Guide"),
-        ("physical", "Coffee Mug"),
-        ("digital", "VM Design Notes"),
-    ])?
-    let _ = vm.call_with(cb, [vip_order]) { mod_name, fn_name, args, mut v =>
-        if mod_name == "mail" && fn_name == "send" {
-            sent.push(v.to_json(args[0])?)
-        }
-        Value.Undefined
-    }?
-
-    let std_order = build_order(mut vm, "bob@example.com", .Some("standard"), [
-        ("digital", "Blood Pocket Guide"),
-    ])?
-    let _ = vm.call_with(cb, [std_order]) { mod_name, fn_name, args, mut v =>
-        if mod_name == "mail" && fn_name == "send" {
-            sent.push(v.to_json(args[0])?)
-        }
-        Value.Undefined
-    }?
-
-    let out = "sent_count=${sent.len()}\n"
-    if sent.len() > 0u64 {
-        out.push("payload=${sent[0]}\n")
-    }
-    out.push("steps=${vm.steps} mem_bytes=${vm.memory_used()}\n")
-    out
-}
-
-priv fn run_bench(iters: u64) -> str needs { std.sys.Clock } fails { EsError } {
-    let src = order_hook_script()
-
-    // 1. Cold compile + run + hook invocation
-    let t0 = std.sys.Clock.now()
-    let cold_sent: u64 = 0
-    loop (i: u64 = 0) {
-        if i >= iters { break }
-        let vm = Vm.new(Limits.default())
-        vm.mount("hooks", ["on"])
-        vm.mount("mail", ["send"])
-        let cb = Value.Undefined
-        let _ = vm.eval_with(src) { mod_name, fn_name, args, mut _v =>
-            if mod_name == "hooks" && fn_name == "on" { cb = args[1] }
-            Value.Undefined
-        }?
-        let order = build_order(mut vm, "ada@example.com", .Some("vip"), [
-            ("digital", "Blood Pocket Guide"),
-            ("physical", "Coffee Mug"),
-            ("digital", "VM Design Notes"),
-        ])?
-        let _ = vm.call_with(cb, [order]) { mod_name, fn_name, _args, mut _v =>
-            if mod_name == "mail" && fn_name == "send" { cold_sent += 1u64 }
-            Value.Undefined
-        }?
-        continue(i + 1u64)
-    }
-    let t1 = std.sys.Clock.now()
-    let cold_ns = t1 - t0
-
-    // 2. Warm hook invocation (compile once, mount once, invoke N times)
-    let vm = Vm.new(Limits { max_steps: 100000, max_memory_bytes: 65536, max_call_depth: 64, max_duration_ms: 0 })
-    vm.mount("hooks", ["on"])
-    vm.mount("mail", ["send"])
-    let cb = Value.Undefined
-    let _ = vm.eval_with(src) { mod_name, fn_name, args, mut _v =>
-        if mod_name == "hooks" && fn_name == "on" { cb = args[1] }
-        Value.Undefined
-    }?
-    let order = build_order(mut vm, "ada@example.com", .Some("vip"), [
-        ("digital", "Blood Pocket Guide"),
-        ("physical", "Coffee Mug"),
-        ("digital", "VM Design Notes"),
-    ])?
-    vm.pin(cb)
-    vm.pin(order)
-    let warm_sent: u64 = 0
-    let t2 = std.sys.Clock.now()
-    loop (i: u64 = 0) {
-        if i >= iters { break }
-        vm.reset_steps()
-        let _ = vm.call_with(cb, [order]) { mod_name, fn_name, _args, mut _v =>
-            if mod_name == "mail" && fn_name == "send" { warm_sent += 1u64 }
-            Value.Undefined
-        }?
-        continue(i + 1u64)
-    }
-    let t3 = std.sys.Clock.now()
-    let warm_ns = t3 - t2
-
-    "iters=$iters\ncold_total_ns=$cold_ns cold_sent=$cold_sent\nwarm_total_ns=$warm_ns warm_sent=$warm_sent\n"
-}
-
-pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Clock } fails { std.sys.IoError } {
-    let args = std.os.args()
-    let bench_mode = args.len() > 0u64 && args[0] == "--bench"
-    if bench_mode {
-        let report = run_bench(1000u64) catch { e => "ERROR: ${e.message()}\n" }
-        std.sys.Stdio.write_out(report)?
-    } else {
-        let report = run_order_demo() catch { e => "ERROR: ${e.message()}\n" }
-        std.sys.Stdio.write_out(report)?
-    }
-    0u8
-}
 
 // ==================== TEST SUITE ====================
 

@@ -141,9 +141,11 @@ priv fn keyword_kind(s: str) -> TokKind {
 
 priv fn Lexer.skip_ws_and_comments(mut lx: Lexer) fails { EsError } {
     let n = lx.src.len()
+    // Byte view: avoids re-checking where the owned text lives on every s.byte(i).
+    let bytes: [u8] = lx.src
     loop () {
         if lx.pos >= n { break }
-        let b = lx.src.byte(lx.pos)
+        let b = bytes[lx.pos]
         if b == 32u8 || b == 9u8 || b == 13u8 {
             lx.pos += 1u64
             continue()
@@ -153,24 +155,24 @@ priv fn Lexer.skip_ws_and_comments(mut lx: Lexer) fails { EsError } {
             lx.line += 1u32
             continue()
         }
-        if b == 47u8 && lx.pos + 1u64 < n && lx.src.byte(lx.pos + 1u64) == 47u8 {
+        if b == 47u8 && lx.pos + 1u64 < n && bytes[lx.pos + 1u64] == 47u8 {
             lx.pos += 2u64
             loop () {
-                if lx.pos >= n || lx.src.byte(lx.pos) == 10u8 { break }
+                if lx.pos >= n || bytes[lx.pos] == 10u8 { break }
                 lx.pos += 1u64
                 continue()
             }
             continue()
         }
-        if b == 47u8 && lx.pos + 1u64 < n && lx.src.byte(lx.pos + 1u64) == 42u8 {
+        if b == 47u8 && lx.pos + 1u64 < n && bytes[lx.pos + 1u64] == 42u8 {
             let start_line = lx.line
             lx.pos += 2u64
             loop () {
                 if lx.pos + 1u64 >= n {
                     fail EsError.Syntax { msg: "unterminated block comment", line: start_line }
                 }
-                if lx.src.byte(lx.pos) == 10u8 { lx.line += 1u32 }
-                if lx.src.byte(lx.pos) == 42u8 && lx.src.byte(lx.pos + 1u64) == 47u8 {
+                if bytes[lx.pos] == 10u8 { lx.line += 1u32 }
+                if bytes[lx.pos] == 42u8 && bytes[lx.pos + 1u64] == 47u8 {
                     lx.pos += 2u64
                     break
                 }
@@ -186,13 +188,15 @@ priv fn Lexer.skip_ws_and_comments(mut lx: Lexer) fails { EsError } {
 priv fn Lexer.lex_string(mut lx: Lexer, quote: u8) -> Token fails { EsError } {
     let start_line = lx.line
     let n = lx.src.len()
+    // Byte view: avoids re-checking where the owned text lives on every s.byte(i).
+    let bytes: [u8] = lx.src
     lx.pos += 1u64
     let out = ""
     loop () {
         if lx.pos >= n {
             fail EsError.Syntax { msg: "unterminated string literal", line: start_line }
         }
-        let b = lx.src.byte(lx.pos)
+        let b = bytes[lx.pos]
         if b == quote {
             lx.pos += 1u64
             break Token { kind: TokKind.Str, text: move out, num: 0.0, line: start_line }
@@ -205,7 +209,7 @@ priv fn Lexer.lex_string(mut lx: Lexer, quote: u8) -> Token fails { EsError } {
             if lx.pos >= n {
                 fail EsError.Syntax { msg: "unterminated escape sequence", line: start_line }
             }
-            let e = lx.src.byte(lx.pos)
+            let e = bytes[lx.pos]
             lx.pos += 1u64
             if e == 110u8 { out.push("\n") }
             else if e == 114u8 { out.push("\r") }
@@ -216,14 +220,14 @@ priv fn Lexer.lex_string(mut lx: Lexer, quote: u8) -> Token fails { EsError } {
             else { out.push(lx.src[(lx.pos - 1u64)..lx.pos]) }
             continue()
         }
+        // Copy the whole run up to the next quote, escape, or newline in one push.
         let s0 = lx.pos
-        lx.pos += 1u64
         loop () {
-            if lx.pos < n && !lx.src.is_char_boundary(lx.pos) {
-                lx.pos += 1u64
-                continue()
-            }
-            break
+            if lx.pos >= n { break }
+            let c = bytes[lx.pos]
+            if c == quote || c == 92u8 || c == 10u8 { break }
+            lx.pos += 1u64
+            continue()
         }
         out.push(lx.src[s0..lx.pos])
         continue()
@@ -233,18 +237,20 @@ priv fn Lexer.lex_string(mut lx: Lexer, quote: u8) -> Token fails { EsError } {
 priv fn Lexer.lex_template(mut lx: Lexer, is_cont: bool) -> Token fails { EsError } {
     let start_line = lx.line
     let n = lx.src.len()
+    // Byte view: avoids re-checking where the owned text lives on every s.byte(i).
+    let bytes: [u8] = lx.src
     let out = ""
     loop () {
         if lx.pos >= n {
             fail EsError.Syntax { msg: "unterminated template literal", line: start_line }
         }
-        let b = lx.src.byte(lx.pos)
+        let b = bytes[lx.pos]
         if b == 96u8 {
             lx.pos += 1u64
             let kind = if is_cont { TokKind.TplTail } else { TokKind.TplSimple }
             break Token { kind: kind, text: move out, num: 0.0, line: start_line }
         }
-        if b == 36u8 && lx.pos + 1u64 < n && lx.src.byte(lx.pos + 1u64) == 123u8 {
+        if b == 36u8 && lx.pos + 1u64 < n && bytes[lx.pos + 1u64] == 123u8 {
             lx.pos += 2u64
             lx.tpl_depths.push(0u32)
             let kind = if is_cont { TokKind.TplMid } else { TokKind.TplHead }
@@ -256,7 +262,7 @@ priv fn Lexer.lex_template(mut lx: Lexer, is_cont: bool) -> Token fails { EsErro
             if lx.pos >= n {
                 fail EsError.Syntax { msg: "unterminated template escape", line: start_line }
             }
-            let e = lx.src.byte(lx.pos)
+            let e = bytes[lx.pos]
             lx.pos += 1u64
             if e == 110u8 { out.push("\n") }
             else if e == 114u8 { out.push("\r") }
@@ -267,14 +273,16 @@ priv fn Lexer.lex_template(mut lx: Lexer, is_cont: bool) -> Token fails { EsErro
             else { out.push(lx.src[(lx.pos - 1u64)..lx.pos]) }
             continue()
         }
+        // Copy the whole run up to the next backtick, escape, or `${` in one push.
         let s0 = lx.pos
-        lx.pos += 1u64
         loop () {
-            if lx.pos < n && !lx.src.is_char_boundary(lx.pos) {
-                lx.pos += 1u64
-                continue()
-            }
-            break
+            if lx.pos >= n { break }
+            let c = bytes[lx.pos]
+            if c == 96u8 || c == 92u8 { break }
+            if c == 36u8 && lx.pos + 1u64 < n && bytes[lx.pos + 1u64] == 123u8 { break }
+            if c == 10u8 { lx.line += 1u32 }
+            lx.pos += 1u64
+            continue()
         }
         out.push(lx.src[s0..lx.pos])
         continue()
@@ -284,11 +292,13 @@ priv fn Lexer.lex_template(mut lx: Lexer, is_cont: bool) -> Token fails { EsErro
 pub fn Lexer.next(mut lx: Lexer) -> Token fails { EsError } {
     lx.skip_ws_and_comments()?
     let n = lx.src.len()
+    // Byte view: avoids re-checking where the owned text lives on every s.byte(i).
+    let bytes: [u8] = lx.src
     let line = lx.line
     if lx.pos >= n {
         return Token { kind: TokKind.Eof, text: "", num: 0.0, line: line }
     }
-    let b = lx.src.byte(lx.pos)
+    let b = bytes[lx.pos]
 
     if b == 34u8 || b == 39u8 {
         return lx.lex_string(b)?
@@ -300,16 +310,16 @@ pub fn Lexer.next(mut lx: Lexer) -> Token fails { EsError } {
     if is_digit(b) {
         let start = lx.pos
         loop () {
-            if lx.pos < n && is_digit(lx.src.byte(lx.pos)) {
+            if lx.pos < n && is_digit(bytes[lx.pos]) {
                 lx.pos += 1u64
                 continue()
             }
             break
         }
-        if lx.pos + 1u64 < n && lx.src.byte(lx.pos) == 46u8 && is_digit(lx.src.byte(lx.pos + 1u64)) {
+        if lx.pos + 1u64 < n && bytes[lx.pos] == 46u8 && is_digit(bytes[lx.pos + 1u64]) {
             lx.pos += 1u64
             loop () {
-                if lx.pos < n && is_digit(lx.src.byte(lx.pos)) {
+                if lx.pos < n && is_digit(bytes[lx.pos]) {
                     lx.pos += 1u64
                     continue()
                 }
@@ -326,7 +336,7 @@ pub fn Lexer.next(mut lx: Lexer) -> Token fails { EsError } {
         let start = lx.pos
         lx.pos += 1u64
         loop () {
-            if lx.pos < n && is_alnum(lx.src.byte(lx.pos)) {
+            if lx.pos < n && is_alnum(bytes[lx.pos]) {
                 lx.pos += 1u64
                 continue()
             }
@@ -362,8 +372,8 @@ pub fn Lexer.next(mut lx: Lexer) -> Token fails { EsError } {
         return Token { kind: TokKind.RBrace, text: "}", num: 0.0, line: line }
     }
 
-    let b1 = if lx.pos + 1u64 < n { lx.src.byte(lx.pos + 1u64) } else { 0u8 }
-    let b2 = if lx.pos + 2u64 < n { lx.src.byte(lx.pos + 2u64) } else { 0u8 }
+    let b1 = if lx.pos + 1u64 < n { bytes[lx.pos + 1u64] } else { 0u8 }
+    let b2 = if lx.pos + 2u64 < n { bytes[lx.pos + 2u64] } else { 0u8 }
 
     if b == 61u8 && b1 == 61u8 && b2 == 61u8 {
         lx.pos += 3u64

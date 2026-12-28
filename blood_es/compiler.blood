@@ -290,19 +290,41 @@ priv fn Compiler.resolve_var(mut c: Compiler, name: str) -> VarLoc {
     c.resolve_upval_in(fi, name)
 }
 
-priv fn Compiler.is_arrow_params(c: Compiler) -> bool {
-    if c.cur.kind == TokKind.RParen {
-        let snap = c.lx.clone_state()
-        let next = snap.next() catch { _ => return false }
-        return next.kind == TokKind.Arrow
+priv fn copy_depths(d: Vec<u32>) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let n = d.len()
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        out.push(d[i])
+        continue(i + 1u64)
     }
-    if c.cur.kind != TokKind.Ident {
+    out
+}
+
+// Looks ahead for `=>` without consuming tokens. The lexer is scanned in place and
+// then rewound, so lookahead never copies the whole source text.
+priv fn Compiler.is_arrow_params(mut c: Compiler) -> bool {
+    if c.cur.kind != TokKind.RParen && c.cur.kind != TokKind.Ident {
         return false
     }
-    let snap = c.lx.clone_state()
+    let saved_pos = c.lx.pos
+    let saved_line = c.lx.line
+    let saved_depths = copy_depths(c.lx.tpl_depths)
+    let found = c.scan_arrow_ahead()
+    c.lx.pos = saved_pos
+    c.lx.line = saved_line
+    c.lx.tpl_depths = move saved_depths
+    found
+}
+
+priv fn Compiler.scan_arrow_ahead(mut c: Compiler) -> bool {
+    if c.cur.kind == TokKind.RParen {
+        let next = c.lx.next() catch { _ => return false }
+        return next.kind == TokKind.Arrow
+    }
     let depth: u32 = 0
     loop () {
-        let t = snap.next() catch { _ => break false }
+        let t = c.lx.next() catch { _ => break false }
         if t.kind == TokKind.Eof { break false }
         if t.kind == TokKind.LParen || t.kind == TokKind.LBracket || t.kind == TokKind.LBrace {
             depth += 1u32
@@ -310,7 +332,7 @@ priv fn Compiler.is_arrow_params(c: Compiler) -> bool {
         }
         if t.kind == TokKind.RParen {
             if depth == 0u32 {
-                let arr = snap.next() catch { _ => break false }
+                let arr = c.lx.next() catch { _ => break false }
                 break arr.kind == TokKind.Arrow
             }
             depth -= 1u32
@@ -1378,7 +1400,11 @@ priv fn Compiler.parse_stmt(mut c: Compiler) fails { EsError } {
     // Expression statement
     c.parse_expr()?
     let _ = c.eat(TokKind.Semi)?
-    c.emit_u8(OP_POP)
+    if c.fns.len() == 1u64 && c.fns[0].scope_depth == 0u32 && c.check(TokKind.Eof) {
+        c.emit_u8(OP_RETURN)
+    } else {
+        c.emit_u8(OP_POP)
+    }
 }
 
 pub fn compile(source: str) -> Program fails { EsError } {

@@ -1,0 +1,244 @@
+namespace blood_es_benches
+
+// External benchmark harness for the blood_es library. Each workload prints the
+// median-friendly total nanoseconds for its iterations plus a checksum so the
+// optimizer cannot drop the work and results can be checked across builds.
+//
+//   blood-es-benches            run every workload (1,000 iterations each)
+//   blood-es-benches NAME       run one of: order, loop, objects, closures
+
+// ---------- Workload A: order.created hook (cold and warm) ----------
+
+priv fn order_hook_script() -> str {
+    "import { on } from \"hooks\"\n"
+        .concat("import { send } from \"mail\"\n\n")
+        .concat("on(\"order.created\", (order) => {\n")
+        .concat("  const tier = order.customer?.tier ?? \"standard\"\n")
+        .concat("  const digital = order.items\n")
+        .concat("    .filter(i => i.kind === \"digital\")\n")
+        .concat("    .map(i => i.name)\n\n")
+        .concat("  if (digital.length > 0 && tier === \"vip\") {\n")
+        .concat("    send({\n")
+        .concat("      to: order.customer.email,\n")
+        .concat("      subject: `Your $${digital.length} downloads are ready`,\n")
+        .concat("      body: `Items: $${digital.join(\", \")}`,\n")
+        .concat("    })\n")
+        .concat("  }\n")
+        .concat("})\n")
+}
+
+priv fn build_order(mut vm: blood_es.Vm, email: str, tier: Option<str>, items_spec: Vec<(str, str)>) -> blood_es.Value fails { blood_es.EsError } {
+    let order = vm.obj_new()?
+    if tier is .Some(t) {
+        let cust = vm.obj_new()?
+        let ev = vm.str_val(email.clone())?
+        let tv = vm.str_val(t.clone())?
+        vm.obj_set(cust, "email", ev)?
+        vm.obj_set(cust, "tier", tv)?
+        vm.obj_set(order, "customer", cust)?
+    }
+    let items = vm.arr_new()?
+    let n = items_spec.len()
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        let it = vm.obj_new()?
+        let kv = vm.str_val(items_spec[i].0.clone())?
+        let nv = vm.str_val(items_spec[i].1.clone())?
+        vm.obj_set(it, "kind", kv)?
+        vm.obj_set(it, "name", nv)?
+        vm.arr_push(items, it)?
+        continue(i + 1u64)
+    }
+    vm.obj_set(order, "items", items)?
+    order
+}
+
+priv fn bench_order(iters: u64) -> str needs { std.sys.Clock } fails { blood_es.EsError } {
+    let src = order_hook_script()
+
+    // Cold: compile + run + hook invocation on a fresh VM each iteration.
+    let t0 = std.sys.Clock.now()
+    let cold_sent: u64 = 0
+    loop (i: u64 = 0) {
+        if i >= iters { break }
+        let vm = blood_es.Vm.new(blood_es.Limits.default())
+        vm.mount("hooks", ["on"])
+        vm.mount("mail", ["send"])
+        let cb = blood_es.Value.Undefined
+        let _ = vm.eval_with(src) { mod_name, fn_name, args, mut _v =>
+            if mod_name == "hooks" && fn_name == "on" { cb = args[1] }
+            blood_es.Value.Undefined
+        }?
+        let order = build_order(mut vm, "ada@example.com", .Some("vip"), [
+            ("digital", "Blood Pocket Guide"),
+            ("physical", "Coffee Mug"),
+            ("digital", "VM Design Notes"),
+        ])?
+        let _ = vm.call_with(cb, [order]) { mod_name, fn_name, _args, mut _v =>
+            if mod_name == "mail" && fn_name == "send" { cold_sent += 1u64 }
+            blood_es.Value.Undefined
+        }?
+        continue(i + 1u64)
+    }
+    let t1 = std.sys.Clock.now()
+
+    // Warm: compile once, invoke the hook N times in one VM.
+    let vm = blood_es.Vm.new(blood_es.Limits { max_steps: 100000, max_memory_bytes: 65536, max_call_depth: 64, max_duration_ms: 0 })
+    vm.mount("hooks", ["on"])
+    vm.mount("mail", ["send"])
+    let cb = blood_es.Value.Undefined
+    let _ = vm.eval_with(src) { mod_name, fn_name, args, mut _v =>
+        if mod_name == "hooks" && fn_name == "on" { cb = args[1] }
+        blood_es.Value.Undefined
+    }?
+    let order = build_order(mut vm, "ada@example.com", .Some("vip"), [
+        ("digital", "Blood Pocket Guide"),
+        ("physical", "Coffee Mug"),
+        ("digital", "VM Design Notes"),
+    ])?
+    vm.pin(cb)
+    vm.pin(order)
+    let warm_sent: u64 = 0
+    let t2 = std.sys.Clock.now()
+    loop (i: u64 = 0) {
+        if i >= iters { break }
+        vm.reset_steps()
+        let _ = vm.call_with(cb, [order]) { mod_name, fn_name, _args, mut _v =>
+            if mod_name == "mail" && fn_name == "send" { warm_sent += 1u64 }
+            blood_es.Value.Undefined
+        }?
+        continue(i + 1u64)
+    }
+    let t3 = std.sys.Clock.now()
+
+    "order iters=$iters\ncold_total_ns=${t1 - t0} cold_sent=$cold_sent\nwarm_total_ns=${t3 - t2} warm_sent=$warm_sent\n"
+}
+
+// ---------- Script workloads B, C, D ----------
+
+priv const LOOP_SRC: str = "let sum = 0
+let primes = 0
+let i = 2
+while (i < 3000) {
+  let isPrime = true
+  let d = 2
+  while (d * d <= i) {
+    if (i % d === 0) { isPrime = false; break }
+    d += 1
+  }
+  if (isPrime) { primes += 1; sum += i }
+  i += 1
+}
+let a = 0
+let b = 1
+let k = 0
+while (k < 1000) {
+  const t = a + b
+  a = b
+  b = t % 1000003
+  k += 1
+}
+export const result = sum + primes + b
+"
+
+priv const OBJECTS_SRC: str = "const rows = []
+for (const i of [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]) {
+  let j = 0
+  while (j < 20) {
+    const id = i * 20 + j
+    rows.push({ id, name: `item-$${id}`, kind: id % 3 === 0 ? \"digital\" : \"physical\", price: (id * 7) % 50, tags: [\"a\", \"b\"] })
+    j += 1
+  }
+}
+const picked = rows
+  .filter(r => r.kind === \"digital\" && r.price > 10)
+  .map(r => ({ ...r, label: `$${r.name}:$${r.price}`, tags: [...r.tags, \"picked\"] }))
+const labels = picked.map(r => r.label).join(\", \")
+const total = picked.reduce((acc, r) => acc + r.price, 0)
+const byId = {}
+for (const r of picked) { byId[`id_$${r.id}`] = r.label }
+export const result = `$${picked.length}|$${total}|$${labels.length}|$${Object.keys(byId).length}|$${JSON.stringify(picked[0])}`
+"
+
+priv const CLOSURES_SRC: str = "function fib(n) {
+  return n < 2 ? n : fib(n - 1) + fib(n - 2)
+}
+function makeAdder(base) {
+  let calls = 0
+  return (x) => {
+    calls += 1
+    return base + x + calls
+  }
+}
+function repeat(n, f, x) {
+  return n === 0 ? x : repeat(n - 1, f, f(x))
+}
+const add = makeAdder(10)
+const stepped = repeat(200, add, 0)
+function tree(depth) {
+  if (depth === 0) { return { v: 1 } }
+  const l = tree(depth - 1)
+  const r = tree(depth - 1)
+  return { v: l.v + r.v, l, r }
+}
+export const result = fib(18) + stepped + tree(9).v
+"
+
+priv fn big_limits() -> blood_es.Limits {
+    blood_es.Limits { max_steps: 100000000, max_memory_bytes: 67108864, max_call_depth: 256, max_duration_ms: 0 }
+}
+
+// Cold: compile and run the script on a fresh VM each iteration.
+priv fn bench_script_cold(name: str, src: str, iters: u64) -> str needs { std.sys.Clock } fails { blood_es.EsError } {
+    let checksum = ""
+    let t0 = std.sys.Clock.now()
+    loop (i: u64 = 0) {
+        if i >= iters { break }
+        let vm = blood_es.Vm.new(big_limits())
+        let _ = vm.eval(src)?
+        if i == 0u64 { checksum = vm.to_str(vm.get_export("result") ?? blood_es.Value.Undefined) }
+        continue(i + 1u64)
+    }
+    let t1 = std.sys.Clock.now()
+    "$name cold iters=$iters total_ns=${t1 - t0} result=$checksum\n"
+}
+
+// Warm: compile once, run the compiled program N times, each on a fresh VM.
+priv fn bench_script_warm(name: str, src: str, iters: u64) -> str needs { std.sys.Clock } fails { blood_es.EsError } {
+    let prog = blood_es.compile(src)?
+    let checksum = ""
+    let t0 = std.sys.Clock.now()
+    loop (i: u64 = 0) {
+        if i >= iters { break }
+        let vm = blood_es.Vm.new(big_limits())
+        let _ = vm.run_program(prog)?
+        if i == 0u64 { checksum = vm.to_str(vm.get_export("result") ?? blood_es.Value.Undefined) }
+        continue(i + 1u64)
+    }
+    let t1 = std.sys.Clock.now()
+    "$name warm iters=$iters total_ns=${t1 - t0} result=$checksum\n"
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Clock } fails { std.sys.IoError } {
+    let args = std.os.args()
+    let which = if args.len() > 0u64 { args[0].clone() } else { "all" }
+    let iters = 1000u64
+    let out = ""
+    if which == "all" || which == "order" {
+        out.push(bench_order(iters) catch { e => "order ERROR: ${e.message()}\n" })
+    }
+    if which == "all" || which == "loop" {
+        out.push(bench_script_cold("loop", LOOP_SRC, iters) catch { e => "loop ERROR: ${e.message()}\n" })
+        out.push(bench_script_warm("loop", LOOP_SRC, iters) catch { e => "loop ERROR: ${e.message()}\n" })
+    }
+    if which == "all" || which == "objects" {
+        out.push(bench_script_cold("objects", OBJECTS_SRC, iters) catch { e => "objects ERROR: ${e.message()}\n" })
+        out.push(bench_script_warm("objects", OBJECTS_SRC, iters) catch { e => "objects ERROR: ${e.message()}\n" })
+    }
+    if which == "all" || which == "closures" {
+        out.push(bench_script_cold("closures", CLOSURES_SRC, iters) catch { e => "closures ERROR: ${e.message()}\n" })
+        out.push(bench_script_warm("closures", CLOSURES_SRC, iters) catch { e => "closures ERROR: ${e.message()}\n" })
+    }
+    std.sys.Stdio.write_out(out)?
+    0u8
+}
