@@ -1,0 +1,11 @@
+# Build outputs & local caches
+/target/
+/dist/
+/build/
+/out/
+*.o
+*.a
+*.so
+*.dylib
+.blood-cache/
+.DS_Store

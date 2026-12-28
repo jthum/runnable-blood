@@ -1,0 +1,769 @@
+namespace blood_es
+
+@derive(Copy, std.Eq)
+pub struct Limits {
+    pub max_steps: u64 = 100000,
+    pub max_memory_bytes: u64 = 1048576,
+    pub max_call_depth: u64 = 64,
+    pub max_duration_ms: u64 = 0,
+}
+
+pub fn Limits.default() -> Limits {
+    Limits {}
+}
+
+pub struct StackFrame {
+    pub func: str,
+    pub line: u32,
+}
+
+pub enum EsError {
+    Syntax { msg: str, line: u32 },
+    Runtime { msg: str, line: u32, func: str, trace: Vec<StackFrame> },
+    StepLimit { limit: u64 },
+    MemoryLimit { used: u64, limit: u64 },
+    CallDepthLimit { limit: u64 },
+    Timeout { limit_ms: u64 },
+    ModuleNotMounted { module: str },
+    SymbolNotMounted { module: str, symbol: str },
+    CircularImport { module: str },
+    Thrown { msg: str, line: u32, func: str, trace: Vec<StackFrame> },
+}
+
+priv fn format_trace(trace: Vec<StackFrame>) -> str {
+    let out = ""
+    let n = trace.len()
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        out.push("\n  at ${trace[i].func} (line ${trace[i].line})")
+        continue(i + 1u64)
+    }
+    out
+}
+
+pub fn EsError.message(e: EsError) -> str {
+    match e {
+        .Syntax { msg, line } => "SyntaxError (line $line): $msg",
+        .Runtime { msg, line, func, trace } => "RuntimeError at $func (line $line): $msg${format_trace(trace)}",
+        .StepLimit { limit } => "StepLimitError: exceeded $limit steps",
+        .MemoryLimit { used, limit } => "MemoryLimitError: $used bytes exceeds limit $limit",
+        .CallDepthLimit { limit } => "CallDepthLimitError: exceeded max call depth $limit",
+        .Timeout { limit_ms } => "TimeoutError: exceeded $limit_ms ms",
+        .ModuleNotMounted { module } => "ModuleError: module '$module' is not mounted",
+        .SymbolNotMounted { module, symbol } => "ModuleError: '$symbol' is not exported by '$module'",
+        .CircularImport { module } => "ModuleError: circular import of '$module'",
+        .Thrown { msg, line, func, trace } => "Uncaught exception at $func (line $line): $msg${format_trace(trace)}",
+    }
+}
+
+@derive(Copy)
+pub enum Value {
+    Undefined,
+    Null,
+    Bool(bool),
+    Num(f64),
+    Str(u32),
+    Array(u32),
+    Object(u32),
+    Closure(u32),
+    HostFn(u32),
+    JsonGlobal,
+    ObjectGlobal,
+    ArrayGlobal,
+    MathGlobal,
+}
+
+pub struct ArrayObj {
+    pub items: Vec<Value>,
+}
+
+pub struct ObjectObj {
+    pub keys: Vec<str>,
+    pub vals: Vec<Value>,
+}
+
+pub struct ClosureObj {
+    pub proto_id: u32,
+    pub upvalues: Vec<u32>,
+}
+
+@derive(Copy)
+pub struct CellObj {
+    pub val: Value,
+    pub open_stack_idx: i64,
+}
+
+pub struct Heap {
+    pub strings: Vec<str>,
+    pub arrays: Vec<ArrayObj>,
+    pub objects: Vec<ObjectObj>,
+    pub closures: Vec<ClosureObj>,
+    pub cells: Vec<CellObj>,
+    pub free_strings: Vec<u32>,
+    pub free_arrays: Vec<u32>,
+    pub free_objects: Vec<u32>,
+    pub free_closures: Vec<u32>,
+    pub free_cells: Vec<u32>,
+    pub mem_bytes: u64,
+    pub max_memory_bytes: u64,
+    pub gc_cycles: u64,
+}
+
+pub fn Heap.new(max_memory_bytes: u64) -> Heap {
+    Heap {
+        strings: [],
+        arrays: [],
+        objects: [],
+        closures: [],
+        cells: [],
+        free_strings: [],
+        free_arrays: [],
+        free_objects: [],
+        free_closures: [],
+        free_cells: [],
+        mem_bytes: 0,
+        max_memory_bytes: max_memory_bytes,
+        gc_cycles: 0,
+    }
+}
+
+pub fn Heap.charge(mut h: Heap, bytes: u64) fails { EsError } {
+    let next = h.mem_bytes + bytes
+    if next > h.max_memory_bytes {
+        fail EsError.MemoryLimit { used: next, limit: h.max_memory_bytes }
+    }
+    h.mem_bytes = next
+}
+
+pub fn Heap.alloc_str(mut h: Heap, move s: str) -> Value fails { EsError } {
+    let cost = 24u64 + s.len()
+    h.charge(cost)?
+    if h.free_strings.len() > 0u64 {
+        let id = h.free_strings.pop() catch { std.NotFound => 0u32 }
+        h.strings.set(id.to_u64(), move s) catch { std.NotFound => () }
+        return Value.Str(id)
+    }
+    let id = h.strings.len().to_u32()
+    h.strings.push(move s)
+    Value.Str(id)
+}
+
+pub fn Heap.alloc_array(mut h: Heap, move items: Vec<Value>) -> Value fails { EsError } {
+    let cost = 32u64 + items.len() * 16u64
+    h.charge(cost)?
+    if h.free_arrays.len() > 0u64 {
+        let id = h.free_arrays.pop() catch { std.NotFound => 0u32 }
+        h.arrays.set(id.to_u64(), ArrayObj { items: move items }) catch { std.NotFound => () }
+        return Value.Array(id)
+    }
+    let id = h.arrays.len().to_u32()
+    h.arrays.push(ArrayObj { items: move items })
+    Value.Array(id)
+}
+
+pub fn Heap.alloc_object(mut h: Heap) -> Value fails { EsError } {
+    h.charge(48u64)?
+    if h.free_objects.len() > 0u64 {
+        let id = h.free_objects.pop() catch { std.NotFound => 0u32 }
+        h.objects.set(id.to_u64(), ObjectObj { keys: [], vals: [] }) catch { std.NotFound => () }
+        return Value.Object(id)
+    }
+    let id = h.objects.len().to_u32()
+    h.objects.push(ObjectObj { keys: [], vals: [] })
+    Value.Object(id)
+}
+
+pub fn Heap.alloc_closure(mut h: Heap, proto_id: u32, move upvalues: Vec<u32>) -> Value fails { EsError } {
+    let cost = 32u64 + upvalues.len() * 4u64
+    h.charge(cost)?
+    if h.free_closures.len() > 0u64 {
+        let id = h.free_closures.pop() catch { std.NotFound => 0u32 }
+        h.closures.set(id.to_u64(), ClosureObj { proto_id: proto_id, upvalues: move upvalues }) catch { std.NotFound => () }
+        return Value.Closure(id)
+    }
+    let id = h.closures.len().to_u32()
+    h.closures.push(ClosureObj { proto_id: proto_id, upvalues: move upvalues })
+    Value.Closure(id)
+}
+
+pub fn Heap.alloc_cell(mut h: Heap, val: Value, open_stack_idx: i64) -> u32 fails { EsError } {
+    h.charge(24u64)?
+    if h.free_cells.len() > 0u64 {
+        let id = h.free_cells.pop() catch { std.NotFound => 0u32 }
+        h.cells.set(id.to_u64(), CellObj { val: val, open_stack_idx: open_stack_idx }) catch { std.NotFound => () }
+        return id
+    }
+    let id = h.cells.len().to_u32()
+    h.cells.push(CellObj { val: val, open_stack_idx: open_stack_idx })
+    id
+}
+
+pub fn Heap.get_str(h: Heap, id: u32) -> str {
+    h.strings.get_cloned(id.to_u64()) ?? ""
+}
+
+pub fn Heap.arr_len(h: Heap, id: u32) -> u64 {
+    if h.arrays.get_view(id.to_u64()) is .Some(a) { a.items.len() } else { 0 }
+}
+
+pub fn Heap.arr_get(h: Heap, id: u32, idx: u64) -> Value {
+    if h.arrays.get_view(id.to_u64()) is .Some(a) {
+        a.items.get_cloned(idx) ?? Value.Undefined
+    } else {
+        Value.Undefined
+    }
+}
+
+pub fn Heap.arr_push(mut h: Heap, id: u32, val: Value) fails { EsError } {
+    h.charge(16u64)?
+    let idx = id.to_u64()
+    if idx < h.arrays.len() {
+        h.arrays[idx].items.push(val)
+    }
+}
+
+pub fn Heap.arr_set(mut h: Heap, id: u32, idx: u64, val: Value) fails { EsError } {
+    let aid = id.to_u64()
+    if aid < h.arrays.len() {
+        let cur_len = h.arrays[aid].items.len()
+        if idx < cur_len {
+            h.arrays[aid].items.set(idx, val) catch { std.NotFound => () }
+        } else {
+            let grow = (idx - cur_len) + 1u64
+            h.charge(grow * 16u64)?
+            loop (i: u64 = cur_len) {
+                if i >= idx { break }
+                h.arrays[aid].items.push(Value.Undefined)
+                continue(i + 1u64)
+            }
+            h.arrays[aid].items.push(val)
+        }
+    }
+}
+
+pub fn Heap.obj_get(h: Heap, id: u32, key: str) -> Value {
+    if h.objects.get_view(id.to_u64()) is .Some(o) {
+        let n = o.keys.len()
+        loop (i: u64 = 0) {
+            if i >= n { break Value.Undefined }
+            if o.keys[i] == key {
+                break o.vals[i]
+            }
+            continue(i + 1u64)
+        }
+    } else {
+        Value.Undefined
+    }
+}
+
+pub fn Heap.obj_set(mut h: Heap, id: u32, move key: str, val: Value) fails { EsError } {
+    let oid = id.to_u64()
+    if oid < h.objects.len() {
+        let n = h.objects[oid].keys.len()
+        let found: Option<u64> = loop (i: u64 = 0) {
+            if i >= n { break .None }
+            if h.objects[oid].keys[i] == key {
+                break .Some(i)
+            }
+            continue(i + 1u64)
+        }
+        if found is .Some(pos) {
+            h.objects[oid].vals.set(pos, val) catch { std.NotFound => () }
+        } else {
+            let cost = 40u64 + key.len()
+            h.charge(cost)?
+            h.objects[oid].keys.push(move key)
+            h.objects[oid].vals.push(val)
+        }
+    }
+}
+
+pub fn Heap.mark_sweep(mut h: Heap, move roots: Vec<Value>, open_cells: Vec<u32>) {
+    let m_str: Vec<bool> = Vec.filled<bool>(h.strings.len(), false)
+    let m_arr: Vec<bool> = Vec.filled<bool>(h.arrays.len(), false)
+    let m_obj: Vec<bool> = Vec.filled<bool>(h.objects.len(), false)
+    let m_cl: Vec<bool> = Vec.filled<bool>(h.closures.len(), false)
+    let m_cell: Vec<bool> = Vec.filled<bool>(h.cells.len(), false)
+
+    let work: Vec<Value> = move roots
+    let ocn = open_cells.len()
+    loop (i: u64 = 0) {
+        if i >= ocn { break }
+        let cid = open_cells[i].to_u64()
+        if cid < m_cell.len() && !m_cell[cid] {
+            m_cell.set(cid, true) catch { std.NotFound => () }
+            work.push(h.cells[cid].val)
+        }
+        continue(i + 1u64)
+    }
+
+    // Iterative mark
+    loop () {
+        let v = work.pop() catch { std.NotFound => break }
+        match v {
+            .Str(id) => {
+                let u = id.to_u64()
+                if u < m_str.len() { m_str.set(u, true) catch { std.NotFound => () } }
+            }
+            .Array(id) => {
+                let u = id.to_u64()
+                if u < m_arr.len() && !m_arr[u] {
+                    m_arr.set(u, true) catch { std.NotFound => () }
+                    let n = h.arrays[u].items.len()
+                    loop (i: u64 = 0) {
+                        if i >= n { break }
+                        work.push(h.arrays[u].items[i])
+                        continue(i + 1u64)
+                    }
+                }
+            }
+            .Object(id) => {
+                let u = id.to_u64()
+                if u < m_obj.len() && !m_obj[u] {
+                    m_obj.set(u, true) catch { std.NotFound => () }
+                    let n = h.objects[u].vals.len()
+                    loop (i: u64 = 0) {
+                        if i >= n { break }
+                        work.push(h.objects[u].vals[i])
+                        continue(i + 1u64)
+                    }
+                }
+            }
+            .Closure(id) => {
+                let u = id.to_u64()
+                if u < m_cl.len() && !m_cl[u] {
+                    m_cl.set(u, true) catch { std.NotFound => () }
+                    let n = h.closures[u].upvalues.len()
+                    loop (i: u64 = 0) {
+                        if i >= n { break }
+                        let cid = h.closures[u].upvalues[i].to_u64()
+                        if cid < m_cell.len() && !m_cell[cid] {
+                            m_cell.set(cid, true) catch { std.NotFound => () }
+                            work.push(h.cells[cid].val)
+                        }
+                        continue(i + 1u64)
+                    }
+                }
+            }
+            _ => (),
+        }
+        continue()
+    }
+
+    // Sweep & recompute exact live mem_bytes
+    let live_bytes: u64 = 0
+
+    h.free_strings.clear()
+    loop (i: u64 = 0) {
+        if i >= m_str.len() { break }
+        if m_str[i] {
+            live_bytes += 24u64 + h.strings[i].len()
+        } else {
+            h.strings.set(i, "") catch { std.NotFound => () }
+            h.free_strings.push(i.to_u32())
+        }
+        continue(i + 1u64)
+    }
+
+    h.free_arrays.clear()
+    loop (i: u64 = 0) {
+        if i >= m_arr.len() { break }
+        if m_arr[i] {
+            live_bytes += 32u64 + h.arrays[i].items.len() * 16u64
+        } else {
+            h.arrays[i].items.clear()
+            h.free_arrays.push(i.to_u32())
+        }
+        continue(i + 1u64)
+    }
+
+    h.free_objects.clear()
+    loop (i: u64 = 0) {
+        if i >= m_obj.len() { break }
+        if m_obj[i] {
+            live_bytes += 48u64
+            let kn = h.objects[i].keys.len()
+            loop (k: u64 = 0) {
+                if k >= kn { break }
+                live_bytes += 40u64 + h.objects[i].keys[k].len()
+                continue(k + 1u64)
+            }
+        } else {
+            h.objects[i].keys.clear()
+            h.objects[i].vals.clear()
+            h.free_objects.push(i.to_u32())
+        }
+        continue(i + 1u64)
+    }
+
+    h.free_closures.clear()
+    loop (i: u64 = 0) {
+        if i >= m_cl.len() { break }
+        if m_cl[i] {
+            live_bytes += 32u64 + h.closures[i].upvalues.len() * 4u64
+        } else {
+            h.closures[i].upvalues.clear()
+            h.free_closures.push(i.to_u32())
+        }
+        continue(i + 1u64)
+    }
+
+    h.free_cells.clear()
+    loop (i: u64 = 0) {
+        if i >= m_cell.len() { break }
+        if m_cell[i] {
+            live_bytes += 24u64
+        } else {
+            h.cells.set(i, CellObj { val: Value.Undefined, open_stack_idx: -1i64 }) catch { std.NotFound => () }
+            h.free_cells.push(i.to_u32())
+        }
+        continue(i + 1u64)
+    }
+
+    h.mem_bytes = live_bytes
+    h.gc_cycles += 1u64
+}
+
+pub fn Value.is_nullish(v: Value) -> bool {
+    match v {
+        .Undefined => true,
+        .Null => true,
+        _ => false,
+    }
+}
+
+pub fn Value.type_of(v: Value) -> str {
+    match v {
+        .Undefined => "undefined",
+        .Null => "object",
+        .Bool(_) => "boolean",
+        .Num(_) => "number",
+        .Str(_) => "string",
+        .Array(_) => "object",
+        .Object(_) => "object",
+        .Closure(_) => "function",
+        .HostFn(_) => "function",
+        _ => "object",
+    }
+}
+
+pub fn Value.is_truthy(v: Value, h: Heap) -> bool {
+    match v {
+        .Undefined => false,
+        .Null => false,
+        .Bool(b) => b,
+        .Num(n) => n != 0.0 && !std.f64.is_nan(n),
+        .Str(id) => h.get_str(id).len() > 0u64,
+        _ => true,
+    }
+}
+
+pub fn Value.strict_eq(a: Value, b: Value, h: Heap) -> bool {
+    match a {
+        .Undefined => b is .Undefined,
+        .Null => b is .Null,
+        .Bool(x) => if b is .Bool(y) { x == y } else { false },
+        .Num(x) => if b is .Num(y) { x == y } else { false },
+        .Str(x) => if b is .Str(y) { h.get_str(x) == h.get_str(y) } else { false },
+        .Array(x) => if b is .Array(y) { x == y } else { false },
+        .Object(x) => if b is .Object(y) { x == y } else { false },
+        .Closure(x) => if b is .Closure(y) { x == y } else { false },
+        .HostFn(x) => if b is .HostFn(y) { x == y } else { false },
+        .JsonGlobal => b is .JsonGlobal,
+        .ObjectGlobal => b is .ObjectGlobal,
+        .ArrayGlobal => b is .ArrayGlobal,
+        .MathGlobal => b is .MathGlobal,
+    }
+}
+
+pub fn format_num(n: f64) -> str {
+    if std.f64.is_nan(n) { return "NaN" }
+    if std.f64.is_infinite(n) {
+        return if n < 0.0 { "-Infinity" } else { "Infinity" }
+    }
+    if n == 0.0 { return "0" }
+    let t = std.f64.trunc(n)
+    if t == n && n >= -9007199254740991.0 && n <= 9007199254740991.0 {
+        let iv = n.to_i64()
+        let out = ""
+        std.text.push_i64(mut out, iv)
+        return out
+    }
+    std.text.show(n)
+}
+
+pub fn Value.to_str(v: Value, h: Heap) -> str {
+    match v {
+        .Undefined => "undefined",
+        .Null => "null",
+        .Bool(b) => if b { "true" } else { "false" },
+        .Num(n) => format_num(n),
+        .Str(id) => h.get_str(id),
+        .Array(id) => {
+            let parts: Vec<str> = []
+            let n = h.arr_len(id)
+            loop (i: u64 = 0) {
+                if i >= n { break }
+                let item = h.arr_get(id, i)
+                if item.is_nullish() {
+                    parts.push("")
+                } else {
+                    parts.push(item.to_str(h))
+                }
+                continue(i + 1u64)
+            }
+            std.text.join(parts, ",")
+        }
+        .Object(_) => "[object Object]",
+        .Closure(_) => "[Function]",
+        .HostFn(_) => "[HostFunction]",
+        .JsonGlobal => "[object JSON]",
+        .ObjectGlobal => "[Function: Object]",
+        .ArrayGlobal => "[Function: Array]",
+        .MathGlobal => "[object Math]",
+    }
+}
+
+pub fn json_escape_str(s: str) -> str {
+    let out = "\""
+    let n = s.len()
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        let b = s.byte(i)
+        if b == 34u8 { out.push("\\\"") }
+        else if b == 92u8 { out.push("\\\\") }
+        else if b == 10u8 { out.push("\\n") }
+        else if b == 13u8 { out.push("\\r") }
+        else if b == 9u8 { out.push("\\t") }
+        else { out.push(s[i..(i + 1u64)]) }
+        continue(i + 1u64)
+    }
+    out.push("\"")
+    out
+}
+
+pub fn json_stringify_depth(v: Value, h: Heap, depth: u64) -> str fails { EsError } {
+    if depth > 64u64 {
+        fail EsError.Runtime { msg: "JSON.stringify: maximum nesting depth exceeded", line: 0, func: "JSON.stringify", trace: [] }
+    }
+    match v {
+        .Undefined => "null",
+        .Null => "null",
+        .Bool(b) => if b { "true" } else { "false" },
+        .Num(n) => {
+            if std.f64.is_nan(n) || std.f64.is_infinite(n) { "null" } else { format_num(n) }
+        }
+        .Str(id) => json_escape_str(h.get_str(id)),
+        .Array(id) => {
+            let out = "["
+            let n = h.arr_len(id)
+            loop (i: u64 = 0) {
+                if i >= n { break }
+                if i > 0u64 { out.push(",") }
+                let item = h.arr_get(id, i)
+                out.push(json_stringify_depth(item, h, depth + 1u64)?)
+                continue(i + 1u64)
+            }
+            out.push("]")
+            out
+        }
+        .Object(id) => {
+            let out = "{"
+            if h.objects.get_view(id.to_u64()) is .Some(o) {
+                let n = o.keys.len()
+                let first = true
+                loop (i: u64 = 0) {
+                    if i >= n { break }
+                    let val = o.vals[i]
+                    if !(val is .Undefined) && !(val is .Closure(_)) && !(val is .HostFn(_)) {
+                        if !first { out.push(",") }
+                        first = false
+                        out.push(json_escape_str(o.keys[i]))
+                        out.push(":")
+                        out.push(json_stringify_depth(val, h, depth + 1u64)?)
+                    }
+                    continue(i + 1u64)
+                }
+            }
+            out.push("}")
+            out
+        }
+        _ => "null",
+    }
+}
+
+priv struct JsonParser {
+    src: str,
+    pos: u64,
+}
+
+priv fn JsonParser.skip_ws(mut p: JsonParser) {
+    let n = p.src.len()
+    loop () {
+        if p.pos >= n { break }
+        let b = p.src.byte(p.pos)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            p.pos += 1u64
+            continue()
+        }
+        break
+    }
+}
+
+priv fn JsonParser.parse_string(mut p: JsonParser) -> str fails { EsError } {
+    let n = p.src.len()
+    if p.pos >= n || p.src.byte(p.pos) != 34u8 {
+        fail EsError.Runtime { msg: "JSON.parse: expected '\"'", line: 0, func: "JSON.parse", trace: [] }
+    }
+    p.pos += 1u64
+    let out = ""
+    loop () {
+        if p.pos >= n {
+            fail EsError.Runtime { msg: "JSON.parse: unterminated string", line: 0, func: "JSON.parse", trace: [] }
+        }
+        let b = p.src.byte(p.pos)
+        if b == 34u8 {
+            p.pos += 1u64
+            break out
+        }
+        if b == 92u8 {
+            p.pos += 1u64
+            if p.pos >= n {
+                fail EsError.Runtime { msg: "JSON.parse: unterminated escape", line: 0, func: "JSON.parse", trace: [] }
+            }
+            let esc = p.src.byte(p.pos)
+            p.pos += 1u64
+            if esc == 34u8 { out.push("\"") }
+            else if esc == 92u8 { out.push("\\") }
+            else if esc == 47u8 { out.push("/") }
+            else if esc == 110u8 { out.push("\n") }
+            else if esc == 114u8 { out.push("\r") }
+            else if esc == 116u8 { out.push("\t") }
+            else { out.push(p.src[(p.pos - 1u64)..p.pos]) }
+            continue()
+        }
+        let start = p.pos
+        p.pos += 1u64
+        loop () {
+            if p.pos < n && !p.src.is_char_boundary(p.pos) {
+                p.pos += 1u64
+                continue()
+            }
+            break
+        }
+        out.push(p.src[start..p.pos])
+        continue()
+    }
+}
+
+priv fn JsonParser.parse_val(mut p: JsonParser, mut h: Heap, depth: u64) -> Value fails { EsError } {
+    if depth > 64u64 {
+        fail EsError.Runtime { msg: "JSON.parse: maximum nesting depth exceeded", line: 0, func: "JSON.parse", trace: [] }
+    }
+    p.skip_ws()
+    let n = p.src.len()
+    if p.pos >= n {
+        fail EsError.Runtime { msg: "JSON.parse: unexpected end of input", line: 0, func: "JSON.parse", trace: [] }
+    }
+    let b = p.src.byte(p.pos)
+    if b == 34u8 {
+        let s = p.parse_string()?
+        return h.alloc_str(move s)?
+    }
+    if b == 91u8 {
+        p.pos += 1u64
+        let arr = h.alloc_array([])?
+        let aid = match arr { .Array(id) => id, _ => 0u32 }
+        p.skip_ws()
+        if p.pos < n && p.src.byte(p.pos) == 93u8 {
+            p.pos += 1u64
+            return arr
+        }
+        return loop () {
+            let v = p.parse_val(mut h, depth + 1u64)?
+            h.arr_push(aid, v)?
+            p.skip_ws()
+            if p.pos < n && p.src.byte(p.pos) == 44u8 {
+                p.pos += 1u64
+                continue()
+            }
+            if p.pos < n && p.src.byte(p.pos) == 93u8 {
+                p.pos += 1u64
+                break arr
+            }
+            fail EsError.Runtime { msg: "JSON.parse: expected ',' or ']'", line: 0, func: "JSON.parse", trace: [] }
+        }
+    }
+    if b == 123u8 {
+        p.pos += 1u64
+        let obj = h.alloc_object()?
+        let oid = match obj { .Object(id) => id, _ => 0u32 }
+        p.skip_ws()
+        if p.pos < n && p.src.byte(p.pos) == 125u8 {
+            p.pos += 1u64
+            return obj
+        }
+        return loop () {
+            p.skip_ws()
+            let key = p.parse_string()?
+            p.skip_ws()
+            if p.pos >= n || p.src.byte(p.pos) != 58u8 {
+                fail EsError.Runtime { msg: "JSON.parse: expected ':'", line: 0, func: "JSON.parse", trace: [] }
+            }
+            p.pos += 1u64
+            let val = p.parse_val(mut h, depth + 1u64)?
+            h.obj_set(oid, move key, val)?
+            p.skip_ws()
+            if p.pos < n && p.src.byte(p.pos) == 44u8 {
+                p.pos += 1u64
+                continue()
+            }
+            if p.pos < n && p.src.byte(p.pos) == 125u8 {
+                p.pos += 1u64
+                break obj
+            }
+            fail EsError.Runtime { msg: "JSON.parse: expected ',' or '}'", line: 0, func: "JSON.parse", trace: [] }
+        }
+    }
+    if std.text.matches_at(p.src, p.pos, "true") {
+        p.pos += 4u64
+        return Value.Bool(true)
+    }
+    if std.text.matches_at(p.src, p.pos, "false") {
+        p.pos += 5u64
+        return Value.Bool(false)
+    }
+    if std.text.matches_at(p.src, p.pos, "null") {
+        p.pos += 4u64
+        return Value.Null
+    }
+    let start = p.pos
+    if p.pos < n && p.src.byte(p.pos) == 45u8 { p.pos += 1u64 }
+    loop () {
+        if p.pos >= n { break }
+        let c = p.src.byte(p.pos)
+        if (c >= 48u8 && c <= 57u8) || c == 46u8 || c == 101u8 || c == 69u8 || c == 43u8 || c == 45u8 {
+            p.pos += 1u64
+            continue()
+        }
+        break
+    }
+    if p.pos == start {
+        fail EsError.Runtime { msg: "JSON.parse: unexpected token", line: 0, func: "JSON.parse", trace: [] }
+    }
+    let slice = p.src[start..p.pos]
+    let num = std.num.parse_f64(slice) catch {
+        std.Malformed => fail EsError.Runtime { msg: "JSON.parse: invalid number '$slice'", line: 0, func: "JSON.parse", trace: [] }
+    }
+    Value.Num(num)
+}
+
+pub fn json_parse(src: str, mut h: Heap) -> Value fails { EsError } {
+    let p = JsonParser { src: src.clone(), pos: 0 }
+    let v = p.parse_val(mut h, 0u64)?
+    p.skip_ws()
+    if p.pos != p.src.len() {
+        fail EsError.Runtime { msg: "JSON.parse: trailing characters", line: 0, func: "JSON.parse", trace: [] }
+    }
+    v
+}

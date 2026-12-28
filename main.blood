@@ -1,0 +1,604 @@
+namespace blood_es
+
+pub fn order_hook_script() -> str {
+    "import { on } from \"hooks\"\n"
+        .concat("import { send } from \"mail\"\n\n")
+        .concat("on(\"order.created\", (order) => {\n")
+        .concat("  const tier = order.customer?.tier ?? \"standard\"\n")
+        .concat("  const digital = order.items\n")
+        .concat("    .filter(i => i.kind === \"digital\")\n")
+        .concat("    .map(i => i.name)\n\n")
+        .concat("  if (digital.length > 0 && tier === \"vip\") {\n")
+        .concat("    send({\n")
+        .concat("      to: order.customer.email,\n")
+        .concat("      subject: `Your $${digital.length} downloads are ready`,\n")
+        .concat("      body: `Items: $${digital.join(\", \")}`,\n")
+        .concat("    })\n")
+        .concat("  }\n")
+        .concat("})\n")
+}
+
+priv fn build_order(mut vm: Vm, email: str, tier: Option<str>, items_spec: Vec<(str, str)>) -> Value fails { EsError } {
+    let order = vm.obj_new()?
+    if tier is .Some(t) {
+        let cust = vm.obj_new()?
+        let ev = vm.str_val(email.clone())?
+        let tv = vm.str_val(t.clone())?
+        vm.obj_set(cust, "email", ev)?
+        vm.obj_set(cust, "tier", tv)?
+        vm.obj_set(order, "customer", cust)?
+    }
+    let items = vm.arr_new()?
+    let n = items_spec.len()
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        let it = vm.obj_new()?
+        let kv = vm.str_val(items_spec[i].0.clone())?
+        let nv = vm.str_val(items_spec[i].1.clone())?
+        vm.obj_set(it, "kind", kv)?
+        vm.obj_set(it, "name", nv)?
+        vm.arr_push(items, it)?
+        continue(i + 1u64)
+    }
+    vm.obj_set(order, "items", items)?
+    order
+}
+
+priv fn run_order_demo() -> str needs { std.sys.Clock } fails { EsError } {
+    let vm = Vm.new(Limits.default())
+    vm.mount("hooks", ["on"])
+    vm.mount("mail", ["send"])
+
+    let hooks: Map<str, Value> = Map.new()
+    let sent: Vec<str> = []
+
+    let _ = vm.eval_with(order_hook_script()) { mod_name, fn_name, args, mut v =>
+        if mod_name == "hooks" && fn_name == "on" {
+            hooks.insert(v.as_str(args[0])?, args[1])
+        }
+        Value.Undefined
+    }?
+
+    let cb = hooks.get_cloned_str("order.created") ?? Value.Undefined
+
+    let vip_order = build_order(mut vm, "ada@example.com", .Some("vip"), [
+        ("digital", "Blood Pocket Guide"),
+        ("physical", "Coffee Mug"),
+        ("digital", "VM Design Notes"),
+    ])?
+    let _ = vm.call_with(cb, [vip_order]) { mod_name, fn_name, args, mut v =>
+        if mod_name == "mail" && fn_name == "send" {
+            sent.push(v.to_json(args[0])?)
+        }
+        Value.Undefined
+    }?
+
+    let std_order = build_order(mut vm, "bob@example.com", .Some("standard"), [
+        ("digital", "Blood Pocket Guide"),
+    ])?
+    let _ = vm.call_with(cb, [std_order]) { mod_name, fn_name, args, mut v =>
+        if mod_name == "mail" && fn_name == "send" {
+            sent.push(v.to_json(args[0])?)
+        }
+        Value.Undefined
+    }?
+
+    let out = "sent_count=${sent.len()}\n"
+    if sent.len() > 0u64 {
+        out.push("payload=${sent[0]}\n")
+    }
+    out.push("steps=${vm.steps} mem_bytes=${vm.memory_used()}\n")
+    out
+}
+
+priv fn run_bench(iters: u64) -> str needs { std.sys.Clock } fails { EsError } {
+    let src = order_hook_script()
+
+    // 1. Cold compile + run + hook invocation
+    let t0 = std.sys.Clock.now()
+    let cold_sent: u64 = 0
+    loop (i: u64 = 0) {
+        if i >= iters { break }
+        let vm = Vm.new(Limits.default())
+        vm.mount("hooks", ["on"])
+        vm.mount("mail", ["send"])
+        let cb = Value.Undefined
+        let _ = vm.eval_with(src) { mod_name, fn_name, args, mut _v =>
+            if mod_name == "hooks" && fn_name == "on" { cb = args[1] }
+            Value.Undefined
+        }?
+        let order = build_order(mut vm, "ada@example.com", .Some("vip"), [
+            ("digital", "Blood Pocket Guide"),
+            ("physical", "Coffee Mug"),
+            ("digital", "VM Design Notes"),
+        ])?
+        let _ = vm.call_with(cb, [order]) { mod_name, fn_name, _args, mut _v =>
+            if mod_name == "mail" && fn_name == "send" { cold_sent += 1u64 }
+            Value.Undefined
+        }?
+        continue(i + 1u64)
+    }
+    let t1 = std.sys.Clock.now()
+    let cold_ns = t1 - t0
+
+    // 2. Warm hook invocation (compile once, mount once, invoke N times)
+    let vm = Vm.new(Limits { max_steps: 100000, max_memory_bytes: 65536, max_call_depth: 64, max_duration_ms: 0 })
+    vm.mount("hooks", ["on"])
+    vm.mount("mail", ["send"])
+    let cb = Value.Undefined
+    let _ = vm.eval_with(src) { mod_name, fn_name, args, mut _v =>
+        if mod_name == "hooks" && fn_name == "on" { cb = args[1] }
+        Value.Undefined
+    }?
+    let order = build_order(mut vm, "ada@example.com", .Some("vip"), [
+        ("digital", "Blood Pocket Guide"),
+        ("physical", "Coffee Mug"),
+        ("digital", "VM Design Notes"),
+    ])?
+    vm.pin(cb)
+    vm.pin(order)
+    let warm_sent: u64 = 0
+    let t2 = std.sys.Clock.now()
+    loop (i: u64 = 0) {
+        if i >= iters { break }
+        vm.reset_steps()
+        let _ = vm.call_with(cb, [order]) { mod_name, fn_name, _args, mut _v =>
+            if mod_name == "mail" && fn_name == "send" { warm_sent += 1u64 }
+            Value.Undefined
+        }?
+        continue(i + 1u64)
+    }
+    let t3 = std.sys.Clock.now()
+    let warm_ns = t3 - t2
+
+    "iters=$iters\ncold_total_ns=$cold_ns cold_sent=$cold_sent\nwarm_total_ns=$warm_ns warm_sent=$warm_sent\n"
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Clock } fails { std.sys.IoError } {
+    let args = std.os.args()
+    let bench_mode = args.len() > 0u64 && args[0] == "--bench"
+    if bench_mode {
+        let report = run_bench(1000u64) catch { e => "ERROR: ${e.message()}\n" }
+        std.sys.Stdio.write_out(report)?
+    } else {
+        let report = run_order_demo() catch { e => "ERROR: ${e.message()}\n" }
+        std.sys.Stdio.write_out(report)?
+    }
+    0u8
+}
+
+// ==================== TEST SUITE ====================
+
+test "order.created hook VIP digital vs non-VIP vs no-digital" {
+    provide { std.sys.Host } {
+    let vm = Vm.new(Limits.default())
+    vm.mount("hooks", ["on"])
+    vm.mount("mail", ["send"])
+    let hooks: Map<str, Value> = Map.new()
+    let sent: Vec<Value> = []
+
+    let _ = vm.eval_with(order_hook_script()) { mod_name, fn_name, args, mut v =>
+        if mod_name == "hooks" && fn_name == "on" {
+            hooks.insert(v.as_str(args[0])?, args[1])
+        }
+        Value.Undefined
+    }?
+    let cb = hooks.get_cloned_str("order.created") ?? Value.Undefined
+
+    // 1. VIP with 2 digital + 1 physical -> sends exact email
+    let vip = build_order(mut vm, "ada@example.com", .Some("vip"), [
+        ("digital", "Blood Pocket Guide"),
+        ("physical", "Sticker Pack"),
+        ("digital", "VM Design Notes"),
+    ])?
+    let _ = vm.call_with(cb, [vip]) { mod_name, fn_name, args, mut _v =>
+        if mod_name == "mail" && fn_name == "send" { sent.push(args[0]) }
+        Value.Undefined
+    }?
+    assert sent.len() == 1u64
+    assert vm.as_str(vm.obj_get(sent[0], "to"))? == "ada@example.com"
+    assert vm.as_str(vm.obj_get(sent[0], "subject"))? == "Your 2 downloads are ready"
+    assert vm.as_str(vm.obj_get(sent[0], "body"))? == "Items: Blood Pocket Guide, VM Design Notes"
+
+    // 2. Non-VIP with digital items -> NOT sent
+    let std_ord = build_order(mut vm, "bob@example.com", .Some("standard"), [
+        ("digital", "Blood Pocket Guide"),
+    ])?
+    let _ = vm.call_with(cb, [std_ord]) { mod_name, fn_name, args, mut _v =>
+        if mod_name == "mail" && fn_name == "send" { sent.push(args[0]) }
+        Value.Undefined
+    }?
+    assert sent.len() == 1u64
+
+    // 3. VIP with no digital items -> NOT sent
+    let phys = build_order(mut vm, "ada@example.com", .Some("vip"), [
+        ("physical", "Coffee Mug"),
+    ])?
+    let _ = vm.call_with(cb, [phys]) { mod_name, fn_name, args, mut _v =>
+        if mod_name == "mail" && fn_name == "send" { sent.push(args[0]) }
+        Value.Undefined
+    }?
+    assert sent.len() == 1u64
+
+    // 4. Missing customer (tests ?. and ??) -> NOT sent
+    let guest = build_order(mut vm, "", .None, [
+        ("digital", "Free Sample"),
+    ])?
+    let _ = vm.call_with(cb, [guest]) { mod_name, fn_name, args, mut _v =>
+        if mod_name == "mail" && fn_name == "send" { sent.push(args[0]) }
+        Value.Undefined
+    }?
+    assert sent.len() == 1u64
+    }
+}
+
+test "closures, block scoping, functions, recursion, exports" {
+    provide { std.sys.Host } {
+    let vm = Vm.new(Limits.default())
+    let src = "function makeCounter(start) {\n"
+        .concat("  let n = start\n")
+        .concat("  return () => { n += 1; return n }\n")
+        .concat("}\n")
+        .concat("const c = makeCounter(10)\n")
+        .concat("export const a = c()\n")
+        .concat("export const b = c()\n")
+        .concat("export function fact(k) { return k <= 1 ? 1 : k * fact(k - 1) }\n")
+        .concat("let x = 1; { let x = 99; } export const outer_x = x\n")
+    let _ = vm.eval(src)?
+    assert vm.to_str(vm.get_export("a") ?? Value.Undefined) == "11"
+    assert vm.to_str(vm.get_export("b") ?? Value.Undefined) == "12"
+    assert vm.to_str(vm.get_export("outer_x") ?? Value.Undefined) == "1"
+    let fact_fn = vm.get_export("fact") ?? Value.Undefined
+    let f5 = vm.call(fact_fn, [Value.Num(5.0)])?
+    assert vm.to_str(f5) == "120"
+    }
+}
+
+test "for..of, arrays, strings, objects shorthand, template literals, JSON" {
+    provide { std.sys.Host } {
+    let vm = Vm.new(Limits.default())
+    let src = "const nums = [1, 2, 3, 4]\n"
+        .concat("nums.push(5)\n")
+        .concat("let sum = 0\n")
+        .concat("for (const n of nums) { sum += n }\n")
+        .concat("const found = nums.find(x => x > 3)\n")
+        .concat("const has3 = nums.includes(3)\n")
+        .concat("const s = \"  hello,world  \".trim()\n")
+        .concat("const parts = s.split(\",\")\n")
+        .concat("const okStr = s.startsWith(\"hel\") && s.endsWith(\"ld\") && s.includes(\"o,w\")\n")
+        .concat("const obj = { sum, found, has3, len: parts.length, okStr }\n")
+        .concat("const raw = JSON.stringify(obj)\n")
+        .concat("const parsed = JSON.parse(raw)\n")
+        .concat("export const out = `$${parsed.sum}:$${parsed.found}:$${parsed.has3}:$${parsed.len}:$${parsed.okStr}`\n")
+    let _ = vm.eval(src)?
+    assert vm.to_str(vm.get_export("out") ?? Value.Undefined) == "15:4:true:2:true"
+    }
+}
+
+test "try / catch / throw and optional chaining" {
+    provide { std.sys.Host } {
+    let vm = Vm.new(Limits.default())
+    let src = "let caught = \"none\"\n"
+        .concat("function boom() { throw \"bad_input\" }\n")
+        .concat("try { boom() } catch (e) { caught = e }\n")
+        .concat("const a = null\n")
+        .concat("const b = a?.nested.deep ?? \"fallback\"\n")
+        .concat("export const res = `$${caught}|$${b}`\n")
+    let _ = vm.eval(src)?
+    assert vm.to_str(vm.get_export("res") ?? Value.Undefined) == "bad_input|fallback"
+    }
+}
+
+test "sandbox: infinite loop hits StepLimit" {
+    provide { std.sys.Host } {
+    let vm = Vm.new(Limits { max_steps: 500, max_memory_bytes: 65536, max_call_depth: 32 })
+    let hit = (vm.eval("while (true) {}") catch { e => { assert e is .StepLimit { .. }; return } })
+    let _ = hit
+    assert false
+    }
+}
+
+test "sandbox: runaway allocation hits MemoryLimit" {
+    provide { std.sys.Host } {
+    let vm = Vm.new(Limits { max_steps: 100000, max_memory_bytes: 4096, max_call_depth: 32 })
+    let src = "let s = \"aaaaaaaaaa\"; while (true) { s = s + s }"
+    let hit = (vm.eval(src) catch { e => { assert e is .MemoryLimit { .. }; return } })
+    let _ = hit
+    assert false
+    }
+}
+
+test "sandbox: deep recursion hits CallDepthLimit" {
+    provide { std.sys.Host } {
+    let vm = Vm.new(Limits { max_steps: 100000, max_memory_bytes: 262144, max_call_depth: 16 })
+    let src = "function f(n) { return f(n + 1) }; f(0)"
+    let hit = (vm.eval(src) catch { e => { assert e is .CallDepthLimit { .. }; return } })
+    let _ = hit
+    assert false
+    }
+}
+
+test "sandbox: unmounted module import fails deny-by-default" {
+    provide { std.sys.Host } {
+    let vm = Vm.new(Limits.default())
+    let hit = (vm.eval("import { readFile } from \"fs\"") catch { e => { assert e is .ModuleNotMounted { .. }; return } })
+    let _ = hit
+    assert false
+    }
+}
+
+test "const reassignment is rejected at compile time" {
+    provide { std.sys.Host } {
+    let vm = Vm.new(Limits.default())
+    let hit = (vm.eval("const x = 1; x = 2") catch { e => { assert e is .Syntax { .. }; return } })
+    let _ = hit
+    assert false
+    }
+}
+
+test "import alias, export list, and try/catch across .map()" {
+    provide { std.sys.Host } {
+    let vm = Vm.new(Limits.default())
+    vm.mount("mathx", ["double"])
+    let src = "import { double as dbl } from \"mathx\"\n"
+        .concat("const arr = [1, 2, 3]\n")
+        .concat("const doubled = arr.map(x => dbl(x))\n")
+        .concat("let caught = \"\"\n")
+        .concat("try { arr.map(x => { if (x === 2) { throw \"two!\" } return x }) } catch (e) { caught = e }\n")
+        .concat("const summary = doubled.join(\"-\") + \"|\" + caught\n")
+        .concat("export { summary }\n")
+    let _ = vm.eval_with(src) { mod_name, fn_name, args, mut _v =>
+        if mod_name == "mathx" && fn_name == "double" {
+            if args[0] is .Num(n) { return Value.Num(n * 2.0) }
+        }
+        Value.Undefined
+    }?
+    assert vm.to_str(vm.get_export("summary") ?? Value.Undefined) == "2-4-6|two!"
+    }
+}
+
+test "for..of per-iteration closure capture and unmounted symbol" {
+    provide { std.sys.Host } {
+    let vm = Vm.new(Limits.default())
+    let src = "const fns = []\n"
+        .concat("for (const v of [10, 20, 30]) { fns.push(() => v) }\n")
+        .concat("export const total = fns[0]() + fns[1]() + fns[2]()\n")
+    let _ = vm.eval(src)?
+    assert vm.to_str(vm.get_export("total") ?? Value.Undefined) == "60"
+
+    vm.mount("hooks", ["on"])
+    let _ = (vm.eval("import { secret } from \"hooks\"") catch { e => { assert e is .SymbolNotMounted { .. }; return } })
+    assert false
+    }
+}
+
+// ==================== v0.2 TEST SUITE ====================
+
+test "v0.2 GC: 10,000 hook calls in one long-lived VM under 64 KiB cap" {
+    provide { std.sys.Host } {
+    let vm = Vm.new(Limits { max_steps: 100000, max_memory_bytes: 65536, max_call_depth: 64, max_duration_ms: 0 })
+    vm.mount("hooks", ["on"])
+    vm.mount("mail", ["send"])
+    let cb = Value.Undefined
+    let _ = vm.eval_with(order_hook_script()) { mod_name, fn_name, args, mut _v =>
+        if mod_name == "hooks" && fn_name == "on" { cb = args[1] }
+        Value.Undefined
+    }?
+    let order = build_order(mut vm, "ada@example.com", .Some("vip"), [
+        ("digital", "Blood Pocket Guide"),
+        ("physical", "Mug"),
+        ("digital", "VM Design Notes"),
+    ])?
+    vm.pin(cb)
+    vm.pin(order)
+    let sent_count: u64 = 0
+    loop (i: u64 = 0) {
+        if i >= 10000u64 { break }
+        vm.reset_steps()
+        let _ = vm.call_with(cb, [order]) { mod_name, fn_name, _args, mut _v =>
+            if mod_name == "mail" && fn_name == "send" { sent_count += 1u64 }
+            Value.Undefined
+        }?
+        continue(i + 1u64)
+    }
+    assert sent_count == 10000u64
+    assert vm.memory_used() < 65536u64
+    assert vm.gc_cycles() > 0u64
+    }
+}
+
+test "v0.2 multi-file script-to-script import, caching, and circular rejection" {
+    provide { std.sys.Host } {
+    let vm = Vm.new(Limits.default())
+    vm.mount("host", ["tick"])
+    let ticks: u64 = 0
+    vm.add_script("./counter.js", "import { tick } from \"host\"\ntick()\nexport const base = 10\n")
+    vm.add_script("./utils.js", "import { base } from \"./counter.js\"\nexport const score = (x, bonus = 5) => x + base + bonus\n")
+    let main_src = "import { base } from \"./counter.js\"\n"
+        .concat("import { score } from \"./utils.js\"\n")
+        .concat("export const out = score(20) + base\n")
+    let _ = vm.eval_with(main_src) { m, f, _a, mut _v =>
+        if m == "host" && f == "tick" { ticks += 1u64 }
+        Value.Undefined
+    }?
+    // counter.js imported twice (diamond) must only evaluate once
+    assert ticks == 1u64
+    assert vm.to_str(vm.get_export("out") ?? Value.Undefined) == "45"
+
+    // Circular import rejection
+    let vm2 = Vm.new(Limits.default())
+    vm2.add_script("./a.js", "import { b } from \"./b.js\"\nexport const a = b\n")
+    vm2.add_script("./b.js", "import { a } from \"./a.js\"\nexport const b = a\n")
+    let _ = (vm2.eval("import { a } from \"./a.js\"") catch { e => { assert e is .CircularImport { .. }; return } })
+    assert false
+    }
+}
+
+test "v0.2 runtime error line numbers and function names" {
+    provide { std.sys.Host } {
+    let vm = Vm.new(Limits.default())
+    let src = "function bad() {\n"
+        .concat("  const x = null\n")
+        .concat("  return x.missing\n")
+        .concat("}\n")
+        .concat("bad()\n")
+    let _ = (vm.eval(src) catch { e => {
+        if e is .Runtime { line, func, .. } {
+            assert line == 3u32
+            assert func == "bad"
+            return
+        }
+        assert false
+    } })
+    assert false
+    }
+}
+
+test "v0.2 wall-clock timeout" {
+    provide { std.sys.Host } {
+    let vm = Vm.new(Limits { max_steps: 50000000, max_memory_bytes: 65536, max_call_depth: 32, max_duration_ms: 15 })
+    let _ = (vm.eval("while (true) {}") catch { e => { assert e is .Timeout { .. }; return } })
+    assert false
+    }
+}
+
+test "v0.2 destructuring, spread, default params, typeof, ternary, break/continue, compound assign" {
+    provide { std.sys.Host } {
+    let vm = Vm.new(Limits.default())
+    let src = "const cust = { email: \"a@b.co\" }\n"
+        .concat("const { email, tier: t = \"standard\" } = cust\n")
+        .concat("const [first, second = 99] = [42]\n")
+        .concat("const merged = { ...cust, vip: true }\n")
+        .concat("const arr = [...[1, 2], 3]\n")
+        .concat("const add = (x, y = 10, z = x * 2) => x + y + z\n")
+        .concat("let acc = 2; acc *= 5; acc /= 2; acc += 3; acc -= 1\n")
+        .concat("let w = 0; let wsum = 0; while (w < 10) { w += 1; if (w === 3) continue; if (w === 6) break; wsum += w }\n")
+        .concat("let fsum = 0; for (const n of [1, 2, 3, 4, 5]) { if (n === 2) continue; if (n === 5) break; fsum += n }\n")
+        .concat("const types = `$${typeof email}:$${typeof first}:$${typeof merged.vip}:$${typeof add}:$${typeof null}`\n")
+        .concat("const tern = acc === 7 ? \"ok\" : \"no\"\n")
+        .concat("export const out = `$${email}|$${t}|$${first}|$${second}|$${merged.vip}|$${arr.join(\",\")}|$${add(3)}|$${wsum}|$${fsum}|$${types}|$${tern}`\n")
+    let _ = vm.eval(src)?
+    assert vm.to_str(vm.get_export("out") ?? Value.Undefined) == "a@b.co|standard|42|99|true|1,2,3|19|12|8|string:number:boolean:function:object|ok"
+    }
+}
+
+test "v0.2 Object, Array, String, Math built-ins" {
+    provide { std.sys.Host } {
+    let vm = Vm.new(Limits.default())
+    let src = "const o = { a: 1, b: 2 }\n"
+        .concat("const ks = Object.keys(o).join(\",\")\n")
+        .concat("const vs = Object.values(o).join(\",\")\n")
+        .concat("const es = Object.entries(o).map(e => `$${e[0]}=$${e[1]}`).join(\",\")\n")
+        .concat("const isA = `$${Array.isArray([1])}:$${Array.isArray(o)}`\n")
+        .concat("const xs = [3, 1, 4, 1, 5]\n")
+        .concat("const red = xs.reduce((a, b) => a + b, 0)\n")
+        .concat("const sm = xs.some(x => x > 4)\n")
+        .concat("const ev = xs.every(x => x > 0)\n")
+        .concat("const sl = xs.slice(1, 4).join(\",\")\n")
+        .concat("const fm = [1, 2].flatMap(x => [x, x * 10]).join(\",\")\n")
+        .concat("const sorted = [...xs].sort((a, b) => a - b).join(\",\")\n")
+        .concat("const st = \"Hello World\".replace(\"World\", \"Blood\").slice(0, 11).toLowerCase() + \"/\" + \"ab\".toUpperCase()\n")
+        .concat("const m = `$${Math.floor(2.9)}:$${Math.ceil(2.1)}:$${Math.round(2.6)}:$${Math.min(5, 2, 8)}:$${Math.max(5, 2, 8)}:$${Math.abs(-7)}`\n")
+        .concat("export const out = `$${ks}|$${vs}|$${es}|$${isA}|$${red}|$${sm}|$${ev}|$${sl}|$${fm}|$${sorted}|$${st}|$${m}`\n")
+    let _ = vm.eval(src)?
+    assert vm.to_str(vm.get_export("out") ?? Value.Undefined) == "a,b|1,2|a=1,b=2|true:false|14|true|true|1,4,1|1,10,2,20|1,1,3,4,5|hello blood/AB|2:3:3:2:8:7"
+    }
+}
+
+// ==================== v0.3 TEST SUITE ====================
+
+test "v0.3 multi-frame runtime stack traces across module and .map()" {
+    provide { std.sys.Host } {
+        let vm = Vm.new(Limits.default())
+        vm.add_script("./boom.js", "export function inner(v) {\n  return v.missing\n}\n")
+        let src = "import { inner } from \"./boom.js\"\n"
+            .concat("function middle(xs) {\n")
+            .concat("  return xs.map(x => inner(x))\n")
+            .concat("}\n")
+            .concat("middle([null])\n")
+        let _ = (vm.eval(src) catch { e => {
+            if e is .Runtime { line, func, trace, .. } {
+                assert func == "inner"
+                assert line == 2u32
+                assert trace.len() == 4u64
+                assert trace[0].func == "inner" && trace[0].line == 2u32
+                assert trace[1].func == "<arrow>" && trace[1].line == 3u32
+                assert trace[2].func == "middle" && trace[2].line == 3u32
+                assert trace[3].func == "<script>" && trace[3].line == 5u32
+                let msg = e.message()
+                assert msg.contains("at inner (line 2)")
+                assert msg.contains("at middle (line 3)")
+                assert msg.contains("at <script> (line 5)")
+                return
+            }
+            assert false
+        } })
+        assert false
+    }
+}
+
+test "v0.3 shared compiled Program reused across isolated VMs" {
+    provide { std.sys.Host } {
+        let src = "import { tenant } from \"ctx\"\n"
+            .concat("let count = 0\n")
+            .concat("export function bump(n) { count += n; return `$${tenant()}:$${count}` }\n")
+        let prog = compile(src)?
+
+        let vm1 = Vm.new(Limits.default())
+        vm1.mount("ctx", ["tenant"])
+        let _ = vm1.run_program_with(prog) { _m, _f, _a, mut v => v.str_val("alpha")? }?
+
+        let vm2 = Vm.new(Limits.default())
+        vm2.mount("ctx", ["tenant"])
+        let _ = vm2.run_program_with(prog) { _m, _f, _a, mut v => v.str_val("beta")? }?
+
+        let b1 = vm1.get_export("bump") ?? Value.Undefined
+        let b2 = vm2.get_export("bump") ?? Value.Undefined
+        let r1 = vm1.call_with(b1, [Value.Num(10.0)]) { _m, _f, _a, mut v => v.str_val("alpha")? }?
+        let r2 = vm2.call_with(b2, [Value.Num(3.0)]) { _m, _f, _a, mut v => v.str_val("beta")? }?
+        let r1b = vm1.call_with(b1, [Value.Num(5.0)]) { _m, _f, _a, mut v => v.str_val("alpha")? }?
+
+        assert vm1.to_str(r1) == "alpha:10"
+        assert vm2.to_str(r2) == "beta:3"
+        assert vm1.to_str(r1b) == "alpha:15"
+    }
+}
+
+test "v0.3 lazy on-demand module loader with caching and deny-by-default" {
+    provide { std.sys.Host } {
+        let vm = Vm.new(Limits.default())
+        let loaded: Vec<str> = []
+        let src = "import { total } from \"./pricing.js\"\n"
+            .concat("import { rate } from \"./tax.js\"\n")
+            .concat("export const out = `$${total(100)}@$${rate}`\n")
+        let _ = vm.eval_with_loader(
+            src,
+            { path =>
+                loaded.push(path.clone())
+                if path == "./pricing.js" {
+                    .Some("import { rate } from \"./tax.js\"\nexport const total = (p) => p + p * rate\n")
+                } else if path == "./tax.js" {
+                    .Some("export const rate = 0.2\n")
+                } else if path == "./unused.js" {
+                    .Some("export const nope = 1\n")
+                } else {
+                    .None
+                }
+            },
+            { _m, _f, _a, mut _v => Value.Undefined },
+        )?
+        assert vm.to_str(vm.get_export("out") ?? Value.Undefined) == "120@0.2"
+        // pricing.js loaded once, tax.js loaded once (cached on second import), unused.js never loaded
+        assert loaded.len() == 2u64
+        assert loaded[0] == "./pricing.js"
+        assert loaded[1] == "./tax.js"
+
+        // Returning None preserves deny-by-default ModuleNotMounted
+        let _ = (vm.eval_with_loader(
+            "import { secret } from \"./missing.js\"",
+            { _p => Option<str>.None },
+            { _m, _f, _a, mut _v => Value.Undefined },
+        ) catch { e => { assert e is .ModuleNotMounted { .. }; return } })
+        assert false
+    }
+}
