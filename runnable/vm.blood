@@ -1042,6 +1042,9 @@ priv fn Vm.call_builtin(
         .JsonGlobal => {
             if method == "stringify" {
                 let target = if argc > 0u64 { vm.stack[arg_start + 0] } else { Value.Undefined }
+                if target.json_omitted() {
+                    return ExecOut { val: Value.Undefined, unwound: false }
+                }
                 let js = json_stringify_depth(target, vm.heap, 0u64)?
                 return ExecOut { val: vm.heap.alloc_str(move js)?, unwound: false }
             }

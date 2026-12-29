@@ -464,6 +464,14 @@ pub fn Heap.mark_sweep(mut h: Heap, move roots: Vec<Value>, open_cells: Vec<u32>
     h.gc_cycles += 1u64
 }
 
+// Values that JSON cannot represent: undefined and functions.
+pub fn Value.json_omitted(v: Value) -> bool {
+    match v {
+        .Undefined | .Closure(_) | .HostFn(_) | .ObjectGlobal | .ArrayGlobal => true,
+        _ => false,
+    }
+}
+
 pub fn Value.is_nullish(v: Value) -> bool {
     match v {
         .Undefined => true,
@@ -730,7 +738,7 @@ priv fn TextBuf.json(mut buf: TextBuf, v: Value, h: Heap, depth: u64) fails { Es
                 let first = true
                 for i in 0..o.keys.len() {
                     let val = o.vals[i]
-                    if !(val is .Undefined) && !(val is .Closure(_)) && !(val is .HostFn(_)) {
+                    if !val.json_omitted() {
                         if !first { buf.out.push(",") }
                         first = false
                         buf.json_str(h, o.keys[i])?
@@ -741,6 +749,7 @@ priv fn TextBuf.json(mut buf: TextBuf, v: Value, h: Heap, depth: u64) fails { Es
             }
             buf.out.push("}")
         }
+        .JsonGlobal | .MathGlobal => buf.out.push("{}"),
         _ => buf.out.push("null"),
     }
 }
