@@ -912,39 +912,51 @@ priv fn Vm.call_builtin(
                 let has_cmp = argc > 0u64 && !(vm.stack[arg_start + 0] is .Undefined)
                 let cmp = if has_cmp { vm.stack[arg_start + 0] } else { Value.Undefined }
                 let n = vm.heap.arr_len(aid)
-                let held = vm.stack.len()
-                vm.push(Value.Undefined)
-                vm.push(Value.Undefined)
-                // Stable in-place insertion sort
-                loop (i: u64 = 1) {
-                    if i >= n { break }
-                    let key = vm.heap.arr_get(aid, i)
-                    let j = i
-                    loop () {
-                        if j == 0u64 { break }
-                        // Insertion sort is quadratic; charge it against the limits.
-                        vm.hold(held, key)
-                        vm.charge_step()?
-                        let prev = vm.heap.arr_get(aid, j - 1u64)
-                        let gt = if has_cmp {
-                            vm.hold(held + 1u64, prev)
-                            let r = vm.invoke_callback(cmp, prev, key, 2u64)?
-                            if r.unwound { return r }
-                            if r.val is .Num(d) { d > 0.0 } else { false }
-                        } else {
-                            let ord = std.text.cmp(prev.stringify(vm.heap)?, key.stringify(vm.heap)?)
-                            ord is .Greater
+                // Stable bottom-up merge sort over two scratch arrays that stay on
+                // the stack. The receiver is only written once sorting succeeds.
+                let src_arr = vm.heap.alloc_array(vm.heap.arrays[aid.to_u64()].items.clone())?
+                vm.push(src_arr)
+                let dst_arr = vm.heap.alloc_array(vm.heap.arrays[aid.to_u64()].items.clone())?
+                vm.push(dst_arr)
+                let src = match src_arr { .Array(id) => id, _ => 0u32 }
+                let dst = match dst_arr { .Array(id) => id, _ => 0u32 }
+                let width: u64 = 1
+                while width < n {
+                    let lo: u64 = 0
+                    while lo < n {
+                        let mid = std.num.min(lo + width, n)
+                        let hi = std.num.min(mid + width, n)
+                        let l = lo
+                        let r = mid
+                        for k in lo..hi {
+                            vm.charge_step()?
+                            let take_right = if l >= mid { true } else if r >= hi { false } else {
+                                let a = vm.heap.arr_get(src, l)
+                                let b = vm.heap.arr_get(src, r)
+                                if has_cmp {
+                                    let out = vm.invoke_callback(cmp, a, b, 2u64)?
+                                    if out.unwound { return out }
+                                    if out.val is .Num(d) { d > 0.0 } else { false }
+                                } else {
+                                    std.text.cmp(a.stringify(vm.heap)?, b.stringify(vm.heap)?) is .Greater
+                                }
+                            }
+                            if take_right {
+                                vm.heap.arr_set(dst, k, vm.heap.arr_get(src, r))?
+                                r += 1u64
+                            } else {
+                                vm.heap.arr_set(dst, k, vm.heap.arr_get(src, l))?
+                                l += 1u64
+                            }
                         }
-                        if gt {
-                            vm.heap.arr_set(aid, j, prev)?
-                            j -= 1u64
-                            continue()
-                        }
-                        break
+                        lo = hi
                     }
-                    vm.heap.arr_set(aid, j, key)?
-                    continue(i + 1u64)
+                    let t = src
+                    src = dst
+                    dst = t
+                    width *= 2u64
                 }
+                for i in 0..n { vm.heap.arr_set(aid, i, vm.heap.arr_get(src, i))? }
                 return ExecOut { val: recv, unwound: false }
             }
             fail vm.rt_err("unknown array method '$method'")
