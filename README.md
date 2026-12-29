@@ -208,7 +208,7 @@ The corpus covers the language, built-ins, limits, nesting, and hardening behavi
 ```sh
 blood build runnable_conformance.main --release -o runnable-conformance
 ./runnable-conformance             # reads conformance/; exits 1 on any mismatch
-# conformance: cases=43 passed=43 failed=0
+# conformance: cases=50 passed=50 failed=0
 ```
 
 The runner also fails when a script has no `.expected` file or an `.expected` file has no script. A future `runnable-rust` implementation must pass the same `conformance/` corpus unchanged.

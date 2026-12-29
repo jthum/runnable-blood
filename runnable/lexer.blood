@@ -87,6 +87,7 @@ pub fn Lexer.new(move src: str) -> Lexer {
     Lexer { src: move src, pos: 0, line: 1, tpl_depths: [] }
 }
 
+@inline
 priv fn is_alpha(b: u8) -> bool {
     (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || b == 95u8 || b == 36u8
 }
@@ -97,10 +98,12 @@ pub fn Token.is_name(t: Token) -> bool {
         && t.kind != TokKind.TplTail && t.text.len() > 0u64 && is_alpha(t.text.byte(0u64))
 }
 
+@inline
 priv fn is_digit(b: u8) -> bool {
     b >= 48u8 && b <= 57u8
 }
 
+@inline
 priv fn is_alnum(b: u8) -> bool {
     is_alpha(b) || is_digit(b)
 }

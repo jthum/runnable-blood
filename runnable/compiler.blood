@@ -90,6 +90,8 @@ priv struct Compiler {
     fns: Vec<FnState>,
     nesting: u32 = 0,
     overflow: bool = false,
+    hoists: HoistIndex = HoistIndex {},
+    prev_end: u64 = 0, // source offset just past 'prev'
 }
 
 priv fn Compiler.enter(mut c: Compiler) fails { EsError } {
@@ -117,6 +119,7 @@ priv fn Compiler.line(c: Compiler) -> u32 {
 }
 
 priv fn Compiler.advance(mut c: Compiler) fails { EsError } {
+    c.prev_end = c.lx.pos
     let next_tok = c.lx.next()?
     c.prev = move c.cur
     c.cur = move next_tok
@@ -465,7 +468,7 @@ priv fn Compiler.finish_fn(mut c: Compiler, may_expr: bool) fails { EsError } {
         c.emit_u8(OP_RETURN)
     } else {
         c.expect(TokKind.LBrace, "expected '{' before function body")?
-        c.hoist_scope()?
+        c.hoist_scope(c.prev_end)?
         loop () {
             if c.check(TokKind.RBrace) || c.check(TokKind.Eof) { break }
             c.parse_stmt()?
@@ -1006,14 +1009,14 @@ priv fn Compiler.declare_pattern(mut c: Compiler, mut items: Vec<DestructItem>, 
 }
 
 
-// True when 'name' is a hoisted binding of the current scope that its
-// declaration has not reached yet.
 // Marks a binding initialized: later reads and writes need no dead-zone check.
 priv fn Compiler.mark_initialized(mut c: Compiler, slot: u16) {
     let idx = c.cur_fn_idx()
     c.fns[idx].locals[slot.to_u64()].pending = false
 }
 
+// True when 'name' is a hoisted binding of the current scope that its
+// declaration has not reached yet.
 priv fn Compiler.hoisted_here(c: Compiler, name: str) -> bool {
     let idx = c.cur_fn_idx()
     let depth = c.fns[idx].scope_depth
@@ -1034,84 +1037,321 @@ priv fn Compiler.hoist_name(mut c: Compiler, move name: str) fails { EsError } {
     c.fns[idx].locals[slot.to_u64()].pending = true
 }
 
-// Lexical bindings are in scope throughout their block, so collect the
-// let/const/import names of this scope before compiling it and reserve each
-// slot, uninitialized. Nested blocks, loop heads and function bodies are skipped.
-priv fn Compiler.hoist_scope(mut c: Compiler) fails { EsError } {
-    let saved = c.save_pos()
-    let names: Vec<str> = []
-    let depth: u32 = 0
+// ---------- Hoisting ----------
+//
+// Lexical bindings are in scope throughout their block, so each block's
+// let/const/import names must be known before the block is compiled. One pass
+// over the source collects them for every brace group at once.
+
+priv const NO_HOIST: u64 = 0xFFFFFFFFFFFFFFFFu64
+
+// A hoisted name as a span of the source, linked to the next in its group.
+@derive(Copy)
+priv struct HoistName {
+    start: u64,
+    end: u64,
+    next: u64,
+}
+
+// A brace group, keyed by the source offset just past its '{' (0 at top level).
+@derive(Copy)
+priv struct HoistGroup {
+    key: u64,
+    head: u64 = 0xFFFFFFFFFFFFFFFFu64,
+    tail: u64 = 0xFFFFFFFFFFFFFFFFu64,
+    mute: u64 = 0, // while scanning: keywords before this offset are skipped
+}
+
+priv struct HoistIndex {
+    groups: Vec<HoistGroup> = [], // ascending by key
+    names: Vec<HoistName> = [],
+    cursor: u64 = 0,
+}
+
+priv fn HoistIndex.add(mut ix: HoistIndex, g: u64, start: u64, end: u64) {
+    let at = ix.names.len()
+    ix.names.push(HoistName { start: start, end: end, next: NO_HOIST })
+    let tail = ix.groups[g].tail
+    if tail == NO_HOIST { ix.groups[g].head = at } else { ix.names[tail].next = at }
+    ix.groups[g].tail = at
+}
+
+// First name of the group with this key. Groups are mostly entered in order.
+priv fn HoistIndex.first(mut ix: HoistIndex, key: u64) -> u64 {
+    let n = ix.groups.len()
+    let i = ix.cursor
+    if i < n && ix.groups[i].key <= key {
+        while i < n && ix.groups[i].key < key { i += 1u64 }
+    } else {
+        let hi = n
+        i = 0u64
+        while i < hi {
+            let mid = (i + hi) / 2u64
+            if ix.groups[mid].key < key { i = mid + 1u64 } else { hi = mid }
+        }
+    }
+    if i >= n || ix.groups[i].key != key { return NO_HOIST }
+    ix.cursor = i
+    ix.groups[i].head
+}
+priv fn word_end(bytes: [u8], start: u64) -> u64 {
+    let n = bytes.len()
+    let i = start + 1u64
+    while i < n && is_alnum(bytes[i]) { i += 1u64 }
+    i
+}
+
+// Offset of the next token at or after 'from', or NO_HOIST in an open comment.
+priv fn skip_trivia(bytes: [u8], from: u64) -> u64 {
+    let n = bytes.len()
+    let i = from
+    while i < n {
+        let b = bytes[i]
+        if b == ' ' || b == '\n' || b == '\t' || b == '\r' {
+            i += 1u64
+        } else if b == '/' && i + 1u64 < n && bytes[i + 1u64] == '/' {
+            i += 2u64
+            while i < n && bytes[i] != '\n' { i += 1u64 }
+        } else if b == '/' && i + 1u64 < n && bytes[i + 1u64] == '*' {
+            i += 2u64
+            while i + 1u64 < n && !(bytes[i] == '*' && bytes[i + 1u64] == '/') { i += 1u64 }
+            if i + 1u64 >= n { return NO_HOIST }
+            i += 2u64
+        } else {
+            return i
+        }
+    }
+    i
+}
+
+// End of the string or template chunk opened at 'open' (a quote, a backtick,
+// or the '}' that resumes a template), or NO_HOIST if it does not lex.
+priv fn skip_literal(bytes: [u8], mut lx: Lexer, open: u64, quote: u8) -> u64 {
+    let n = bytes.len()
+    let i = open + 1u64
+    while i < n {
+        let b = bytes[i]
+        if b == quote { return i + 1u64 }
+        if b == '\\' {
+            if i + 1u64 >= n { return NO_HOIST }
+            let e = bytes[i + 1u64]
+            if is_digit(e) || e == 'x' || e == 'u' {
+                // Leave numeric escapes to the real lexer.
+                lx.pos = open
+                lx.tpl_depths.clear()
+                if bytes[open] == '}' { lx.tpl_depths.push(0u32) }
+                let _ = lx.next() catch { _ => return NO_HOIST }
+                return lx.pos
+            }
+            i += 2u64
+            continue
+        }
+        if quote == 96u8 {
+            if b == '$' && i + 1u64 < n && bytes[i + 1u64] == '{' { return i + 2u64 }
+        } else if b == '\n' {
+            return NO_HOIST
+        }
+        i += 1u64
+    }
+    NO_HOIST
+}
+
+// Reads the names of a destructuring pattern after its opening bracket.
+// Returns the offset just past the pattern.
+priv fn HoistIndex.read_pattern(mut ix: HoistIndex, g: u64, mut lx: Lexer, object: bool) -> u64 {
+    let close = if object { TokKind.RBrace } else { TokKind.RBracket }
+    let inner: u32 = 0
+    let want = true
+    lx.tpl_depths.clear()
     loop () {
-        let k = c.cur.kind
-        if k == TokKind.Eof { break }
-        if k == TokKind.RBrace && depth == 0u32 { break }
-        if depth == 0u32 && (k == TokKind.KwLet || k == TokKind.KwConst) {
-            c.advance()?
-            if c.check(TokKind.Ident) {
-                names.push(c.cur.text.clone())
-            } else if c.check(TokKind.LBrace) || c.check(TokKind.LBracket) {
-                let close = if c.check(TokKind.LBrace) { TokKind.RBrace } else { TokKind.RBracket }
-                let object = c.check(TokKind.LBrace)
-                let inner: u32 = 0
-                let want = true
-                loop () {
-                    c.advance()?
-                    let t = c.cur.kind
-                    if t == TokKind.Eof { break }
-                    if inner == 0u32 && t == close { break }
-                    if t == TokKind.LParen || t == TokKind.LBracket || t == TokKind.LBrace || t == TokKind.TplHead { inner += 1u32 }
-                    else if t == TokKind.TplTail || t == TokKind.RParen || t == TokKind.RBracket || t == TokKind.RBrace { if inner > 0u32 { inner -= 1u32 } }
-                    else if inner == 0u32 && t == TokKind.Comma { want = true }
-                    else if inner == 0u32 && t == TokKind.Eq { want = false }
-                    else if inner == 0u32 && t == TokKind.Colon && object { want = true }
-                    else if inner == 0u32 && t == TokKind.Ident && want {
-                        names.push(c.cur.text.clone())
-                        want = false
-                    }
-                    continue()
-                }
-            }
-            continue()
+        let before = lx.pos
+        let tok = lx.next() catch { _ => return before }
+        let t = tok.kind
+        if t == TokKind.Eof { return before }
+        if inner == 0u32 && t == close { return lx.pos }
+        if t == TokKind.LParen || t == TokKind.LBracket || t == TokKind.LBrace || t == TokKind.TplHead { inner += 1u32 }
+        else if t == TokKind.TplTail || t == TokKind.RParen || t == TokKind.RBracket || t == TokKind.RBrace {
+            if inner == 0u32 { return before }
+            inner -= 1u32
         }
-        if depth == 0u32 && k == TokKind.KwImport {
-            loop () {
-                c.advance()?
-                let t = c.cur.kind
-                if t == TokKind.Eof || t == TokKind.RBrace { break }
-                if t == TokKind.Ident { names.push(c.cur.text.clone()) }
-                if t == TokKind.KwAs {
-                    c.advance()?
-                    if names.len() > 0u64 { let _ = names.pop() catch { std.NotFound => "" } }
-                    if c.cur.kind == TokKind.Ident { names.push(c.cur.text.clone()) }
-                }
-                continue()
-            }
-            c.advance()?
-            continue()
+        else if inner == 0u32 && t == TokKind.Comma { want = true }
+        else if inner == 0u32 && t == TokKind.Eq { want = false }
+        else if inner == 0u32 && t == TokKind.Colon && object { want = true }
+        else if inner == 0u32 && t == TokKind.Ident && want {
+            ix.add(g, lx.pos - tok.text.len(), lx.pos)
+            want = false
         }
-        if depth == 0u32 && k == TokKind.KwFor {
-            // Skip the loop head: its variable belongs to the loop's own scope.
-            let parens: u32 = 0
-            loop () {
-                c.advance()?
-                let t = c.cur.kind
-                if t == TokKind.Eof { break }
-                if t == TokKind.LParen { parens += 1u32 }
-                if t == TokKind.RParen {
-                    if parens <= 1u32 { break }
-                    parens -= 1u32
-                }
-                continue()
-            }
-            continue()
-        }
-        if k == TokKind.LBrace { depth += 1u32 }
-        if k == TokKind.RBrace { depth -= 1u32 }
-        c.advance()?
         continue()
     }
-    c.restore_pos(move saved)
-    for n in names { c.hoist_name(n.clone())? }
+}
+
+// Reads the names of an import clause after its '{'. Returns the offset just past '}'.
+priv fn HoistIndex.read_import(mut ix: HoistIndex, g: u64, mut lx: Lexer) -> u64 {
+    let last = NO_HOIST
+    lx.tpl_depths.clear()
+    loop () {
+        let before = lx.pos
+        let tok = lx.next() catch { _ => return before }
+        let t = tok.kind
+        if t == TokKind.RBrace { return lx.pos }
+        if t == TokKind.Eof || t == TokKind.LBrace { return before }
+        if t == TokKind.Ident {
+            last = ix.names.len()
+            ix.add(g, lx.pos - tok.text.len(), lx.pos)
+        } else if t == TokKind.KwAs {
+            let alias = lx.next() catch { _ => return before }
+            if alias.kind == TokKind.Ident {
+                let start = lx.pos - alias.text.len()
+                if last != NO_HOIST {
+                    ix.names[last].start = start
+                    ix.names[last].end = lx.pos
+                    last = NO_HOIST
+                } else {
+                    ix.add(g, start, lx.pos)
+                }
+            } else if alias.kind == TokKind.RBrace {
+                return lx.pos
+            }
+        }
+        continue()
+    }
+}
+
+// Classifies a word: 'd' let or const, 'f' for, 'i' import, 0 anything else.
+priv fn decl_keyword(src: str, bytes: [u8], s: u64, e: u64) -> u8 {
+    let b = bytes[s]
+    let len = e - s
+    if !((len == 3u64 && (b == 'l' || b == 'f')) || (len == 5u64 && b == 'c') || (len == 6u64 && b == 'i')) { return 0u8 }
+    match src[s..e] {
+        "let" => 'd',
+        "const" => 'd',
+        "for" => 'f',
+        "import" => 'i',
+        _ => 0u8,
+    }
+}
+
+priv fn is_plain_punct(b: u8) -> bool {
+    match b {
+        '[' => true, ']' => true, ',' => true, '.' => true, ':' => true, ';' => true,
+        '?' => true, '<' => true, '>' => true, '+' => true, '-' => true, '*' => true,
+        '%' => true, '\t' => true, '\r' => true,
+        _ => is_digit(b),
+    }
+}
+
+// Collects every group's hoisted names. Returns false at a byte the lexer
+// would reject, so the caller can report that error.
+priv fn HoistIndex.scan(mut ix: HoistIndex, src: str, mut lx: Lexer) -> bool {
+    let bytes: [u8] = src
+    let n = bytes.len()
+    ix.groups.push(HoistGroup { key: 0u64 })
+    let open: Vec<u64> = [0u64]
+    let tpls: Vec<u64> = []        // nesting at which each template substitution opened
+    let fors: Vec<(u64, u64)> = [] // (group, paren level) of each for head being skipped
+    let level = n + 1u64           // paren balance, offset so it stays positive
+    let g: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let b = bytes[i]
+        if b == ' ' || b == '\n' { i += 1u64; continue }
+        if is_alpha(b) {
+            let end = word_end(bytes, i)
+            let kw = decl_keyword(src, bytes, i, end)
+            if kw != 0u8 && i >= ix.groups[g].mute {
+                if kw == 'f' {
+                    // A for head's variable belongs to the loop's own scope.
+                    fors.push((g, level))
+                    ix.groups[g].mute = NO_HOIST
+                } else {
+                    let s = skip_trivia(bytes, end)
+                    if s == NO_HOIST { return false }
+                    let c = if s < n { bytes[s] } else { 0u8 }
+                    if kw == 'i' {
+                        if c == '{' {
+                            lx.pos = s + 1u64
+                            let stop = ix.read_import(g, mut lx)
+                            ix.groups[g].mute = stop
+                        }
+                    } else if is_alpha(c) {
+                        let e = word_end(bytes, s)
+                        if keyword_kind(src[s..e]) == TokKind.Ident {
+                            ix.add(g, s, e)
+                            i = e
+                            continue
+                        }
+                    } else if c == '{' || c == '[' {
+                        lx.pos = s + 1u64
+                        let stop = ix.read_pattern(g, mut lx, c == '{')
+                        ix.groups[g].mute = stop
+                    }
+                }
+            }
+            i = end
+            continue
+        }
+        i += 1u64
+        if is_plain_punct(b) { continue }
+        if b == '(' { level += 1u64; continue }
+        if b == ')' {
+            level -= 1u64
+            while fors.len() > 0u64 && level <= fors[fors.len() - 1u64].1 {
+                let f = fors.pop() ?? (0u64, 0u64)
+                ix.groups[f.0].mute = 0u64
+            }
+            continue
+        }
+        if b == '{' {
+            g = ix.groups.len()
+            ix.groups.push(HoistGroup { key: i })
+            open.push(g)
+            continue
+        }
+        let quote = b
+        if b == '}' {
+            if tpls.len() == 0u64 || tpls[tpls.len() - 1u64] != open.len() {
+                if open.len() == 1u64 { return true }
+                if fors.len() > 0u64 && fors[fors.len() - 1u64].0 == g { let _ = fors.pop() ?? (0u64, 0u64) }
+                let _ = open.pop() ?? 0u64
+                g = open[open.len() - 1u64]
+                continue
+            }
+            let _ = tpls.pop() ?? 0u64
+            quote = 96u8
+        }
+        if quote == '"' || quote == 39u8 || quote == 96u8 {
+            i = skip_literal(bytes, mut lx, i - 1u64, quote)
+            if i == NO_HOIST { return false }
+            if quote == 96u8 && bytes[i - 1u64] == '{' { tpls.push(open.len()) }
+            continue
+        }
+        if b == '/' {
+            let e = skip_trivia(bytes, i - 1u64)
+            if e == NO_HOIST { return false }
+            if e > i { i = e }
+            continue
+        }
+        if b == '=' || b == '!' {
+            if i < n && bytes[i] == '=' {
+                if i + 1u64 >= n || bytes[i + 1u64] != '=' { return false }
+                i += 2u64
+            }
+            continue
+        }
+        if (b == '&' || b == '|') && i < n && bytes[i] == b { i += 1u64; continue }
+        return false
+    }
+    true
+}
+
+// Reserves a slot, uninitialized, for each name the scope opened at 'key' declares.
+priv fn Compiler.hoist_scope(mut c: Compiler, key: u64) fails { EsError } {
+    let at = c.hoists.first(key)
+    while at != NO_HOIST {
+        let h = c.hoists.names[at]
+        c.hoist_name(c.lx.src[h.start..h.end].clone())?
+        at = h.next
+    }
 }
 
 priv fn Compiler.parse_var_decl(mut c: Compiler, is_const: bool, do_export: bool) fails { EsError } {
@@ -1417,7 +1657,7 @@ priv fn Compiler.parse_export(mut c: Compiler) fails { EsError } {
 
 priv fn Compiler.parse_block(mut c: Compiler) fails { EsError } {
     c.begin_scope()
-    c.hoist_scope()?
+    c.hoist_scope(c.prev_end)?
     loop () {
         if c.check(TokKind.RBrace) || c.check(TokKind.Eof) { break }
         c.parse_stmt()?
@@ -1695,6 +1935,17 @@ priv fn Compiler.stmt_inner(mut c: Compiler) fails { EsError } {
 
 pub fn compile(source: str) -> Program fails { EsError } {
     let lx = Lexer.new(source.clone())
+    let hoists = HoistIndex {}
+    let scanned = hoists.scan(source, mut lx)
+    lx.pos = 0u64
+    lx.line = 1u32
+    lx.tpl_depths.clear()
+    if !scanned {
+        // A lexical error anywhere is reported before any syntax error.
+        while lx.next()?.kind != TokKind.Eof {}
+        lx.pos = 0u64
+        lx.line = 1u32
+    }
     let first = lx.next()?
     let dummy = Token { kind: TokKind.Eof, text: "", num: 0.0, line: 1 }
     let c = Compiler {
@@ -1703,8 +1954,9 @@ pub fn compile(source: str) -> Program fails { EsError } {
         prev: move dummy,
         protos: [],
         fns: [FnState.new("<script>", 0u16)],
+        hoists: move hoists,
     }
-    c.hoist_scope()?
+    c.hoist_scope(0u64)?
     loop () {
         if c.check(TokKind.Eof) { break }
         c.parse_stmt()?
