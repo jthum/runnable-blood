@@ -913,18 +913,23 @@ priv fn Vm.call_builtin(
                 return ExecOut { val: vm.heap.alloc_str(move out_s)?, unwound: false }
             }
             if method == "slice" {
-                let n = s.len()
+                let n = s.char_count()
                 let s_idx = if argc > 0u64 && vm.stack[arg_start + 0] is .Num(x) { clamp_slice_idx(x, n) } else { 0u64 }
                 let e_idx = if argc > 1u64 && vm.stack[arg_start + 1] is .Num(y) { clamp_slice_idx(y, n) } else { n }
-                let s_at = s.floor_char_boundary(s_idx)
-                let e_at = s.floor_char_boundary(e_idx)
+                let s_at = char_offset(s, s_idx)
+                let e_at = char_offset(s, e_idx)
                 let sub = if s_at < e_at { s[s_at..e_at].clone() } else { "" }
                 return ExecOut { val: vm.heap.alloc_str(move sub)?, unwound: false }
             }
             if method == "split" {
-                let sep = if argc > 0u64 { vm.stack[arg_start + 0].stringify(vm.heap)? } else { "" }
                 let out_arr = vm.heap.alloc_array([])?
                 let out_id = match out_arr { .Array(id) => id, _ => 0u32 }
+                // Without a separator the whole string is the only part, as in ES.
+                if argc == 0u64 || vm.stack[arg_start] is .Undefined {
+                    vm.heap.arr_push(out_id, recv)?
+                    return ExecOut { val: out_arr, unwound: false }
+                }
+                let sep = vm.stack[arg_start].stringify(vm.heap)?
                 if sep.len() == 0u64 {
                     let n = s.len()
                     loop (i: u64 = 0) {
@@ -1408,7 +1413,7 @@ priv fn Vm.exec_loop(
                     else { Value.Undefined }
                 }
                 .Str(sid) => {
-                    if prop == "length" { Value.Num(vm.heap.get_str(sid).len().to_f64()) }
+                    if prop == "length" { Value.Num(if vm.heap.strings.get_view(sid.to_u64()) is .Some(s) { s.char_count().to_f64() } else { 0.0 }) }
                     else { Value.Undefined }
                 }
                 .Null => fail vm.rt_err("cannot read property '$prop' of null"),
@@ -1443,9 +1448,11 @@ priv fn Vm.exec_loop(
                 .Object(oid) => vm.heap.obj_get(oid, idx_v.stringify(vm.heap)?),
                 .Str(sid) => {
                     if idx_v is .Num(n) && n >= 0.0 {
-                        let s = vm.heap.get_str(sid)
-                        let u = n.to_u64()
-                        if u < s.len() && s.is_char_boundary(u) { vm.heap.alloc_str(s[u..next_char(s, u)].clone())? } else { Value.Undefined }
+                        let ch = if vm.heap.strings.get_view(sid.to_u64()) is .Some(s) {
+                            let u = if n < s.len().to_f64() { char_offset(s, n.to_u64()) } else { s.len() }
+                            if u < s.len() { s[u..next_char(s, u)].clone() } else { "" }
+                        } else { "" }
+                        if ch.len() > 0u64 { vm.heap.alloc_str(move ch)? } else { Value.Undefined }
                     } else { Value.Undefined }
                 }
                 _ => fail vm.rt_err("cannot index non-collection"),

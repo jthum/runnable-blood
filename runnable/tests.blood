@@ -770,8 +770,8 @@ test "hardening: hostile values fail cleanly instead of crashing" {
             assert msg != "ok"
             if i >= 5u64 { assert msg.contains("Uncaught") }
         }
-        let u = vm.eval(r#"const s = "é\é"; [s[0], s[1] === undefined, s.split("").length, s.slice(1), JSON.stringify({ "é": "ü" }), JSON.parse('"\\u00e9"')].join("|")"#)?
-        assert vm.to_str(u) == r#"é|true|2|éé|{"é":"ü"}|é"#
+        let u = vm.eval(r#"const s = "é\é"; [s[0], s[2] === undefined, s.split("").length, s.slice(1), JSON.stringify({ "é": "ü" }), JSON.parse('"\\u00e9"')].join("|")"#)?
+        assert vm.to_str(u) == r#"é|true|2|é|{"é":"ü"}|é"#
     }
 }
 

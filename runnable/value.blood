@@ -509,6 +509,19 @@ pub fn next_char(s: str, i: u64) -> u64 {
     end
 }
 
+// String positions count Unicode scalar values. This is the byte offset of
+// position 'n', or the end of 's' when 's' is shorter.
+priv fn char_offset(s: str, n: u64) -> u64 {
+    if s.is_ascii() { return if n < s.len() { n } else { s.len() } }
+    let at: u64 = 0
+    let left = n
+    while left > 0u64 && at < s.len() {
+        at = next_char(s, at)
+        left -= 1u64
+    }
+    at
+}
+
 priv const MAX_TEXT_DEPTH: u64 = 64
 
 // Bounded text output for serializing nested values. Shared substructure can expand
