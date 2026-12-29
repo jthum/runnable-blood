@@ -27,16 +27,24 @@ A lean, pure-Blood bytecode compiler and sandboxed VM for a synchronous, strict 
 - **Build-time capability bound:** `runnable/package.blood` declares `caps: [.Clock]`, and embedding packages grant the same in their `Dep`. Blood checks this for downloaded dependencies. For a local workspace path, Blood bounds what the package can `provide` but not access passed in by a caller, so the `needs { std.sys.Clock }` signatures are what show it there.
 - **Strict import default:** under `Host.Strict`, and under any custom host that does not write `resolve`, only the entry script may import mounted capabilities. A script it imports gets none, and trying raises `EsError.ImportDenied`. Imported scripts can still import other registered scripts, which run under the same restriction. For trusted code where every script should see every capability, provide `Host.Permissive`.
 - **Resource limits (`Limits`):**
-  - `max_steps`: aborts infinite loops (`EsError.StepLimit`). `sort` comparisons also count.
+  - `max_steps`: aborts infinite loops (`EsError.StepLimit`). See [Resource Budgets](#resource-budgets).
   - `max_memory_bytes`: arena byte accounting with automatic mark-sweep GC (`EsError.MemoryLimit`)
   - `max_call_depth`: blocks runaway recursion and long import chains (`EsError.CallDepthLimit`)
-  - `max_duration_ms`: optional wall-clock timeout checked every 1,024 steps (`EsError.Timeout`). Set it when untrusted scripts get a large memory or step budget, because most built-in work on large values counts as one step.
+  - `max_duration_ms`: optional wall-clock timeout checked every 1,024 steps and after each host call (`EsError.Timeout`). Set it for untrusted scripts.
 - **Bounded nesting:** the compiler rejects nesting beyond `MAX_NESTING` (256 active statement and expression levels, roughly 250 parentheses or 85 nested function expressions) with a `SyntaxError`. String conversion and `JSON` stop at 64 levels and cap their output; cyclic arrays stringify as in ES.
 - **Uncatchable sandbox errors:** JS `try`/`catch` cannot catch limit, timeout, or import errors.
 - **Isolation between VMs:** each `Vm` has its own heap, even when sharing a compiled `Program`.
 - **Multi-frame stack traces:** runtime errors and uncaught throws include function names and line numbers.
 
-**Maturity:** Runnable has had one fuzzing pass (see `fuzz/`) and a set of adversarial tests. It is not battle-tested like Luau, which has faced years of attackers. Compile time and compiled bytecode are not charged against `Limits`, so cap source size in the host, and keep `max_call_depth` modest because callbacks and imports use the native stack. For hostile third-party code, consider process-level isolation as well.
+**Maturity:** Runnable has had one fuzzing pass (see `fuzz/`) and a set of adversarial tests. It is not battle-tested like Luau, which has faced years of attackers. Compile time and compiled bytecode are not charged against `Limits` (see below), so cap source size in the host, and keep `max_call_depth` modest because callbacks and imports use the native stack. For hostile third-party code, consider process-level isolation as well.
+
+## Resource Budgets
+- **Per run:** every `eval`, `run` and `call` starts with a fresh step budget and a fresh deadline. Imported modules and callbacks share the budget of the run that loads or invokes them. After a run, `vm.steps` holds what it used. For a limit across several runs, add those up in the host and lower `vm.limits.max_steps` before the next one. The memory cap covers the whole VM.
+- **Steps:** one per instruction and one per element moved by `sort`. Native work adds one step per 256 bytes touched, counting an array element as 16 bytes and a property as 40: string methods, `length` and indexing of long strings, concatenation, `join`, `includes`, `slice`, spread, `flatMap` copying, array growth, `Object.*` and `JSON.*`. Operations under 256 bytes add nothing. Comparing two long strings is not charged separately, and `JSON.stringify` is charged for its output only after building it, though that output is capped.
+- **Timeouts:** cooperative. A run stops at the next check after the deadline, so it can overshoot by up to 1,024 steps or one native operation. Compilation is not timed. Time spent in a host call counts, but Runnable cannot interrupt the host: give slow host operations their own timeout. There is no separate cancellation call.
+- **Memory:** `vm.memory_used()` is a logical estimate of live strings, arrays, objects, closures, captured variables and retained handles. It excludes the value stack and frames, compiled bytecode, registered sources, module and host-function records, spare capacity the allocator keeps, collector scratch space, and temporary buffers inside built-ins. `join`, string conversion and `JSON.stringify` stop building once their output would pass the cap. Other built-ins may hold a temporary copy of their input, and `split` builds its list of parts before charging it. Process memory will therefore be higher than `memory_used()`.
+- **Collection:** checked every 64 steps and after `vm.call`, once the heap is 75% full and has grown by half the space left after the previous collection (at least 1/32 of the cap). Concatenation, spread and built-ins also collect first when their estimated result would not fit. Other allocations do not retry, so a run can still hit `MemoryLimit` while some garbage is uncollected.
+- **Left to the host:** source size, the number of modules and host calls, output size, and how many scripts one VM loads. Every `eval` and `run` keeps its bytecode for the life of the VM, so load a script once and `call` into it, and use a new VM for a new revision.
 
 ## Host API Quickstart
 A VM has three ways in: `vm.eval(source)`, `vm.run(program)`, and `vm.call(function, args)`. Everything a script asks of its embedder goes to one Blood service, `runnable.Host`, which you provide once around that code.
@@ -70,6 +78,24 @@ provide { Greeter } {
 - `Host.Strict` is what `main` gets when it declares `needs { runnable.Host }` and provides nothing. `Host.Permissive` grants every script every capability. Tests provide a layer explicitly. Helpers that run scripts declare `needs { std.sys.Clock, runnable.Host }`.
 
 **Why a service.** In Blood, trait methods must be pure and capturing closures cannot be stored, so a host kept inside the VM could not touch a database, files, or the network. A service layer can: add the services it uses to the layer, as in `layer App: runnable.Host needs { std.sys.Fs }`. Two consequences follow. Mutable host state lives in a `Mutex` (or a `std.cell.Cell` for small values), because layers cannot borrow mutably. And the host reports failures as `EsError`, so map other errors onto it.
+
+## Value Lifetimes
+A raw `runnable.Value` is a short-lived reference into one VM's heap. The collector does not track raw values held by the host, and freed slots are reused, so a stale raw value can silently point at something else.
+
+- **Arguments to `Host.call`** stay alive until that call returns. Values the host creates during the call are not tracked, so do not call `vm.gc()` while holding them.
+- **Results of `eval`, `run` and `call`**, and values the host builds with `str_val`, `obj_new` and `arr_new`, are valid until the next `eval`, `run`, `call` or `gc`. Read them, convert them with `to_json`, or retain them before then. Passing a fresh value straight into the next `call` is fine.
+- **Exports** returned by `get_export` stay alive while that export is not overwritten.
+- **Persistent references**, such as callbacks a script registers, use `vm.retain(value)`, which returns a `Handle`. `vm.get(handle)` gives the value back and `vm.release(handle)` lets it go. A released handle, or one from another VM, is rejected. Each handle costs 32 bytes of the memory cap.
+- **Compiled programs** from `runnable.compile` are independent of any VM and can be run in any number of them. Each run copies the bytecode into that VM.
+
+```blood
+// In Host.call, when a script registers a callback:
+let hook = vm.retain(call.args[0])?
+
+// Later, outside the run:
+let _ = vm.call(vm.get(hook)?, [event])?
+vm.release(hook)?
+```
 
 ## Scoped Permissions Through the Host
 Runnable supplies the mechanism and the host owns the policy.
@@ -137,6 +163,14 @@ provide { Turin.Host(state) } {
 
 A host call cannot start another run of the same VM: `eval`, `run` and `call` fail there without disturbing the run in progress. To invoke a callback, retain it and call it after the current run returns. Running a different VM from inside `call` is allowed; release the lock first so that run can take it.
 
+## Differences from ECMAScript
+- **Strings** are UTF-8. `length`, indexing, `slice` and `split("")` count Unicode scalar values, not UTF-16 code units. Results match ES except for characters outside the Basic Multilingual Plane, such as most emoji, which count as one. Combining marks count separately. Unpaired surrogates and octal escapes are rejected.
+- **Exports are snapshots** of the value when the `export` statement runs. Reassigning an exported `let` later is not visible to importers or the host. Exported objects and arrays are shared, so changes inside them are visible. Expose changing state through a function.
+- **JSON** follows RFC 8259. Numbers become 64-bit floats: out-of-range values parse as `Infinity` or `0`, and `NaN` and `Infinity` serialize as `null`. With duplicate keys the last value wins, in the first key's position. Unpaired surrogate escapes are rejected. `JSON.stringify(undefined)` returns `"null"`.
+- **Errors:** `catch` only receives values thrown by scripts. Runtime errors such as reading a property of `null` end the run.
+- **Unsupported syntax:** `for (;;)`, `++`/`--`, `**`, bitwise operators, `switch`, labels, rest parameters and rest patterns, computed and numeric keys in literals, array holes, default and namespace imports, and hex, exponent and separated number literals. Declarations are not hoisted, so recursive functions need `function`.
+- **Built-ins:** array callbacks receive only the element (`reduce` receives the accumulator and element). `sort` is stable and leaves the array unchanged if the comparator throws. `includes` does not find `NaN`. `replace` is literal. `for..of` accepts only arrays. `Math.round` rounds halves away from zero, and `Math.min()` and `Math.max()` need an argument. Object keys keep insertion order.
+
 ## Workspace Layout
 `runnable-blood` is a Blood workspace. The library is separate from the command-line runner, the demo, the benchmarks, the fuzzer, and the conformance runner, so embedding `runnable` never pulls in demo, benchmark, or test code.
 
@@ -149,7 +183,7 @@ runnable/                    the library (no entry point)
   value.blood                values and arena heap / GC
   host.blood                 the Host service, its request types, and built-in hosts
   vm.blood                   VM, built-ins, modules, limits
-  tests.blood                test suite (29 tests)
+  tests.blood                test suite (45 tests)
 cli/                         runnable: run one script from a file or stdin
 examples/order_created/      order.created hook demo with mounted host modules
 benches/                     external benchmark harness (order, loop, objects, closures)
@@ -174,7 +208,7 @@ The corpus covers the language, built-ins, limits, nesting, and hardening behavi
 ```sh
 blood build runnable_conformance.main --release -o runnable-conformance
 ./runnable-conformance             # reads conformance/; exits 1 on any mismatch
-# conformance: cases=36 passed=36 failed=0
+# conformance: cases=43 passed=43 failed=0
 ```
 
 The runner also fails when a script has no `.expected` file or an `.expected` file has no script. A future `runnable-rust` implementation must pass the same `conformance/` corpus unchanged.
@@ -183,7 +217,7 @@ The runner also fails when a script has no `.expected` file or an `.expected` fi
 ```sh
 # Typecheck and test (from the workspace root, or inside runnable/)
 blood check
-blood test                   # executed=29 passed=29 failed=0 refused=0
+blood test                   # executed=45 passed=45 failed=0 refused=0
 
 # CLI: run a script file, or pipe a script on stdin
 blood build runnable_cli.main --release -o runnable
@@ -196,7 +230,7 @@ xs.filter(x => x > 1).length' | ./runnable
 blood build order_created.main --release -o order-created && ./order-created
 #   sent_count=1
 #   payload={"to":"ada@example.com","subject":"Your 2 downloads are ready","body":"Items: Blood Pocket Guide, VM Design Notes"}
-#   steps=111 mem_bytes=2997
+#   steps=32 mem_bytes=2997      (steps of the last call)
 
 # Benchmarks (1,000 iterations per workload; prints total_ns and a result checksum)
 blood build runnable_benches.main --release -o runnable-benches
@@ -215,8 +249,45 @@ blood build runnable_cli.main --release --opt z --lto full -o runnable && strip 
 
 ## Measured Benchmarks (Blood `0.0.25`, Linux x86_64, Clang `19.1.7`)
 
-### Host service redesign and performance recovery
-`182e9b0` is before hardening, `e3631b7` added hardening and import hooks, and "now" is this version. Median of 5 interleaved runs of 1,000 iterations, each profile pinned to its own core. Checksums are identical. The `order` benchmark host now keeps its state in a `Mutex`, like a typical stateful host.
+### Lifetime, governance and JSON fixes
+Compared with `25b50c3`. Median of 5 interleaved runs of 1,000 iterations, µs per iteration. Checksums are identical. The `order` host now retains its callback and reads it through a handle.
+
+`release`:
+
+| Workload | `25b50c3` | now | change |
+|---|---:|---:|---:|
+| order cold | 7.53 | 7.92 | +5.1% |
+| order warm | 1.53 | 1.60 | +4.7% |
+| loop cold | 3817.04 | 3981.91 | +4.3% |
+| loop warm | 3821.70 | 3961.95 | +3.7% |
+| objects cold | 281.71 | 301.03 | +6.9% |
+| objects warm | 268.55 | 287.95 | +7.2% |
+| closures cold | 1398.35 | 1411.82 | +1.0% |
+| closures warm | 1389.76 | 1388.79 | -0.1% |
+
+`opt z`:
+
+| Workload | `25b50c3` | now | change |
+|---|---:|---:|---:|
+| order cold | 10.21 | 10.49 | +2.7% |
+| order warm | 2.05 | 2.27 | +10.6% |
+| loop cold | 5184.27 | 5222.04 | +0.7% |
+| loop warm | 5185.40 | 5194.63 | +0.2% |
+| objects cold | 357.44 | 378.78 | +6.0% |
+| objects warm | 342.72 | 364.70 | +6.4% |
+| closures cold | 1801.34 | 1813.96 | +0.7% |
+| closures warm | 1793.29 | 1811.92 | +1.0% |
+
+Most of the `objects` cost comes from charging native work. The stripped `opt z` CLI grew from 367,000 B to 379,288 B (text column 353,229 B to 363,626 B).
+
+Two targeted changes, measured with one-off `release` microbenchmarks (best of 5):
+- Objects with more than 32 properties get a hash index. Parsing and reading a 1,000-key object went from about 2.9 ms to 0.26 ms, and 64 keys got about 30% faster. Objects of 4 to 32 keys were within a few percent.
+- `sort` is a stable merge sort. 1,000 random numbers went from about 9.7 ms to 0.44 ms and 4,000 from 157 ms to 2.2 ms. Already sorted input is slower (1,000 numbers: 0.04 ms to 0.23 ms), and sorting needs scratch space of twice the array.
+
+Not adopted, for lack of a worthwhile gain: reading property names without copying them (about 5% on a property-only loop, under 2% on `objects`), shared bytecode across VMs, reordering built-in dispatch, and leaner collector scratch work.
+
+### Host service redesign and performance recovery (earlier measurement)
+`182e9b0` is before hardening, `e3631b7` added hardening and import hooks, and "now" is `4132654`. Median of 5 interleaved runs of 1,000 iterations, each profile pinned to its own core. Checksums are identical. The `order` benchmark host now keeps its state in a `Mutex`, like a typical stateful host.
 
 `opt z`, µs per iteration:
 
