@@ -180,6 +180,43 @@ priv fn Lexer.skip_ws_and_comments(mut lx: Lexer) fails { EsError } {
     }
 }
 
+// Decodes the escape at lx.pos, just past its backslash.
+priv fn Lexer.escape(mut lx: Lexer, mut out: str, line: u32) fails { EsError } {
+    let e = lx.src.byte(lx.pos)
+    lx.pos += 1u64
+    if control_escape(e) is .Some(c) { std.text.push_scalar(mut out, c.to_u32()) }
+    else if e == 118u8 { std.text.push_byte(mut out, 11u8) }
+    else if e == 48u8 && !(lx.pos < lx.src.len() && is_digit(lx.src.byte(lx.pos))) { std.text.push_byte(mut out, 0u8) }
+    else if e >= 48u8 && e <= 57u8 { fail EsError.Syntax { msg: "octal escapes are not supported", line } }
+    else if e == 120u8 {
+        let .Some(c) = hex_at(lx.src, lx.pos, 2u64) else { fail EsError.Syntax { msg: "invalid hex escape", line } }
+        std.text.push_scalar(mut out, c)
+        lx.pos += 2u64
+    } else if e == 117u8 {
+        if lx.pos < lx.src.len() && lx.src.byte(lx.pos) == 123u8 {
+            let start = lx.pos + 1u64
+            let end = start
+            while end < lx.src.len() && std.text.is_ascii_hexdigit(lx.src.byte(end)) && end - start < 7u64 { end += 1u64 }
+            if end == start || end - start > 6u64 || end >= lx.src.len() || lx.src.byte(end) != 125u8 {
+                fail EsError.Syntax { msg: "invalid unicode escape", line }
+            }
+            let c = hex_at(lx.src, start, end - start) ?? 0u32
+            if c > 0x10FFFFu32 || (c >= 0xD800u32 && c <= 0xDFFFu32) { fail EsError.Syntax { msg: "invalid unicode escape", line } }
+            std.text.push_scalar(mut out, c)
+            lx.pos = end + 1u64
+        } else {
+            let .Some(d) = unicode_escape(lx.src, lx.pos) else { fail EsError.Syntax { msg: "invalid unicode escape", line } }
+            std.text.push_scalar(mut out, d.scalar)
+            lx.pos = d.end
+        }
+    } else {
+        // Any other escaped character stands for itself, as in ES.
+        let end = next_char(lx.src, lx.pos - 1u64)
+        out.push(lx.src[(lx.pos - 1u64)..end])
+        lx.pos = end
+    }
+}
+
 priv fn Lexer.lex_string(mut lx: Lexer, quote: u8) -> Token fails { EsError } {
     let start_line = lx.line
     let n = lx.src.len()
@@ -204,19 +241,7 @@ priv fn Lexer.lex_string(mut lx: Lexer, quote: u8) -> Token fails { EsError } {
             if lx.pos >= n {
                 fail EsError.Syntax { msg: "unterminated escape sequence", line: start_line }
             }
-            let e = bytes[lx.pos]
-            lx.pos += 1u64
-            if e == 110u8 { out.push("\n") }
-            else if e == 114u8 { out.push("\r") }
-            else if e == 116u8 { out.push("\t") }
-            else if e == 92u8 { out.push("\\") }
-            else if e == 34u8 { out.push("\"") }
-            else if e == 39u8 { out.push("'") }
-            else {
-                let end = next_char(lx.src, lx.pos - 1u64)
-                out.push(lx.src[(lx.pos - 1u64)..end])
-                lx.pos = end
-            }
+            lx.escape(mut out, start_line)?
             continue()
         }
         // Copy the whole run up to the next quote, escape, or newline in one push.
@@ -261,19 +286,7 @@ priv fn Lexer.lex_template(mut lx: Lexer, is_cont: bool) -> Token fails { EsErro
             if lx.pos >= n {
                 fail EsError.Syntax { msg: "unterminated template escape", line: start_line }
             }
-            let e = bytes[lx.pos]
-            lx.pos += 1u64
-            if e == 110u8 { out.push("\n") }
-            else if e == 114u8 { out.push("\r") }
-            else if e == 116u8 { out.push("\t") }
-            else if e == 92u8 { out.push("\\") }
-            else if e == 96u8 { out.push("`") }
-            else if e == 36u8 { out.push("$") }
-            else {
-                let end = next_char(lx.src, lx.pos - 1u64)
-                out.push(lx.src[(lx.pos - 1u64)..end])
-                lx.pos = end
-            }
+            lx.escape(mut out, start_line)?
             continue()
         }
         // Copy the whole run up to the next backtick, escape, or `${` in one push.

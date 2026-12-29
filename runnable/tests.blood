@@ -770,7 +770,7 @@ test "hardening: hostile values fail cleanly instead of crashing" {
             assert msg != "ok"
             if i >= 5u64 { assert msg.contains("Uncaught") }
         }
-        let u = vm.eval(r#"const s = "é\é"; [s[0], s[1] === undefined, s.split("").length, s.slice(1), JSON.stringify({ "é": "ü" }), JSON.parse('"\\é"')].join("|")"#)?
+        let u = vm.eval(r#"const s = "é\é"; [s[0], s[1] === undefined, s.split("").length, s.slice(1), JSON.stringify({ "é": "ü" }), JSON.parse('"\\u00e9"')].join("|")"#)?
         assert vm.to_str(u) == r#"é|true|2|éé|{"é":"ü"}|é"#
     }
 }
@@ -953,4 +953,68 @@ test "re-entry: running the same VM inside its host call is refused" {
         assert vm.protos.len() == protos
         assert vm.to_str(vm.eval("40 + 2")?) == "42"
     }
+}
+
+// ==================== JSON AND STRING TESTS ====================
+
+priv fn json_roundtrip(mut h: Heap, src: str) -> str {
+    match try { json_stringify_depth(json_parse(src, mut h)?, h, 0u64)? } {
+        .Ok(s) => move s,
+        .Err(e) => e.message(),
+    }
+}
+
+test "json: escapes decode per RFC 8259" {
+    let h = Heap.new(65536)
+    let cases: Vec<(str, str)> = [
+        (r#""\u0041""#, "A"),
+        (r#""\u00E9\u20ac""#, "é€"),
+        (r#""\uD834\uDD1E""#, "𝄞"),
+        (r#""\"\\\/\n\r\t""#, "\"\\/\n\r\t"),
+        (r#""\b\f""#, std.text.from_scalar(8).concat(std.text.from_scalar(12))),
+    ]
+    for i in 0..cases.len() {
+        assert json_parse(cases[i].0, mut h)?.to_str(h) == cases[i].1
+    }
+}
+
+test "json: malformed strings and numbers are rejected" {
+    let h = Heap.new(65536)
+    let bad = [
+        r#""\q""#, r#""\é""#, r#""\u""#, r#""\u12""#, r#""\u12G4""#, r#""\uD834""#, r#""\uDD1E""#,
+        r#""\uD834\u0041""#, r#""\uD834x""#, "\"a\nb\"", "\"a\tb\"", "\"open", "\"open\\",
+        "01", "+1", "1.", "1e", "1e+", ".5", "-", "--1", "00", "-01", "1.e2", "1+2", "NaN", "Infinity", "0x10",
+    ]
+    for i in 0..bad.len() { assert (try json_parse(bad[i], mut h)).is_err() }
+}
+
+test "json: numbers, duplicate keys and control characters" {
+    let h = Heap.new(65536)
+    let good: Vec<(str, str)> = [
+        ("0", "0"), ("-0", "0"), ("-12", "-12"), ("1.5", "1.5"), ("1e3", "1000"), ("2.5E-1", "0.25"),
+        ("1E+2", "100"), ("1e400", "null"), ("1e-400", "0"), ("[1e21, 5e-324]", "[1e21,5e-324]"),
+        (r#"{"a":1,"b":2,"a":3}"#, r#"{"a":3,"b":2}"#),
+    ]
+    for i in 0..good.len() { assert json_roundtrip(mut h, good[i].0) == good[i].1 }
+    assert json_parse("1e400", mut h)?.to_str(h) == "Infinity"
+
+    let all = ""
+    for c in 0..32 { std.text.push_scalar(mut all, c.to_u32()) }
+    let vm = Vm.new(Limits.default())
+    let o = vm.obj_new()?
+    let s = vm.str_val(all.clone())?
+    vm.obj_set(o, all.clone(), s)?
+    let text = vm.to_json(o)?
+    for i in 0..text.len() { assert text.byte(i) >= 32u8 }
+    assert text.contains(r#""\u0000\u0001"#) && text.contains(r#"\b\t\n\u000b\f\r\u000e"#)
+    // An independent parser accepts it.
+    assert (try std.json.format_pretty(text)).is_ok()
+    let back = json_parse(text, mut vm.heap)?
+    assert vm.as_str(vm.obj_get(back, all))? == all
+}
+
+test "json: escaped output is bounded while it is built" {
+    let h = Heap.new(1000)
+    let s = h.alloc_str(std.text.repeat(std.text.from_scalar(1), 400))?
+    assert (try json_stringify_depth(s, h, 0u64)).is_err()
 }
