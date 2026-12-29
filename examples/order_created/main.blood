@@ -46,13 +46,17 @@ priv fn build_order(mut vm: runnable.Vm, email: str, tier: Option<str>, items_sp
 
 // State shared by every call the script makes into the host.
 priv struct Shop {
-    hooks: Map<str, runnable.Value> = Map.new(),
+    // Registered callbacks outlive the run, so the host retains them.
+    hooks: Map<str, runnable.Handle> = Map.new(),
     sent: Vec<str> = [],
 }
 
-priv fn Shop.call(mut shop: Shop, call: runnable.HostCall, vm: runnable.Vm) fails { runnable.EsError } {
+priv fn Shop.call(mut shop: Shop, call: runnable.HostCall, mut vm: runnable.Vm) fails { runnable.EsError } {
     if call.module == "hooks" && call.name == "on" {
-        shop.hooks.insert(vm.as_str(call.args[0])?, call.args[1])
+        let event = vm.as_str(call.args[0])?
+        let cb = vm.retain(call.args[1])?
+        if shop.hooks.get_cloned_str(event) is .Some(old) { vm.release(old)? }
+        shop.hooks.insert(move event, cb)
     } else if call.module == "mail" && call.name == "send" {
         shop.sent.push(vm.to_json(call.args[0])?)
     }
@@ -61,7 +65,7 @@ priv fn Shop.call(mut shop: Shop, call: runnable.HostCall, vm: runnable.Vm) fail
 // Implements only 'call', so imports keep the strict default.
 priv layer Shop.Host(shop: Shared<Mutex<Shop>>): runnable.Host {
     fn call(call: runnable.HostCall, mut vm: runnable.Vm) -> runnable.Value fails { runnable.EsError } {
-        shop.with_mutex() { s => s.call(call, vm)? }
+        shop.with_mutex() { s => s.call(call, mut vm)? }
         runnable.Value.Undefined
     }
 }
@@ -70,19 +74,20 @@ priv fn order_report(mut vm: runnable.Vm, shop: Shared<Mutex<Shop>>) -> str need
     vm.mount("hooks", ["on"])
     vm.mount("mail", ["send"])
     let _ = vm.eval(order_hook_script())?
-    let cb = shop.with_mutex() { s => s.hooks.get_cloned_str("order.created") ?? runnable.Value.Undefined }
+    let .Some(cb) = shop.with_mutex() { s => s.hooks.get_cloned_str("order.created") } else { return "no hook registered\n" }
 
     let vip_order = build_order(mut vm, "ada@example.com", .Some("vip"), [
         ("digital", "Blood Pocket Guide"),
         ("physical", "Coffee Mug"),
         ("digital", "VM Design Notes"),
     ])?
-    let _ = vm.call(cb, [vip_order])?
+    let _ = vm.call(vm.get(cb)?, [vip_order])?
 
     let std_order = build_order(mut vm, "bob@example.com", .Some("standard"), [
         ("digital", "Blood Pocket Guide"),
     ])?
-    let _ = vm.call(cb, [std_order])?
+    let _ = vm.call(vm.get(cb)?, [std_order])?
+    vm.release(cb)?
 
     let sent = shop.with_mutex() { s => s.sent.clone() }
     let out = "sent_count=${sent.len()}\n"

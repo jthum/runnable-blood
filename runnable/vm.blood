@@ -36,13 +36,34 @@ priv struct Instance {
     failed: bool = false,
 }
 
+/// A value the host keeps alive across VM runs. Get one from Vm.retain and give
+/// it back with Vm.release. A handle is valid only in the VM that issued it and
+/// only until it is released.
+@derive(Copy, std.Eq)
+pub struct Handle {
+    priv owner: u64,
+    priv slot: u64,
+    priv generation: u64,
+}
+
+@derive(Copy)
+priv struct Retained {
+    val: Value,
+    generation: u64,
+    live: bool,
+}
+
+priv const RETAIN_COST: u64 = 32
+
 pub struct Vm {
     pub limits: Limits,
     pub heap: Heap,
     pub steps: u64,
     pub exports: Map<str, Value>,
     priv deadline_ns: u64,
-    priv pinned: Vec<Value>,
+    priv id: u64,
+    priv retained: Vec<Retained>,
+    priv free_retained: Vec<u64>,
     priv mounted: Map<str, Vec<str>>,
     priv scripts: Map<str, str>,
     priv root: u32,
@@ -62,7 +83,9 @@ pub fn Vm.new(limits: Limits) -> Vm {
         steps: 0,
         exports: Map.new(),
         deadline_ns: 0,
-        pinned: [],
+        id: std.sync.next_unique_id(),
+        retained: [],
+        free_retained: [],
         mounted: Map.new(),
         scripts: Map.new(),
         root: 0,
@@ -90,8 +113,56 @@ pub fn Vm.set_root(mut vm: Vm, move id: str) {
     vm.instances.push(Instance { id: move id, exports: Map.new(), is_root: true, loading: false })
 }
 
-pub fn Vm.pin(mut vm: Vm, v: Value) {
-    vm.pinned.push(v)
+/// Keeps 'v' alive until the returned handle is released.
+pub fn Vm.retain(mut vm: Vm, v: Value) -> Handle fails { EsError } {
+    vm.check_value(v)?
+    vm.heap.charge(RETAIN_COST)?
+    if vm.free_retained.len() > 0u64 {
+        let slot = vm.free_retained.pop() ?? 0u64
+        vm.retained[slot].val = v
+        vm.retained[slot].live = true
+        return Handle { owner: vm.id, slot: slot, generation: vm.retained[slot].generation }
+    }
+    vm.retained.push(Retained { val: v, generation: 0, live: true })
+    Handle { owner: vm.id, slot: vm.retained.len() - 1u64, generation: 0 }
+}
+
+/// The value behind a live handle. Like any raw Value, it is only good until the
+/// next VM run or collection.
+pub fn Vm.get(vm: Vm, h: Handle) -> Value fails { EsError } {
+    vm.check_handle(h)?
+    vm.retained[h.slot].val
+}
+
+/// Lets the collector reclaim the value behind 'h'. The handle is invalid afterwards.
+pub fn Vm.release(mut vm: Vm, h: Handle) fails { EsError } {
+    vm.check_handle(h)?
+    vm.retained[h.slot].val = Value.Undefined
+    vm.retained[h.slot].live = false
+    vm.retained[h.slot].generation += 1u64
+    vm.free_retained.push(h.slot)
+    vm.heap.mem_bytes -= RETAIN_COST
+}
+
+priv fn Vm.check_handle(vm: Vm, h: Handle) fails { EsError } {
+    if h.owner != vm.id { fail vm.rt_err("handle belongs to another VM") }
+    if h.slot >= vm.retained.len() || !vm.retained[h.slot].live || vm.retained[h.slot].generation != h.generation {
+        fail vm.rt_err("handle was released")
+    }
+}
+
+// Rejects raw values whose ids this VM never issued. Freed ids are reused, so
+// this cannot catch every stale Value; handles can.
+priv fn Vm.check_value(vm: Vm, v: Value) fails { EsError } {
+    let known = match v {
+        .Str(id) => id.to_u64() < vm.heap.strings.len(),
+        .Array(id) => id.to_u64() < vm.heap.arrays.len(),
+        .Object(id) => id.to_u64() < vm.heap.objects.len(),
+        .Closure(id) => id.to_u64() < vm.heap.closures.len(),
+        .HostFn(id) => id.to_u64() < vm.host_fns.len(),
+        _ => true,
+    }
+    if !known { fail vm.rt_err("value does not belong to this VM") }
 }
 
 pub fn Vm.reset_steps(mut vm: Vm) {
@@ -114,11 +185,8 @@ pub fn Vm.gc(mut vm: Vm) {
         roots.push(vm.stack[i])
         continue(i + 1u64)
     }
-    let pn = vm.pinned.len()
-    loop (i: u64 = 0) {
-        if i >= pn { break }
-        roots.push(vm.pinned[i])
-        continue(i + 1u64)
+    for i in 0..vm.retained.len() {
+        if vm.retained[i].live { roots.push(vm.retained[i].val) }
     }
     let fn_n = vm.frames.len()
     loop (i: u64 = 0) {
@@ -129,6 +197,7 @@ pub fn Vm.gc(mut vm: Vm) {
     push_exports(mut roots, vm.exports)
     for i in 0..vm.instances.len() { push_exports(mut roots, vm.instances[i].exports) }
     vm.heap.mark_sweep(move roots, vm.open_upvals)
+    vm.heap.mem_bytes += (vm.retained.len() - vm.free_retained.len()) * RETAIN_COST
 }
 
 priv fn push_exports(mut roots: Vec<Value>, exports: Map<str, Value>) {
@@ -193,6 +262,7 @@ pub fn Vm.obj_new(mut vm: Vm) -> Value fails { EsError } {
 
 pub fn Vm.obj_set(mut vm: Vm, obj: Value, move key: str, val: Value) fails { EsError } {
     if obj is .Object(id) {
+        vm.check_value(val)?
         vm.heap.obj_set(id, move key, val)?
     } else {
         fail vm.rt_err("obj_set called on non-object")
@@ -213,6 +283,7 @@ pub fn Vm.arr_new(mut vm: Vm) -> Value fails { EsError } {
 
 pub fn Vm.arr_push(mut vm: Vm, arr: Value, val: Value) fails { EsError } {
     if arr is .Array(id) {
+        vm.check_value(val)?
         vm.heap.arr_push(id, val)?
     } else {
         fail vm.rt_err("arr_push called on non-array")
@@ -464,7 +535,9 @@ priv fn Vm.call_host(mut vm: Vm, hid: u32, arg_start: u64, argc: u64) -> Value n
         name: vm.host_fns[hid.to_u64()].fn_name.clone(),
         args: vm.stack_args(arg_start, argc),
     }
-    Host.call(call, mut vm)?
+    let res = Host.call(call, mut vm)?
+    vm.check_value(res)?
+    res
 }
 
 priv fn Vm.throw_value(mut vm: Vm, thrown: Value) -> bool fails { EsError } {
@@ -1580,6 +1653,8 @@ pub fn Vm.run(mut vm: Vm, prog: Program) -> Value needs { std.sys.Clock, Host } 
 
 /// Calls a function value, such as an export or a callback a script registered.
 pub fn Vm.call(mut vm: Vm, callee: Value, move args: Vec<Value>) -> Value needs { std.sys.Clock, Host } fails { EsError } {
+    vm.check_value(callee)?
+    for i in 0..args.len() { vm.check_value(args[i])? }
     let val = vm.run_top(callee, move args)?
     // Keep the result visible to the collector until the host has it.
     vm.push(val)

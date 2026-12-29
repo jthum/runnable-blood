@@ -55,21 +55,27 @@ priv fn build_order(mut vm: runnable.Vm, email: str, tier: Option<str>, items_sp
 
 // Records the registered callback and counts sent mail.
 priv struct Recorder {
-    cb: runnable.Value = runnable.Value.Undefined,
+    cb: Option<runnable.Handle> = .None,
     sent: u64 = 0,
 }
 
 priv layer Recorder.Host(rec: Shared<Mutex<Recorder>>): runnable.Host {
-    fn call(call: runnable.HostCall, mut _vm: runnable.Vm) -> runnable.Value {
-        rec.with_mutex() { r =>
-            if call.module == "hooks" && call.name == "on" { r.cb = call.args[1] }
-            if call.module == "mail" && call.name == "send" { r.sent += 1u64 }
+    fn call(call: runnable.HostCall, mut vm: runnable.Vm) -> runnable.Value fails { runnable.EsError } {
+        if call.module == "hooks" && call.name == "on" {
+            let cb = vm.retain(call.args[1])?
+            rec.with_mutex() { r => r.cb = .Some(cb) }
+        } else if call.module == "mail" && call.name == "send" {
+            rec.with_mutex() { r => r.sent += 1u64 }
         }
         runnable.Value.Undefined
     }
 }
 
-priv fn recorded_cb(rec: Shared<Mutex<Recorder>>) -> runnable.Value { rec.with_mutex { r => r.cb } }
+priv fn recorded_cb(rec: Shared<Mutex<Recorder>>) -> runnable.Handle fails { runnable.EsError } {
+    let cb = rec.with_mutex { r => r.cb }
+    let .Some(h) = cb else { fail runnable.EsError.Thrown { msg: "no hook registered", line: 0, func: "bench", trace: [] } }
+    h
+}
 priv fn take_sent(rec: Shared<Mutex<Recorder>>) -> u64 { rec.with_mutex { r => std.mem.replace(mut r.sent, 0u64) } }
 
 priv fn bench_order(iters: u64) -> str needs { std.sys.Clock, runnable.Host } fails { runnable.EsError } {
@@ -89,7 +95,7 @@ priv fn bench_order_with(iters: u64, rec: Shared<Mutex<Recorder>>) -> str needs 
         vm.mount("hooks", ["on"])
         vm.mount("mail", ["send"])
         let _ = vm.eval(src)?
-        let cb = recorded_cb(rec)
+        let cb = vm.get(recorded_cb(rec)?)?
         let order = build_order(mut vm, "ada@example.com", .Some("vip"), [
             ("digital", "Blood Pocket Guide"),
             ("physical", "Coffee Mug"),
@@ -106,19 +112,18 @@ priv fn bench_order_with(iters: u64, rec: Shared<Mutex<Recorder>>) -> str needs 
     vm.mount("hooks", ["on"])
     vm.mount("mail", ["send"])
     let _ = vm.eval(src)?
-    let cb = recorded_cb(rec)
     let order = build_order(mut vm, "ada@example.com", .Some("vip"), [
         ("digital", "Blood Pocket Guide"),
         ("physical", "Coffee Mug"),
         ("digital", "VM Design Notes"),
     ])?
-    vm.pin(cb)
-    vm.pin(order)
+    let cb_h = recorded_cb(rec)?
+    let order_h = vm.retain(order)?
     let t2 = std.sys.Clock.now()
     loop (i: u64 = 0) {
         if i >= iters { break }
         vm.reset_steps()
-        let _ = vm.call(cb, [order])?
+        let _ = vm.call(vm.get(cb_h)?, [vm.get(order_h)?])?
         continue(i + 1u64)
     }
     let t3 = std.sys.Clock.now()
