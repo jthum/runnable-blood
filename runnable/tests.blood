@@ -1018,3 +1018,21 @@ test "json: escaped output is bounded while it is built" {
     let s = h.alloc_str(std.text.repeat(std.text.from_scalar(1), 400))?
     assert (try json_stringify_depth(s, h, 0u64)).is_err()
 }
+
+test "exports: bindings are snapshots, exported objects stay shared" {
+    provide { std.sys.Clock.Fixed, Host.Strict } {
+        let vm = Vm.new(Limits.default())
+        let lib = r#"export let count = 0
+            let other = 0
+            export { other }
+            export const box = { n: 0 }
+            export function bump() { count += 1; other += 1; box.n += 1; return count }"#
+        vm.add_script("./lib.js", lib.clone())
+        let _ = vm.eval(lib)?
+        assert vm.to_str(vm.call(vm.get_export("bump") ?? Value.Undefined, [])?) == "1"
+        assert export_of(vm, "count") == "0" && export_of(vm, "other") == "0"
+        assert vm.to_json(vm.get_export("box") ?? Value.Undefined)? == r#"{"n":1}"#
+        let r = vm.eval("import { count, other, box, bump } from './lib.js'\nbump();\n[count, other, box.n].join()")?
+        assert vm.to_str(r) == "0,0,1"
+    }
+}
