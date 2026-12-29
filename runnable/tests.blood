@@ -918,3 +918,39 @@ test "handles: released, reused and foreign handles are rejected" {
         assert (try a.call(Value.HostFn(99), [])).is_err()
     }
 }
+
+// Tries every way of re-entering the VM and reports how many were refused.
+priv layer Reenter: Host needs { std.sys.Clock, Host } {
+    fn call(call: HostCall, mut vm: Vm) -> Value fails { EsError } {
+        let refused: f64 = 0.0
+        if (try vm.call(call.args[0], [])).is_err() { refused += 1.0 }
+        if (try vm.eval("1")).is_err() { refused += 1.0 }
+        if (try vm.run(compile("1")?)).is_err() { refused += 1.0 }
+        // A separate VM is fine.
+        let other = Vm.new(Limits.default())
+        let _ = other.eval("1")?
+        if call.name == "fail" { fail EsError.Thrown { msg: "host failed", line: 0, func: "host", trace: [] } }
+        Value.Num(refused)
+    }
+}
+
+test "re-entry: running the same VM inside its host call is refused" {
+    provide { std.sys.Clock.Fixed, Host.Strict, Reenter } {
+        let vm = Vm.new(Limits.default())
+        vm.mount("h", ["go", "fail"])
+        let r = vm.eval(r#"import { go, fail } from "h"
+            export const go2 = go
+            export const fail2 = fail
+            export const inner = () => { throw "inner" }
+            let out = "none"
+            try { out = "host " + go(inner) } catch (e) { out = "outer caught " + e }
+            out"#)?
+        assert vm.to_str(r) == "host 3"
+        let protos = vm.protos.len()
+        let inner = vm.get_export("inner") ?? Value.Undefined
+        assert vm.to_str(vm.call(vm.get_export("go2") ?? Value.Undefined, [inner])?) == "3"
+        assert (try vm.call(vm.get_export("fail2") ?? Value.Undefined, [inner])).is_err()
+        assert vm.protos.len() == protos
+        assert vm.to_str(vm.eval("40 + 2")?) == "42"
+    }
+}

@@ -135,7 +135,7 @@ provide { Turin.Host(state) } {
 }
 ```
 
-If a host calls back into a VM from inside `call`, release the lock first so the nested call can take it.
+A host call cannot start another run of the same VM: `eval`, `run` and `call` fail there without disturbing the run in progress. To invoke a callback, retain it and call it after the current run returns. Running a different VM from inside `call` is allowed; release the lock first so that run can take it.
 
 ## Workspace Layout
 `runnable-blood` is a Blood workspace. The library is separate from the command-line runner, the demo, the benchmarks, the fuzzer, and the conformance runner, so embedding `runnable` never pulls in demo, benchmark, or test code.

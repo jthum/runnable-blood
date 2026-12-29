@@ -61,6 +61,7 @@ pub struct Vm {
     pub steps: u64,
     pub exports: Map<str, Value>,
     priv deadline_ns: u64,
+    priv in_host: bool = false,
     priv id: u64,
     priv retained: Vec<Retained>,
     priv free_retained: Vec<u64>,
@@ -535,9 +536,18 @@ priv fn Vm.call_host(mut vm: Vm, hid: u32, arg_start: u64, argc: u64) -> Value n
         name: vm.host_fns[hid.to_u64()].fn_name.clone(),
         args: vm.stack_args(arg_start, argc),
     }
+    vm.in_host = true
+    defer vm.leave_host()
     let res = Host.call(call, mut vm)?
     vm.check_value(res)?
     res
+}
+
+priv fn Vm.leave_host(mut vm: Vm) { vm.in_host = false }
+
+// Execution is not re-entrant: a host call cannot start another run of the same VM.
+priv fn Vm.check_idle(vm: Vm) fails { EsError } {
+    if vm.in_host { fail vm.rt_err("cannot run a VM from inside its own host call") }
 }
 
 priv fn Vm.throw_value(mut vm: Vm, thrown: Value) -> bool fails { EsError } {
@@ -1602,9 +1612,8 @@ priv fn Vm.arm_deadline(mut vm: Vm) needs { std.sys.Clock } {
     }
 }
 
-// Clears execution state abandoned by a failed top-level run.
-priv fn Vm.abandon(mut vm: Vm, outer_depth: u64) {
-    if outer_depth > 0u64 { return }
+// Clears execution state abandoned by a failed run.
+priv fn Vm.abandon(mut vm: Vm) {
     // Slots stay put because escaped closures may still refer to them.
     let restored = false
     for i in 0..vm.instances.len() {
@@ -1627,8 +1636,7 @@ priv fn Vm.abandon(mut vm: Vm, outer_depth: u64) {
 
 priv fn Vm.run_top(mut vm: Vm, callee: Value, move args: Vec<Value>) -> Value needs { std.sys.Clock, Host } fails { EsError } {
     vm.arm_deadline()
-    let outer_depth = vm.frames.len()
-    errdefer vm.abandon(outer_depth)
+    errdefer vm.abandon()
     let out = vm.invoke_value(callee, move args)?
     out.val
 }
@@ -1640,6 +1648,7 @@ priv fn Vm.run_entry(mut vm: Vm, entry_pid: u32) -> Value needs { std.sys.Clock,
 
 /// Compiles and runs a script.
 pub fn Vm.eval(mut vm: Vm, source: str) -> Value needs { std.sys.Clock, Host } fails { EsError } {
+    vm.check_idle()?
     let root = vm.root
     let entry_pid = vm.append_program(compile(source)?, root)
     vm.run_entry(entry_pid)?
@@ -1647,12 +1656,14 @@ pub fn Vm.eval(mut vm: Vm, source: str) -> Value needs { std.sys.Clock, Host } f
 
 /// Runs a program compiled ahead of time. The same Program can serve many VMs.
 pub fn Vm.run(mut vm: Vm, prog: Program) -> Value needs { std.sys.Clock, Host } fails { EsError } {
+    vm.check_idle()?
     let entry_pid = vm.append_program_ref(prog)
     vm.run_entry(entry_pid)?
 }
 
 /// Calls a function value, such as an export or a callback a script registered.
 pub fn Vm.call(mut vm: Vm, callee: Value, move args: Vec<Value>) -> Value needs { std.sys.Clock, Host } fails { EsError } {
+    vm.check_idle()?
     vm.check_value(callee)?
     for i in 0..args.len() { vm.check_value(args[i])? }
     let val = vm.run_top(callee, move args)?
