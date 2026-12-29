@@ -122,7 +122,6 @@ priv fn bench_order_with(iters: u64, rec: Shared<Mutex<Recorder>>) -> str needs 
     let t2 = std.sys.Clock.now()
     loop (i: u64 = 0) {
         if i >= iters { break }
-        vm.reset_steps()
         let _ = vm.call(vm.get(cb_h)?, [vm.get(order_h)?])?
         continue(i + 1u64)
     }

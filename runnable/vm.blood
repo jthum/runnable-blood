@@ -62,6 +62,7 @@ pub struct Vm {
     pub exports: Map<str, Value>,
     priv deadline_ns: u64,
     priv in_host: bool = false,
+    priv gc_at: u64 = 0,
     priv id: u64,
     priv retained: Vec<Retained>,
     priv free_retained: Vec<u64>,
@@ -166,10 +167,6 @@ priv fn Vm.check_value(vm: Vm, v: Value) fails { EsError } {
     if !known { fail vm.rt_err("value does not belong to this VM") }
 }
 
-pub fn Vm.reset_steps(mut vm: Vm) {
-    vm.steps = 0
-}
-
 pub fn Vm.memory_used(vm: Vm) -> u64 {
     vm.heap.mem_bytes
 }
@@ -199,6 +196,13 @@ pub fn Vm.gc(mut vm: Vm) {
     for i in 0..vm.instances.len() { push_exports(mut roots, vm.instances[i].exports) }
     vm.heap.mark_sweep(move roots, vm.open_upvals)
     vm.heap.mem_bytes += (vm.retained.len() - vm.free_retained.len()) * RETAIN_COST
+    // Leave headroom above what survived, so a mostly live heap is not rescanned
+    // at every safepoint.
+    let live = vm.heap.mem_bytes
+    let cap = vm.limits.max_memory_bytes
+    let headroom = if live < cap { (cap - live) / 2u64 } else { 0u64 }
+    let floor = cap / 32u64
+    vm.gc_at = live + if headroom > floor { headroom } else { floor }
 }
 
 priv fn push_exports(mut roots: Vec<Value>, exports: Map<str, Value>) {
@@ -211,9 +215,16 @@ priv fn push_exports(mut roots: Vec<Value>, exports: Map<str, Value>) {
 
 priv fn Vm.maybe_gc(mut vm: Vm) {
     let cap = vm.limits.max_memory_bytes
-    if vm.heap.mem_bytes >= cap - cap / 4u64 {
+    if vm.heap.mem_bytes >= cap - cap / 4u64 && vm.heap.mem_bytes >= vm.gc_at {
         vm.gc()
     }
+}
+
+// Collects early when an allocation of about 'bytes' would not fit. Call only
+// where every live value is on the stack.
+priv fn Vm.make_room(mut vm: Vm, bytes: u64) {
+    let cap = vm.heap.max_memory_bytes
+    if vm.heap.mem_bytes > cap || bytes > cap - vm.heap.mem_bytes { vm.gc() }
 }
 
 priv fn Vm.cur_loc(vm: Vm) -> (u32, str) {
@@ -527,7 +538,7 @@ priv fn Vm.resolve_import(
 // Calls a host function, telling the host which module instance made the call.
 // The arguments stay on the value stack, where the collector sees them, for as
 // long as the host runs.
-priv fn Vm.call_host(mut vm: Vm, hid: u32, arg_start: u64, argc: u64) -> Value needs { Host } fails { EsError } {
+priv fn Vm.call_host(mut vm: Vm, hid: u32, arg_start: u64, argc: u64) -> Value needs { std.sys.Clock, Host } fails { EsError } {
     let n = vm.frames.len()
     let owner = if n == 0u64 { vm.root } else { vm.protos[vm.frames[n - 1u64].proto_id.to_u64()].module }
     let call = HostCall {
@@ -540,6 +551,7 @@ priv fn Vm.call_host(mut vm: Vm, hid: u32, arg_start: u64, argc: u64) -> Value n
     defer vm.leave_host()
     let res = Host.call(call, mut vm)?
     vm.check_value(res)?
+    vm.check_deadline()?
     res
 }
 
@@ -671,6 +683,55 @@ priv fn Vm.stack_args(vm: Vm, arg_start: u64, argc: u64) -> Vec<Value> {
     args
 }
 
+priv fn Heap.str_len(h: Heap, id: u32) -> u64 {
+    if h.strings.get_view(id.to_u64()) is .Some(s) { s.len() } else { 0u64 }
+}
+
+// Approximate bytes held directly by 'v'.
+priv fn Heap.shallow_size(h: Heap, v: Value) -> u64 {
+    match v {
+        .Str(id) => h.str_len(id),
+        .Array(id) => h.arr_len(id) * 16u64,
+        .Object(id) => if h.objects.get_view(id.to_u64()) is .Some(o) { o.keys.len() * 40u64 } else { 0u64 },
+        _ => 0u64,
+    }
+}
+
+// Rough bytes of native work a built-in call will do. Methods driven by a
+// callback are charged through the callback's own steps.
+priv fn Vm.builtin_work(vm: Vm, recv: Value, method: str, arg_start: u64, argc: u64) -> u64 {
+    match recv {
+        .Str(sid) => vm.heap.str_len(sid),
+        .Array(aid) => if method == "join" || method == "includes" || method == "slice" { vm.heap.arr_len(aid) * 16u64 } else { 0u64 },
+        .JsonGlobal => if argc > 0u64 { vm.heap.shallow_size(vm.stack[arg_start]) } else { 0u64 },
+        .ObjectGlobal => if argc > 0u64 { vm.heap.shallow_size(vm.stack[arg_start]) } else { 0u64 },
+        _ => 0u64,
+    }
+}
+
+priv fn Vm.prepare_spread(mut vm: Vm) needs { std.sys.Clock } fails { EsError } {
+    let size = vm.heap.shallow_size(vm.peek(0u64)?)
+    if size >= 256u64 {
+        vm.charge_work(size)?
+        vm.make_room(size)
+    }
+}
+
+// Concatenates the top two stack values into a new string.
+priv fn Vm.concat_top(mut vm: Vm) needs { std.sys.Clock } fails { EsError } {
+    let b = vm.peek(0u64)?
+    let a = vm.peek(1u64)?
+    let size = vm.heap.shallow_size(a) + vm.heap.shallow_size(b)
+    if size >= 256u64 {
+        vm.charge_work(size)?
+        vm.make_room(size + 24u64)
+    }
+    let text = concat_text(a, b, vm.heap)?
+    if text.len() > size { vm.charge_work(text.len() - size)? }
+    vm.truncate_stack(vm.stack.len() - 2u64)
+    vm.push(vm.heap.alloc_str(move text)?)
+}
+
 priv fn Vm.call_builtin(
     mut vm: Vm,
     recv: Value,
@@ -769,6 +830,7 @@ priv fn Vm.call_builtin(
                     if r.unwound { return r }
                     if r.val is .Array(sub_id) {
                         let sn = vm.heap.arr_len(sub_id)
+                        vm.charge_work(sn * 16u64)?
                         loop (j: u64 = 0) {
                             if j >= sn { break }
                             vm.heap.arr_push(out_id, vm.heap.arr_get(sub_id, j))?
@@ -1059,17 +1121,31 @@ priv fn Vm.call_builtin(
     }
 }
 
+priv fn Vm.check_deadline(vm: Vm) needs { std.sys.Clock } fails { EsError } {
+    if vm.deadline_ns > 0u64 && std.sys.Clock.now() >= vm.deadline_ns {
+        fail EsError.Timeout { limit_ms: vm.limits.max_duration_ms }
+    }
+}
+
+// Charges work done natively: one step per 256 bytes touched. Unlike the
+// interpreter's safepoint this never collects, so locals may hold values.
+priv fn Vm.charge_work(mut vm: Vm, bytes: u64) needs { std.sys.Clock } fails { EsError } {
+    if bytes < 256u64 { return }
+    let before = vm.steps
+    vm.steps += bytes / 256u64
+    if vm.steps > vm.limits.max_steps {
+        fail EsError.StepLimit { limit: vm.limits.max_steps }
+    }
+    if before / 1024u64 != vm.steps / 1024u64 { vm.check_deadline()? }
+}
+
 // Same accounting as the hot loop below, for work done inside built-ins.
 priv fn Vm.charge_step(mut vm: Vm) needs { std.sys.Clock } fails { EsError } {
     vm.steps += 1u64
     if vm.steps > vm.limits.max_steps {
         fail EsError.StepLimit { limit: vm.limits.max_steps }
     }
-    if (vm.steps & 1023u64) == 0u64 && vm.deadline_ns > 0u64 {
-        if std.sys.Clock.now() >= vm.deadline_ns {
-            fail EsError.Timeout { limit_ms: vm.limits.max_duration_ms }
-        }
-    }
+    if (vm.steps & 1023u64) == 0u64 { vm.check_deadline()? }
     if (vm.steps & 63u64) == 0u64 {
         vm.maybe_gc()
     }
@@ -1087,11 +1163,7 @@ priv fn Vm.exec_loop(
         if vm.steps > vm.limits.max_steps {
             fail EsError.StepLimit { limit: vm.limits.max_steps }
         }
-        if (vm.steps & 1023u64) == 0u64 && vm.deadline_ns > 0u64 {
-            if std.sys.Clock.now() >= vm.deadline_ns {
-                fail EsError.Timeout { limit_ms: vm.limits.max_duration_ms }
-            }
-        }
+        if (vm.steps & 1023u64) == 0u64 { vm.check_deadline()? }
         if (vm.steps & 63u64) == 0u64 {
             vm.maybe_gc()
         }
@@ -1179,18 +1251,16 @@ priv fn Vm.exec_loop(
             if a is .Num(x) && b is .Num(y) {
                 vm.push(Value.Num(x + y))
             } else if a is .Str(_) || b is .Str(_) {
-                let sv = vm.heap.alloc_str(concat_text(a, b, vm.heap)?)?
-                vm.push(sv)
+                vm.push(a)
+                vm.push(b)
+                vm.concat_top()?
             } else {
                 fail vm.rt_err("invalid operands to '+'")
             }
             continue()
         }
         if op == OP_CONCAT_STR {
-            let b = vm.pop()?
-            let a = vm.pop()?
-            let sv = vm.heap.alloc_str(concat_text(a, b, vm.heap)?)?
-            vm.push(sv)
+            vm.concat_top()?
             continue()
         }
         if op == OP_SUB || op == OP_MUL || op == OP_DIV || op == OP_MOD {
@@ -1339,6 +1409,7 @@ priv fn Vm.exec_loop(
             continue()
         }
         if op == OP_ARRAY_SPREAD {
+            vm.prepare_spread()?
             let src = vm.pop()?
             let dst = vm.peek(0u64)?
             if dst is .Array(did) && src is .Array(sid) {
@@ -1382,6 +1453,7 @@ priv fn Vm.exec_loop(
             continue()
         }
         if op == OP_OBJ_SPREAD {
+            vm.prepare_spread()?
             let src = vm.pop()?
             let dst = vm.peek(0u64)?
             if dst is .Object(did) && src is .Object(sid) {
@@ -1413,7 +1485,10 @@ priv fn Vm.exec_loop(
                     else { Value.Undefined }
                 }
                 .Str(sid) => {
-                    if prop == "length" { Value.Num(if vm.heap.strings.get_view(sid.to_u64()) is .Some(s) { s.char_count().to_f64() } else { 0.0 }) }
+                    if prop == "length" {
+                        vm.charge_work(vm.heap.str_len(sid))?
+                        Value.Num(if vm.heap.strings.get_view(sid.to_u64()) is .Some(s) { s.char_count().to_f64() } else { 0.0 })
+                    }
                     else { Value.Undefined }
                 }
                 .Null => fail vm.rt_err("cannot read property '$prop' of null"),
@@ -1448,6 +1523,7 @@ priv fn Vm.exec_loop(
                 .Object(oid) => vm.heap.obj_get(oid, idx_v.stringify(vm.heap)?),
                 .Str(sid) => {
                     if idx_v is .Num(n) && n >= 0.0 {
+                        if n >= 256.0 { vm.charge_work(vm.heap.str_len(sid))? }
                         let ch = if vm.heap.strings.get_view(sid.to_u64()) is .Some(s) {
                             let u = if n < s.len().to_f64() { char_offset(s, n.to_u64()) } else { s.len() }
                             if u < s.len() { s[u..next_char(s, u)].clone() } else { "" }
@@ -1466,7 +1542,11 @@ priv fn Vm.exec_loop(
             let target = vm.pop()?
             match target {
                 .Array(aid) => {
-                    if idx_v is .Num(n) && n >= 0.0 { vm.heap.arr_set(aid, n.to_u64(), val)? }
+                    if idx_v is .Num(n) && n >= 0.0 {
+                        let len = vm.heap.arr_len(aid)
+                        vm.heap.arr_set(aid, n.to_u64(), val)?
+                        if vm.heap.arr_len(aid) > len + 16u64 { vm.charge_work((vm.heap.arr_len(aid) - len) * 16u64)? }
+                    }
                     else { fail vm.rt_err("array index must be a non-negative number") }
                 }
                 .Object(oid) => vm.heap.obj_set(oid, idx_v.stringify(vm.heap)?, val)?,
@@ -1541,7 +1621,17 @@ priv fn Vm.exec_loop(
             }
             // Arguments stay on the value stack while the method runs (callbacks push above
             // them), so no argument Vec is allocated for the call.
+            let work = vm.builtin_work(recv, method, start, argc)
+            if work >= 256u64 {
+                vm.charge_work(work)?
+                vm.make_room(work)
+            }
             let out = vm.call_builtin(recv, method, start, argc)?
+            // Output can be far larger than its input, as with joins of shared parts.
+            if out.val is .Str(sid) && !(recv is .Object(_)) {
+                let made = vm.heap.str_len(sid)
+                if made > work { vm.charge_work(made - work)? }
+            }
             if out.unwound {
                 if vm.frames.len() <= target_depth { return out }
                 continue()
@@ -1642,6 +1732,8 @@ priv fn Vm.abandon(mut vm: Vm) {
 // --- Execution ---
 
 priv fn Vm.run_top(mut vm: Vm, callee: Value, move args: Vec<Value>) -> Value needs { std.sys.Clock, Host } fails { EsError } {
+    // Every top-level run gets its own step budget and deadline.
+    vm.steps = 0
     vm.arm_deadline()
     errdefer vm.abandon()
     let out = vm.invoke_value(callee, move args)?
