@@ -786,3 +786,76 @@ test "hardening: destructuring defaults, early exits from try, method recursion"
         assert vm.to_str(out) == "2,3,10,5"
     }
 }
+
+// ==================== VALUE LIFETIME TESTS ====================
+
+// Fills the heap past the collection threshold with garbage and keeps the next
+// few dozen instructions clear of the in-loop safepoint, so the only collection
+// happens between the function returning and Vm.call returning.
+priv fn arm_exit_gc(mut vm: Vm) fails { EsError } {
+    let cap = vm.limits.max_memory_bytes
+    while vm.memory_used() < cap - cap / 4u64 + 64u64 { let _ = vm.str_val(repeat_str("g", 1000))? }
+    vm.steps = 1
+}
+
+priv fn call_with_exit_gc(mut vm: Vm, name: str) -> Value needs { std.sys.Clock, Host } fails { EsError } {
+    let f = vm.get_export(name) ?? Value.Undefined
+    arm_exit_gc(mut vm)?
+    let before = vm.gc_cycles()
+    let out = vm.call(f, [])?
+    assert vm.gc_cycles() == before + 1u64
+    assert vm.stack.len() == 0u64
+    out
+}
+
+test "gc: a fresh result survives the collection at the end of Vm.call" {
+    provide { std.sys.Clock.Fixed, Host.Strict } {
+        let vm = Vm.new(Limits { max_memory_bytes: 65536 })
+        let _ = vm.eval(r#"
+            export const kept = { name: "kept" }
+            export const obj = () => ({ name: "Jane", tier: "vip" })
+            export const text = () => "Ja" + "ne"
+            export const list = () => ["Jane", 2]
+            export const closure = () => { const m = "Ja" + "ne"; return () => m }
+            export const rooted = () => kept"#)?
+        assert vm.to_json(call_with_exit_gc(mut vm, "rooted")?)? == r#"{"name":"kept"}"#
+        assert vm.to_json(call_with_exit_gc(mut vm, "obj")?)? == r#"{"name":"Jane","tier":"vip"}"#
+        assert vm.to_str(call_with_exit_gc(mut vm, "text")?) == "Jane"
+        assert vm.to_str(call_with_exit_gc(mut vm, "list")?) == "Jane,2"
+        let c = call_with_exit_gc(mut vm, "closure")?
+        assert vm.to_str(vm.call(c, [])?) == "Jane"
+    }
+}
+
+// Collects inside every host call, then reports what its arguments still hold.
+priv layer GcHost: Host {
+    fn call(call: HostCall, mut vm: Vm) -> Value fails { EsError } {
+        vm.gc()
+        // Reuse any freed slots so a dangling argument shows up as wrong data.
+        for _i in 0..8 { let _ = vm.str_val("clobbered")?; let _ = vm.obj_new()?; let _ = vm.arr_new()? }
+        if call.name == "fail" { fail EsError.Thrown { msg: "host failed", line: 0, func: "host", trace: [] } }
+        let seen = ""
+        for i in 0..call.args.len() { seen.push(vm.to_json(call.args[i])?) }
+        vm.str_val(move seen)?
+    }
+}
+
+test "gc: host arguments survive a collection inside the host" {
+    provide { std.sys.Clock.Fixed, GcHost } {
+        let vm = Vm.new(Limits.default())
+        vm.mount("h", ["look", "fail"])
+        let _ = vm.eval("import { look, fail } from 'h'\nexport const look2 = look\nexport const fail2 = fail")?
+        assert vm.to_str(vm.eval("import { look } from 'h'\nlook({ a: ['x' + 1] })")?) == r#"{"a":["x1"]}"#
+        assert vm.to_str(vm.eval("import { look } from 'h'\n({ look }).look({ a: 1 })")?) == r#"{"a":1}"#
+        assert vm.to_str(vm.eval("import { look } from 'h'\n[{ a: 1 }].map(look)[0]")?) == r#"{"a":1}"#
+        assert vm.to_str(vm.eval("import { look } from 'h'\n[{ a: 1 }].reduce(look, { acc: 0 })")?) == r#"{"acc":0}{"a":1}"#
+        let arg = vm.eval("({ b: ['y' + 2] })")?
+        assert vm.to_str(vm.call(vm.get_export("look2") ?? Value.Undefined, [arg])?) == r#"{"b":["y2"]}"#
+        assert vm.stack.len() == 0u64
+        assert (try vm.eval("import { fail } from 'h'\nfail({ a: 1 })")).is_err()
+        assert vm.stack.len() == 0u64
+        let arg2 = vm.obj_new()?
+        assert (try vm.call(vm.get_export("fail2") ?? Value.Undefined, [arg2])).is_err()
+        assert vm.stack.len() == 0u64
+    }
+}

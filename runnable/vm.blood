@@ -453,14 +453,16 @@ priv fn Vm.resolve_import(
 }
 
 // Calls a host function, telling the host which module instance made the call.
-priv fn Vm.call_host(mut vm: Vm, hid: u32, move args: Vec<Value>) -> Value needs { Host } fails { EsError } {
+// The arguments stay on the value stack, where the collector sees them, for as
+// long as the host runs.
+priv fn Vm.call_host(mut vm: Vm, hid: u32, arg_start: u64, argc: u64) -> Value needs { Host } fails { EsError } {
     let n = vm.frames.len()
     let owner = if n == 0u64 { vm.root } else { vm.protos[vm.frames[n - 1u64].proto_id.to_u64()].module }
     let call = HostCall {
         caller: vm.instances[owner.to_u64()].id.clone(),
         module: vm.host_fns[hid.to_u64()].mod_name.clone(),
         name: vm.host_fns[hid.to_u64()].fn_name.clone(),
-        args: move args,
+        args: vm.stack_args(arg_start, argc),
     }
     Host.call(call, mut vm)?
 }
@@ -518,21 +520,20 @@ priv fn Vm.invoke_value(
     callee: Value,
     move args: Vec<Value>,
 ) -> ExecOut needs { std.sys.Clock, Host } fails { EsError } {
+    let argc = args.len()
     match callee {
         .Closure(cid) => {
             let depth = vm.frames.len()
-            let argc = args.len()
             vm.push(callee)
-            loop (i: u64 = 0) {
-                if i >= argc { break }
-                vm.push(args[i])
-                continue(i + 1u64)
-            }
+            vm.stack.append_move(move args)
             vm.push_closure_frame(cid, argc)?
             vm.exec_loop(depth)?
         }
         .HostFn(hid) => {
-            let res = vm.call_host(hid, move args)?
+            let start = vm.stack.len()
+            vm.stack.append_move(move args)
+            let res = vm.call_host(hid, start, argc)?
+            vm.truncate_stack(start)
             ExecOut { val: res, unwound: false }
         }
         _ => fail vm.rt_err("value is not callable"),
@@ -963,6 +964,7 @@ priv fn Vm.call_builtin(
         }
         .Object(oid) => {
             let fn_val = vm.heap.obj_get(oid, method)
+            if fn_val is .HostFn(hid) { return ExecOut { val: vm.call_host(hid, arg_start, argc)?, unwound: false } }
             vm.invoke_value(fn_val, vm.stack_args(arg_start, argc))?
         }
         _ => fail vm.rt_err("cannot call method '$method' on this value"),
@@ -1423,9 +1425,8 @@ priv fn Vm.exec_loop(
                 .Closure(cid) => { vm.push_closure_frame(cid, argc)? }
                 .HostFn(hid) => {
                     let start = vm.stack.len() - argc
-                    let args = vm.stack_args(start, argc)
+                    let res = vm.call_host(hid, start, argc)?
                     vm.truncate_stack(start - 1u64)
-                    let res = vm.call_host(hid, move args)?
                     vm.push(res)
                 }
                 _ => fail vm.rt_err("attempted to call a non-function value"),
@@ -1580,6 +1581,9 @@ pub fn Vm.run(mut vm: Vm, prog: Program) -> Value needs { std.sys.Clock, Host } 
 /// Calls a function value, such as an export or a callback a script registered.
 pub fn Vm.call(mut vm: Vm, callee: Value, move args: Vec<Value>) -> Value needs { std.sys.Clock, Host } fails { EsError } {
     let val = vm.run_top(callee, move args)?
+    // Keep the result visible to the collector until the host has it.
+    vm.push(val)
     vm.maybe_gc()
+    vm.stack.clear()
     val
 }
