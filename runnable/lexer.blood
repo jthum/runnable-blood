@@ -1,4 +1,4 @@
-namespace blood_es
+namespace runnable
 
 @derive(Copy, std.Eq)
 pub enum TokKind {
@@ -85,17 +85,6 @@ pub struct Lexer {
 
 pub fn Lexer.new(move src: str) -> Lexer {
     Lexer { src: move src, pos: 0, line: 1, tpl_depths: [] }
-}
-
-pub fn Lexer.clone_state(lx: Lexer) -> Lexer {
-    let depths: Vec<u32> = []
-    let n = lx.tpl_depths.len()
-    loop (i: u64 = 0) {
-        if i >= n { break }
-        depths.push(lx.tpl_depths[i])
-        continue(i + 1u64)
-    }
-    Lexer { src: lx.src.clone(), pos: lx.pos, line: lx.line, tpl_depths: move depths }
 }
 
 priv fn is_alpha(b: u8) -> bool {

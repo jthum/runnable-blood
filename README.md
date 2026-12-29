@@ -1,4 +1,6 @@
-# blood-es
+# Runnable
+
+The Blood implementation of Runnable, in the `runnable-blood` repository (formerly `blood-es`).
 
 A lean, pure-Blood bytecode compiler and sandboxed VM for a synchronous, strict ECMAScript subset — built for CMS plugins and agentic harness scripts with zero C/C++ dependencies.
 
@@ -22,7 +24,7 @@ A lean, pure-Blood bytecode compiler and sandboxed VM for a synchronous, strict 
 
 ## Security Model
 - **No ambient authority:** scripts have no filesystem, network, process, environment, clock, or `eval` access. The only globals are `JSON`, `Object`, `Array`, and `Math`. Everything else must be mounted by the host with `vm.mount(module, symbols)` or supplied by the `Host` service.
-- **Build-time capability bound:** `blood_es/package.blood` declares `caps: [.Clock]`, and embedding packages grant the same in their `Dep`. Blood checks this for downloaded dependencies. For a local workspace path, Blood bounds what the package can `provide` but not access passed in by a caller, so the `needs { std.sys.Clock }` signatures are what show it there.
+- **Build-time capability bound:** `runnable/package.blood` declares `caps: [.Clock]`, and embedding packages grant the same in their `Dep`. Blood checks this for downloaded dependencies. For a local workspace path, Blood bounds what the package can `provide` but not access passed in by a caller, so the `needs { std.sys.Clock }` signatures are what show it there.
 - **Strict import default:** under `Host.Strict`, and under any custom host that does not write `resolve`, only the entry script may import mounted capabilities. A script it imports gets none, and trying raises `EsError.ImportDenied`. Imported scripts can still import other registered scripts, which run under the same restriction. For trusted code where every script should see every capability, provide `Host.Permissive`.
 - **Resource limits (`Limits`):**
   - `max_steps`: aborts infinite loops (`EsError.StepLimit`). `sort` comparisons also count.
@@ -34,30 +36,30 @@ A lean, pure-Blood bytecode compiler and sandboxed VM for a synchronous, strict 
 - **Isolation between VMs:** each `Vm` has its own heap, even when sharing a compiled `Program`.
 - **Multi-frame stack traces:** runtime errors and uncaught throws include function names and line numbers.
 
-**Maturity:** blood-es has had one fuzzing pass (see `fuzz/`) and a set of adversarial tests. It is not battle-tested like Luau, which has faced years of attackers. Compile time and compiled bytecode are not charged against `Limits`, so cap source size in the host, and keep `max_call_depth` modest because callbacks and imports use the native stack. For hostile third-party code, consider process-level isolation as well.
+**Maturity:** Runnable has had one fuzzing pass (see `fuzz/`) and a set of adversarial tests. It is not battle-tested like Luau, which has faced years of attackers. Compile time and compiled bytecode are not charged against `Limits`, so cap source size in the host, and keep `max_call_depth` modest because callbacks and imports use the native stack. For hostile third-party code, consider process-level isolation as well.
 
 ## Host API Quickstart
-A VM has three ways in: `vm.eval(source)`, `vm.run(program)`, and `vm.call(function, args)`. Everything a script asks of its embedder goes to one Blood service, `blood_es.Host`, which you provide once around that code.
+A VM has three ways in: `vm.eval(source)`, `vm.run(program)`, and `vm.call(function, args)`. Everything a script asks of its embedder goes to one Blood service, `runnable.Host`, which you provide once around that code.
 
 ```blood
 // A host that only answers calls. Imports keep the strict default.
-layer Greeter: blood_es.Host {
-    fn call(call: blood_es.HostCall, mut vm: blood_es.Vm) -> blood_es.Value fails { blood_es.EsError } {
+layer Greeter: runnable.Host {
+    fn call(call: runnable.HostCall, mut vm: runnable.Vm) -> runnable.Value fails { runnable.EsError } {
         vm.str_val("hello from ${call.name}")?
     }
 }
 
 // In main:
 provide { Greeter } {
-    let vm = blood_es.Vm.new(blood_es.Limits.default())
+    let vm = runnable.Vm.new(runnable.Limits.default())
     vm.mount("greet", ["hello"])
     let _ = vm.eval("import { hello } from 'greet'\nexport const hi = () => hello()")?
-    let hi = vm.get_export("hi") ?? blood_es.Value.Undefined
+    let hi = vm.get_export("hi") ?? runnable.Value.Undefined
     let _ = vm.call(hi, [])?
 
     // Compile once, run across isolated VMs:
-    let prog = blood_es.compile("1 + 1")?
-    let other = blood_es.Vm.new(blood_es.Limits.default())
+    let prog = runnable.compile("1 + 1")?
+    let other = runnable.Vm.new(runnable.Limits.default())
     let _ = vm.run(prog)?
     let _ = other.run(prog)?
 }
@@ -65,14 +67,12 @@ provide { Greeter } {
 
 - `Host.call(call, vm)` answers a call to a mounted function. `call` has `caller` (the instance id of the module whose code made the call), `module`, `name`, and `args`. The default returns `undefined`.
 - `Host.resolve(req)` decides an import. The default is the strict policy.
-- `Host.Strict` is what `main` gets when it declares `needs { blood_es.Host }` and provides nothing. `Host.Permissive` grants every script every capability. Tests provide a layer explicitly. Helpers that run scripts declare `needs { std.sys.Clock, blood_es.Host }`.
+- `Host.Strict` is what `main` gets when it declares `needs { runnable.Host }` and provides nothing. `Host.Permissive` grants every script every capability. Tests provide a layer explicitly. Helpers that run scripts declare `needs { std.sys.Clock, runnable.Host }`.
 
-**Why a service.** In Blood, trait methods must be pure and capturing closures cannot be stored, so a host kept inside the VM could not touch a database, files, or the network. A service layer can: add the services it uses to the layer, as in `layer App: blood_es.Host needs { std.sys.Fs }`. Two consequences follow. Mutable host state lives in a `Mutex` (or a `std.cell.Cell` for small values), because layers cannot borrow mutably. And the host reports failures as `EsError`, so map other errors onto it.
-
-This replaces the earlier `eval_with*`, `run_with`, `run_program*`, and `call_with` entry points and their separate closures.
+**Why a service.** In Blood, trait methods must be pure and capturing closures cannot be stored, so a host kept inside the VM could not touch a database, files, or the network. A service layer can: add the services it uses to the layer, as in `layer App: runnable.Host needs { std.sys.Fs }`. Two consequences follow. Mutable host state lives in a `Mutex` (or a `std.cell.Cell` for small values), because layers cannot borrow mutably. And the host reports failures as `EsError`, so map other errors onto it.
 
 ## Scoped Permissions Through the Host
-blood-es supplies the mechanism and the host owns the policy.
+Runnable supplies the mechanism and the host owns the policy.
 
 - Every `import` statement, including one for an already cached module, goes to `resolve` as an `Import` with `importer`, `specifier`, `attrs`, `from_root`, and `is_mounted`.
 - The answer is `Resolved.Capability(module)`, `Resolved.Script { id, source }`, or `Resolved.Deny(reason)`. Without `source`, the script registered under the specifier is used. For lazy loading under a built-in policy, return `req.strict().with_source(lookup(req.specifier))`; `req.permissive()` works the same way.
@@ -87,33 +87,33 @@ struct Turin {
     instances: Map<(str, Vec<str>), str> = Map.new(), // (script, grants) -> instance id
 }
 
-fn Turin.resolve(mut t: Turin, req: blood_es.Import) -> blood_es.Resolved {
+fn Turin.resolve(mut t: Turin, req: runnable.Import) -> runnable.Resolved {
     let held = t.grants.get_cloned_str(req.importer) ?? []
     if req.is_mounted {
-        if held.contains(req.specifier) { return blood_es.Resolved.Capability(req.specifier.clone()) }
-        return blood_es.Resolved.Deny("not granted: ${req.specifier}")
+        if held.contains(req.specifier) { return runnable.Resolved.Capability(req.specifier.clone()) }
+        return runnable.Resolved.Deny("not granted: ${req.specifier}")
     }
     let wanted = (req.attr("allow") ?? "").split(",")
     let kept = held.filter { cap => wanted.contains(cap) }
     // Same script and same grants share an instance; different grants never do.
     let key = (req.specifier.clone(), kept.clone())
-    if t.instances.get_cloned(key) is .Some(id) { return blood_es.Resolved.Script { id } }
+    if t.instances.get_cloned(key) is .Some(id) { return runnable.Resolved.Script { id } }
     let id = "script#${t.instances.len()}"
     t.instances.insert(move key, id.clone())
     t.grants.insert(id.clone(), move kept)
-    blood_es.Resolved.Script { id: move id }
+    runnable.Resolved.Script { id: move id }
 }
 
-fn Turin.call(mut t: Turin, call: blood_es.HostCall, mut vm: blood_es.Vm) -> blood_es.Value fails { blood_es.EsError } {
+fn Turin.call(mut t: Turin, call: runnable.HostCall, mut vm: runnable.Vm) -> runnable.Value fails { runnable.EsError } {
     // call.caller says which instance is asking.
     vm.str_val("${call.caller} called ${call.module}.${call.name}")?
 }
 
-layer Turin.Host(state: Shared<Mutex<Turin>>): blood_es.Host {
-    fn resolve(req: blood_es.Import) -> blood_es.Resolved {
+layer Turin.Host(state: Shared<Mutex<Turin>>): runnable.Host {
+    fn resolve(req: runnable.Import) -> runnable.Resolved {
         state.with_mutex { t => t.resolve(req) }
     }
-    fn call(call: blood_es.HostCall, mut vm: blood_es.Vm) -> blood_es.Value fails { blood_es.EsError } {
+    fn call(call: runnable.HostCall, mut vm: runnable.Vm) -> runnable.Value fails { runnable.EsError } {
         state.with_mutex { t => t.call(call, mut vm)? }
     }
 }
@@ -125,7 +125,7 @@ turin.grants.insert("main", ["db", "git"])
 let state = Shared.new_mutex(move turin)
 defer state.release_mutex()
 
-let vm = blood_es.Vm.new(blood_es.Limits.default())
+let vm = runnable.Vm.new(runnable.Limits.default())
 vm.mount("db", ["read"])
 vm.mount("git", ["push"])
 vm.add_script("./report.js", "import { read } from 'db'\nexport const out = read()")
@@ -138,11 +138,11 @@ provide { Turin.Host(state) } {
 If a host calls back into a VM from inside `call`, release the lock first so the nested call can take it.
 
 ## Workspace Layout
-`blood-es` is a Blood workspace. The library is separate from the command-line runner, the demo, and the benchmarks, so embedding `blood_es` never pulls in demo or benchmark code.
+`runnable-blood` is a Blood workspace. The library is separate from the command-line runner, the demo, the benchmarks, the fuzzer, and the conformance runner, so embedding `runnable` never pulls in demo, benchmark, or test code.
 
 ```
-workspace.blood              workspace members: blood_es, cli, examples/*, benches, fuzz
-blood_es/                    the library (no entry point)
+workspace.blood              workspace members: runnable, cli, examples/*, benches, fuzz, conformance_runner
+runnable/                    the library (no entry point)
   bytecode.blood             bytecode format and chunks
   lexer.blood                lexer
   compiler.blood             single-pass Pratt compiler
@@ -150,23 +150,46 @@ blood_es/                    the library (no entry point)
   host.blood                 the Host service, its request types, and built-in hosts
   vm.blood                   VM, built-ins, modules, limits
   tests.blood                test suite (29 tests)
-cli/                         blood-es: run one script from a file or stdin
+cli/                         runnable: run one script from a file or stdin
 examples/order_created/      order.created hook demo with mounted host modules
 benches/                     external benchmark harness (order, loop, objects, closures)
 fuzz/                        external fuzzer and its seed corpus
+conformance/                 shared conformance corpus: NAME.js + NAME.expected
+conformance_runner/          external runner that checks this implementation against conformance/
 ```
+
+## Conformance Corpus
+`conformance/` holds plain ES scripts that any Runnable implementation must run the same way. Each case is a script `NAME.js` and its expected outcome `NAME.expected`. The script runs as the entry script in a fresh VM with default `Limits` and the strict host: no mounted capabilities and no registered scripts. `NAME.expected` records the outcome:
+
+```
+ok                 the script completed with undefined
+ok                 the script completed with a value, printed as the CLI prints it
+<value>
+error              the script failed to compile or run
+<message>          EsError.message(), including the stack trace lines
+```
+
+The corpus covers the language, built-ins, limits, nesting, and hardening behavior that can be expressed as a single script. Behavior that depends on the host API (mounted modules, registered scripts, scoped grants, timeouts, shared programs) stays in `runnable/tests.blood`.
+
+```sh
+blood build runnable_conformance.main --release -o runnable-conformance
+./runnable-conformance             # reads conformance/; exits 1 on any mismatch
+# conformance: cases=36 passed=36 failed=0
+```
+
+The runner also fails when a script has no `.expected` file or an `.expected` file has no script. A future `runnable-rust` implementation must pass the same `conformance/` corpus unchanged.
 
 ## Commands
 ```sh
-# Typecheck and test (from the workspace root, or inside blood_es/)
+# Typecheck and test (from the workspace root, or inside runnable/)
 blood check
 blood test                   # executed=29 passed=29 failed=0 refused=0
 
 # CLI: run a script file, or pipe a script on stdin
-blood build blood_es_cli.main --release -o blood-es
-./blood-es script.js
+blood build runnable_cli.main --release -o runnable
+./runnable script.js
 echo 'const xs = [1, 2, 3]
-xs.filter(x => x > 1).length' | ./blood-es
+xs.filter(x => x > 1).length' | ./runnable
 # prints: 2
 
 # order.created demo (mounts the "hooks" and "mail" host modules)
@@ -176,15 +199,18 @@ blood build order_created.main --release -o order-created && ./order-created
 #   steps=111 mem_bytes=2997
 
 # Benchmarks (1,000 iterations per workload; prints total_ns and a result checksum)
-blood build blood_es_benches.main --release -o blood-es-benches
-./blood-es-benches                 # all workloads
-./blood-es-benches order           # one of: order, loop, objects, closures
+blood build runnable_benches.main --release -o runnable-benches
+./runnable-benches                 # all workloads
+./runnable-benches order           # one of: order, loop, objects, closures
 
 # Fuzzing: optional case count and first seed; 'replay SEED' prints and reruns one case
-blood build blood_es_fuzz.main --release -o blood-es-fuzz && ./blood-es-fuzz 50000
+blood build runnable_fuzz.main --release -o runnable-fuzz && ./runnable-fuzz 50000
+
+# Conformance corpus
+blood build runnable_conformance.main --release -o runnable-conformance && ./runnable-conformance
 
 # Smallest binaries
-blood build blood_es_cli.main --release --opt z --lto full -o blood-es && strip blood-es
+blood build runnable_cli.main --release --opt z --lto full -o runnable && strip runnable
 ```
 
 ## Measured Benchmarks (Blood `0.0.25`, Linux x86_64, Clang `19.1.7`)
@@ -280,8 +306,8 @@ Peak RSS varies by roughly ±150 KiB between runs, so the RSS differences are wi
 ### Lines of code (`wc -l`)
 | Part | Lines |
 |---|---:|
-| `blood_es/` library sources (bytecode, lexer, compiler, value, vm) | 4,445 |
-| `blood_es/` including `tests.blood` (483) and `package.blood` (4) | 4,932 |
+| `runnable/` library sources (bytecode, lexer, compiler, value, vm) | 4,445 |
+| `runnable/` including `tests.blood` (483) and `package.blood` (4) | 4,932 |
 | `cli/` | 45 |
 | `examples/order_created/` | 104 |
 | `benches/` | 250 |

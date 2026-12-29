@@ -1,4 +1,4 @@
-namespace blood_es
+namespace runnable
 
 // Compact single-byte opcodes (clox-style)
 pub const OP_CONST: u8 = 1

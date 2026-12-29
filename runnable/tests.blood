@@ -1,4 +1,4 @@
-namespace blood_es
+namespace runnable
 
 // Test fixtures: the order.created hook and a host-side order builder.
 priv fn order_hook_script() -> str {
@@ -602,7 +602,7 @@ test "imports: strict default denies capabilities to imported scripts" {
     }
 }
 
-test "imports: attributes reach the hook and follow ES syntax" {
+test "imports: attributes reach the host and follow ES syntax" {
     let seen = Shared.new_mutex(Seen { route_attrs: true })
     defer seen.release_mutex()
     provide { std.sys.Clock.Fixed, Seen.Host(seen) } {

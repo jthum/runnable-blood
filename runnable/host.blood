@@ -1,6 +1,6 @@
-namespace blood_es
+namespace runnable
 
-// The host interface. blood-es owns the mechanism: every import statement, cached
+// The host interface. runnable owns the mechanism: every import statement, cached
 // or not, and every call to a mounted function is put to the provided Host.
 // Permission policy lives in the host.
 

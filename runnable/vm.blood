@@ -1,4 +1,4 @@
-namespace blood_es
+namespace runnable
 
 priv struct HostFnDesc {
     mod_name: str,
@@ -185,16 +185,6 @@ priv fn Vm.rt_err(vm: Vm, move msg: str) -> EsError {
 
 pub fn Vm.str_val(mut vm: Vm, move s: str) -> Value fails { EsError } {
     vm.heap.alloc_str(move s)?
-}
-
-pub fn Vm.num_val(vm: Vm, n: f64) -> Value {
-    let _ = vm.steps
-    Value.Num(n)
-}
-
-pub fn Vm.bool_val(vm: Vm, b: bool) -> Value {
-    let _ = vm.steps
-    Value.Bool(b)
 }
 
 pub fn Vm.obj_new(mut vm: Vm) -> Value fails { EsError } {

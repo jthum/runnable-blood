@@ -1,11 +1,11 @@
-namespace blood_es_benches
+namespace runnable_benches
 
-// External benchmark harness for the blood_es library. Each workload prints the
+// External benchmark harness for the runnable library. Each workload prints the
 // median-friendly total nanoseconds for its iterations plus a checksum so the
 // optimizer cannot drop the work and results can be checked across builds.
 //
-//   blood-es-benches            run every workload (1,000 iterations each)
-//   blood-es-benches NAME       run one of: order, loop, objects, closures
+//   runnable-benches            run every workload (1,000 iterations each)
+//   runnable-benches NAME       run one of: order, loop, objects, closures
 
 // ---------- Workload A: order.created hook (cold and warm) ----------
 
@@ -27,7 +27,7 @@ priv fn order_hook_script() -> str {
         .concat("})\n")
 }
 
-priv fn build_order(mut vm: blood_es.Vm, email: str, tier: Option<str>, items_spec: Vec<(str, str)>) -> blood_es.Value fails { blood_es.EsError } {
+priv fn build_order(mut vm: runnable.Vm, email: str, tier: Option<str>, items_spec: Vec<(str, str)>) -> runnable.Value fails { runnable.EsError } {
     let order = vm.obj_new()?
     if tier is .Some(t) {
         let cust = vm.obj_new()?
@@ -53,26 +53,26 @@ priv fn build_order(mut vm: blood_es.Vm, email: str, tier: Option<str>, items_sp
     order
 }
 
-// Records the registered callback and counts sent mail, as the previous closures did.
+// Records the registered callback and counts sent mail.
 priv struct Recorder {
-    cb: blood_es.Value = blood_es.Value.Undefined,
+    cb: runnable.Value = runnable.Value.Undefined,
     sent: u64 = 0,
 }
 
-priv layer Recorder.Host(rec: Shared<Mutex<Recorder>>): blood_es.Host {
-    fn call(call: blood_es.HostCall, mut _vm: blood_es.Vm) -> blood_es.Value {
+priv layer Recorder.Host(rec: Shared<Mutex<Recorder>>): runnable.Host {
+    fn call(call: runnable.HostCall, mut _vm: runnable.Vm) -> runnable.Value {
         rec.with_mutex() { r =>
             if call.module == "hooks" && call.name == "on" { r.cb = call.args[1] }
             if call.module == "mail" && call.name == "send" { r.sent += 1u64 }
         }
-        blood_es.Value.Undefined
+        runnable.Value.Undefined
     }
 }
 
-priv fn recorded_cb(rec: Shared<Mutex<Recorder>>) -> blood_es.Value { rec.with_mutex { r => r.cb } }
+priv fn recorded_cb(rec: Shared<Mutex<Recorder>>) -> runnable.Value { rec.with_mutex { r => r.cb } }
 priv fn take_sent(rec: Shared<Mutex<Recorder>>) -> u64 { rec.with_mutex { r => std.mem.replace(mut r.sent, 0u64) } }
 
-priv fn bench_order(iters: u64) -> str needs { std.sys.Clock, blood_es.Host } fails { blood_es.EsError } {
+priv fn bench_order(iters: u64) -> str needs { std.sys.Clock, runnable.Host } fails { runnable.EsError } {
 
     // Cold: compile + run + hook invocation on a fresh VM each iteration.
     let rec = Shared.new_mutex(Recorder {})
@@ -80,12 +80,12 @@ priv fn bench_order(iters: u64) -> str needs { std.sys.Clock, blood_es.Host } fa
     provide { Recorder.Host(rec) } { bench_order_with(iters, rec)? }
 }
 
-priv fn bench_order_with(iters: u64, rec: Shared<Mutex<Recorder>>) -> str needs { std.sys.Clock, blood_es.Host } fails { blood_es.EsError } {
+priv fn bench_order_with(iters: u64, rec: Shared<Mutex<Recorder>>) -> str needs { std.sys.Clock, runnable.Host } fails { runnable.EsError } {
     let src = order_hook_script()
     let t0 = std.sys.Clock.now()
     loop (i: u64 = 0) {
         if i >= iters { break }
-        let vm = blood_es.Vm.new(blood_es.Limits.default())
+        let vm = runnable.Vm.new(runnable.Limits.default())
         vm.mount("hooks", ["on"])
         vm.mount("mail", ["send"])
         let _ = vm.eval(src)?
@@ -102,7 +102,7 @@ priv fn bench_order_with(iters: u64, rec: Shared<Mutex<Recorder>>) -> str needs 
     let cold_sent = take_sent(rec)
 
     // Warm: compile once, invoke the hook N times in one VM.
-    let vm = blood_es.Vm.new(blood_es.Limits { max_steps: 100000, max_memory_bytes: 65536, max_call_depth: 64, max_duration_ms: 0 })
+    let vm = runnable.Vm.new(runnable.Limits { max_steps: 100000, max_memory_bytes: 65536, max_call_depth: 64, max_duration_ms: 0 })
     vm.mount("hooks", ["on"])
     vm.mount("mail", ["send"])
     let _ = vm.eval(src)?
@@ -197,19 +197,19 @@ function tree(depth) {
 export const result = fib(18) + stepped + tree(9).v
 "
 
-priv fn big_limits() -> blood_es.Limits {
-    blood_es.Limits { max_steps: 100000000, max_memory_bytes: 67108864, max_call_depth: 256, max_duration_ms: 0 }
+priv fn big_limits() -> runnable.Limits {
+    runnable.Limits { max_steps: 100000000, max_memory_bytes: 67108864, max_call_depth: 256, max_duration_ms: 0 }
 }
 
 // Cold: compile and run the script on a fresh VM each iteration.
-priv fn bench_script_cold(name: str, src: str, iters: u64) -> str needs { std.sys.Clock, blood_es.Host } fails { blood_es.EsError } {
+priv fn bench_script_cold(name: str, src: str, iters: u64) -> str needs { std.sys.Clock, runnable.Host } fails { runnable.EsError } {
     let checksum = ""
     let t0 = std.sys.Clock.now()
     loop (i: u64 = 0) {
         if i >= iters { break }
-        let vm = blood_es.Vm.new(big_limits())
+        let vm = runnable.Vm.new(big_limits())
         let _ = vm.eval(src)?
-        if i == 0u64 { checksum = vm.to_str(vm.get_export("result") ?? blood_es.Value.Undefined) }
+        if i == 0u64 { checksum = vm.to_str(vm.get_export("result") ?? runnable.Value.Undefined) }
         continue(i + 1u64)
     }
     let t1 = std.sys.Clock.now()
@@ -217,22 +217,22 @@ priv fn bench_script_cold(name: str, src: str, iters: u64) -> str needs { std.sy
 }
 
 // Warm: compile once, run the compiled program N times, each on a fresh VM.
-priv fn bench_script_warm(name: str, src: str, iters: u64) -> str needs { std.sys.Clock, blood_es.Host } fails { blood_es.EsError } {
-    let prog = blood_es.compile(src)?
+priv fn bench_script_warm(name: str, src: str, iters: u64) -> str needs { std.sys.Clock, runnable.Host } fails { runnable.EsError } {
+    let prog = runnable.compile(src)?
     let checksum = ""
     let t0 = std.sys.Clock.now()
     loop (i: u64 = 0) {
         if i >= iters { break }
-        let vm = blood_es.Vm.new(big_limits())
+        let vm = runnable.Vm.new(big_limits())
         let _ = vm.run(prog)?
-        if i == 0u64 { checksum = vm.to_str(vm.get_export("result") ?? blood_es.Value.Undefined) }
+        if i == 0u64 { checksum = vm.to_str(vm.get_export("result") ?? runnable.Value.Undefined) }
         continue(i + 1u64)
     }
     let t1 = std.sys.Clock.now()
     "$name warm iters=$iters total_ns=${t1 - t0} result=$checksum\n"
 }
 
-pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, blood_es.Host } fails { std.sys.IoError } {
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, runnable.Host } fails { std.sys.IoError } {
     let args = std.os.args()
     let which = if args.len() > 0u64 { args[0].clone() } else { "all" }
     let iters = 1000u64

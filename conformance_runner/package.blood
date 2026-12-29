@@ -1,0 +1,6 @@
+Package {
+    name: "runnable_conformance"
+    version: "0.3.0"
+    entry: "runnable_conformance.main"
+    deps: [Dep { name: "runnable", source: .Path { path: "../runnable" }, caps: [.Clock] }]
+}

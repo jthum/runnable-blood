@@ -1,0 +1,4 @@
+error
+RuntimeError at bad (line 3): cannot read property 'missing' of null
+  at bad (line 3)
+  at <script> (line 5)

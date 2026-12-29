@@ -1,4 +1,4 @@
-namespace blood_es
+namespace runnable
 
 @derive(Copy, std.Eq)
 pub struct Limits {
@@ -638,12 +638,6 @@ priv fn json_escape_into(mut out: str, s: str) {
     }
     out.push(s[start..n])
     out.push("\"")
-}
-
-pub fn json_escape_str(s: str) -> str {
-    let out = ""
-    json_escape_into(mut out, s)
-    out
 }
 
 pub fn json_stringify_depth(v: Value, h: Heap, depth: u64) -> str fails { EsError } {

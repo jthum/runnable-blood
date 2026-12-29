@@ -1,0 +1,2 @@
+error
+ModuleError: module 'fs' is not mounted

@@ -1,0 +1,71 @@
+namespace runnable_conformance
+
+// External conformance runner for the runnable library. Not part of the shipped binary.
+//
+// Runs every conformance/NAME.js as the entry script in a fresh VM with default
+// Limits and the strict host (no mounted capabilities, no registered scripts), then
+// compares the outcome with conformance/NAME.expected:
+//
+//   ok                 the script completed with undefined
+//   ok                 the script completed with a value
+//   <value>
+//   error              the script failed to compile or run
+//   <error message>    exactly as EsError.message() reports it, stack trace included
+//
+// Every implementation of Runnable, including a future runnable-rust, must pass the
+// same corpus. Nothing here is specific to a case.
+//
+//   runnable-conformance [DIR]      DIR defaults to conformance
+
+priv fn run_script(src: str) -> str needs { std.sys.Clock, runnable.Host } {
+    let vm = runnable.Vm.new(runnable.Limits.default())
+    match try vm.eval(src) {
+        .Err(e) => "error\n".concat(e.message()).concat("\n"),
+        .Ok(v) => if v is .Undefined { "ok\n" } else { "ok\n".concat(vm.to_str(v)).concat("\n") },
+    }
+}
+
+priv fn show_diff(name: str, expected: str, actual: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out("FAIL $name\n--- expected\n$expected--- actual\n$actual") catch { _ => () }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, runnable.Host } fails { std.sys.IoError, std.Malformed } {
+    let args = std.os.args()
+    let dir = if args.len() > 0u64 { args[0].clone() } else { "conformance" }
+    let names: Vec<str> = []
+    let expecteds: Vec<str> = []
+    for e in std.sys.Fs.list(dir)? {
+        if e.name.ends_with(".js") { names.push(e.name[0..e.name.len() - 3u64].clone()) }
+        else if e.name.ends_with(".expected") { expecteds.push(e.name[0..e.name.len() - 9u64].clone()) }
+    }
+    names.sort()
+    let passed: u64 = 0
+    let failed: u64 = 0
+    for i in 0..names.len() {
+        let name = names[i].clone()
+        if !expecteds.contains(name) {
+            std.sys.Stdio.write_out("FAIL $name: missing $name.expected\n")?
+            failed += 1u64
+            continue
+        }
+        let src = std.sys.Fs.read_text(std.path.join(dir, "$name.js"))?
+        let expected = std.sys.Fs.read_text(std.path.join(dir, "$name.expected"))?
+        let actual = run_script(src)
+        if actual == expected { passed += 1u64 } else {
+            failed += 1u64
+            show_diff(name, expected, actual)
+        }
+    }
+    for i in 0..expecteds.len() {
+        if !names.contains(expecteds[i]) {
+            std.sys.Stdio.write_out("FAIL ${expecteds[i]}: ${expecteds[i]}.expected has no script\n")?
+            failed += 1u64
+        }
+    }
+    if names.len() == 0u64 {
+        std.sys.Stdio.write_out("no conformance scripts found in $dir\n")?
+        return 1u8
+    }
+    std.sys.Stdio.write_out("conformance: cases=${names.len()} passed=$passed failed=$failed\n")?
+    if failed > 0u64 { 1u8 } else { 0u8 }
+}

@@ -1,5 +1,5 @@
 Package {
-    name: "blood_es"
+    name: "runnable"
     version: "0.3.0"
     caps: [.Clock]
 }

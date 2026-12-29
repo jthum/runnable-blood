@@ -1,6 +1,6 @@
 namespace order_created
 
-pub fn order_hook_script() -> str {
+priv fn order_hook_script() -> str {
     "import { on } from \"hooks\"\n"
         .concat("import { send } from \"mail\"\n\n")
         .concat("on(\"order.created\", (order) => {\n")
@@ -18,7 +18,7 @@ pub fn order_hook_script() -> str {
         .concat("})\n")
 }
 
-priv fn build_order(mut vm: blood_es.Vm, email: str, tier: Option<str>, items_spec: Vec<(str, str)>) -> blood_es.Value fails { blood_es.EsError } {
+priv fn build_order(mut vm: runnable.Vm, email: str, tier: Option<str>, items_spec: Vec<(str, str)>) -> runnable.Value fails { runnable.EsError } {
     let order = vm.obj_new()?
     if tier is .Some(t) {
         let cust = vm.obj_new()?
@@ -46,11 +46,11 @@ priv fn build_order(mut vm: blood_es.Vm, email: str, tier: Option<str>, items_sp
 
 // State shared by every call the script makes into the host.
 priv struct Shop {
-    hooks: Map<str, blood_es.Value> = Map.new(),
+    hooks: Map<str, runnable.Value> = Map.new(),
     sent: Vec<str> = [],
 }
 
-priv fn Shop.call(mut shop: Shop, call: blood_es.HostCall, vm: blood_es.Vm) fails { blood_es.EsError } {
+priv fn Shop.call(mut shop: Shop, call: runnable.HostCall, vm: runnable.Vm) fails { runnable.EsError } {
     if call.module == "hooks" && call.name == "on" {
         shop.hooks.insert(vm.as_str(call.args[0])?, call.args[1])
     } else if call.module == "mail" && call.name == "send" {
@@ -59,18 +59,18 @@ priv fn Shop.call(mut shop: Shop, call: blood_es.HostCall, vm: blood_es.Vm) fail
 }
 
 // Implements only 'call', so imports keep the strict default.
-priv layer Shop.Host(shop: Shared<Mutex<Shop>>): blood_es.Host {
-    fn call(call: blood_es.HostCall, mut vm: blood_es.Vm) -> blood_es.Value fails { blood_es.EsError } {
+priv layer Shop.Host(shop: Shared<Mutex<Shop>>): runnable.Host {
+    fn call(call: runnable.HostCall, mut vm: runnable.Vm) -> runnable.Value fails { runnable.EsError } {
         shop.with_mutex() { s => s.call(call, vm)? }
-        blood_es.Value.Undefined
+        runnable.Value.Undefined
     }
 }
 
-priv fn order_report(mut vm: blood_es.Vm, shop: Shared<Mutex<Shop>>) -> str needs { std.sys.Clock, blood_es.Host } fails { blood_es.EsError } {
+priv fn order_report(mut vm: runnable.Vm, shop: Shared<Mutex<Shop>>) -> str needs { std.sys.Clock, runnable.Host } fails { runnable.EsError } {
     vm.mount("hooks", ["on"])
     vm.mount("mail", ["send"])
     let _ = vm.eval(order_hook_script())?
-    let cb = shop.with_mutex() { s => s.hooks.get_cloned_str("order.created") ?? blood_es.Value.Undefined }
+    let cb = shop.with_mutex() { s => s.hooks.get_cloned_str("order.created") ?? runnable.Value.Undefined }
 
     let vip_order = build_order(mut vm, "ada@example.com", .Some("vip"), [
         ("digital", "Blood Pocket Guide"),
@@ -93,8 +93,8 @@ priv fn order_report(mut vm: blood_es.Vm, shop: Shared<Mutex<Shop>>) -> str need
     out
 }
 
-priv fn run_order_demo() -> str needs { std.sys.Clock } fails { blood_es.EsError } {
-    let vm = blood_es.Vm.new(blood_es.Limits.default())
+priv fn run_order_demo() -> str needs { std.sys.Clock } fails { runnable.EsError } {
+    let vm = runnable.Vm.new(runnable.Limits.default())
     let shop = Shared.new_mutex(Shop {})
     defer shop.release_mutex()
     provide { Shop.Host(shop) } { order_report(mut vm, shop)? }
