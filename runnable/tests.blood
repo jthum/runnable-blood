@@ -1146,3 +1146,60 @@ test "objects: large indexed objects keep order, overwrites and accounting" {
         }
     }
 }
+
+// ==================== GC STRESS ====================
+
+// Collects at every host transition and clobbers freed slots, then echoes its argument.
+priv layer StressHost: Host {
+    fn resolve(req: Import) -> Resolved { req.permissive() }
+    fn call(call: HostCall, mut vm: Vm) -> Value fails { EsError } {
+        vm.gc()
+        for _i in 0..4 { let _ = vm.str_val("clobbered")?; let _ = vm.obj_new()?; let _ = vm.arr_new()? }
+        if call.args.len() > 0u64 { call.args[0] } else { Value.Undefined }
+    }
+}
+
+priv layer EchoHost: Host {
+    fn resolve(req: Import) -> Resolved { req.permissive() }
+    fn call(call: HostCall, mut _vm: Vm) -> Value {
+        if call.args.len() > 0u64 { call.args[0] } else { Value.Undefined }
+    }
+}
+
+priv fn stress_run() -> str needs { std.sys.Clock, Host } fails { EsError } {
+    let vm = Vm.new(Limits.default())
+    vm.mount("h", ["gc"])
+    vm.add_script("./m.js", r#"import { gc } from "h"
+        export const rows = [5, 3, 9, 1, 7].map(n => gc({ n, tag: "t" + n }))"#)
+    let out = vm.eval(r#"import { gc } from "h"
+        import { rows } from "./m.js"
+        const mk = (n) => ({ n, s: "s" + n })
+        let caught = ""
+        try { rows.map(r => { gc(mk(r.n)); throw mk(r.n).s }) } catch (e) { caught = e }
+        const fns = rows.map(r => () => gc(r.tag))
+        const res = [
+            rows.filter(r => gc(r.n > 3 ? mk(r.n) : null)),
+            rows.find(r => gc(r.n === 9)),
+            rows.flatMap(r => gc([mk(r.n), r.tag])),
+            rows.reduce((acc, r) => gc([...acc, mk(r.n)]), [mk(0)]),
+            rows.some(r => gc(r.n === 7)), rows.every(r => gc(mk(1))),
+            rows.slice().sort((a, b) => gc(a.n - b.n)),
+            [mk(1), mk(2)].map(gc), [mk(3)].filter(gc), [mk(4)].reduce(gc, mk(5)),
+            ({ gc }).gc(mk(6)), fns.map(f => f()), caught,
+            ...[gc(mk(8))], { ...gc(mk(9)) },
+        ]
+        export const again = () => gc({ res, more: mk(10) })
+        res"#)?
+    let first = vm.to_json(out)?
+    let second = vm.to_json(vm.call(vm.get_export("again") ?? Value.Undefined, [])?)?
+    first.concat(second)
+}
+
+test "gc stress: collecting at every host transition changes nothing" {
+    provide { std.sys.Clock.Fixed } {
+        let plain = provide { EchoHost } { stress_run()? }
+        let stressed = provide { StressHost } { stress_run()? }
+        assert plain == stressed
+        assert !stressed.contains("clobbered")
+    }
+}

@@ -212,6 +212,7 @@ priv fn make_case(seed: u64, p: Pool) -> str {
 
 priv layer FuzzHost(move seed: u64, corpus: Vec<str>): runnable.Host {
     let imports: std.cell.Cell<u64> = std.cell.Cell.new(0u64)
+    let calls: std.cell.Cell<u64> = std.cell.Cell.new(0u64)
     fn resolve(req: runnable.Import) -> runnable.Resolved {
         let counter = imports.get() + 1u64
         imports.set(counter)
@@ -221,6 +222,11 @@ priv layer FuzzHost(move seed: u64, corpus: Vec<str>): runnable.Host {
         else { runnable.Resolved.Script { id: "${req.specifier}#${counter % 3u64}", source: .Some(corpus[(seed + counter) % corpus.len()].clone()) } }
     }
     fn call(call: runnable.HostCall, mut vm: runnable.Vm) -> runnable.Value fails { runnable.EsError } {
+        let n = calls.get() + 1u64
+        calls.set(n)
+        // GC stress at host transitions, plus the occasional host failure.
+        if n <= 20u64 && (seed + n) % 3u64 == 0u64 { vm.gc() }
+        if n == 40u64 && seed % 5u64 == 0u64 { fail runnable.EsError.Thrown { msg: "host gave up", line: 0, func: "fuzz", trace: [] } }
         let arr = vm.arr_new()?
         let who = vm.str_val(call.caller.clone())?
         vm.arr_push(arr, who)?
@@ -229,8 +235,13 @@ priv layer FuzzHost(move seed: u64, corpus: Vec<str>): runnable.Host {
     }
 }
 
+// Stops the fuzzer on a violated invariant.
+priv fn broken() {
+    assert false
+}
+
 // Returns 0 when compilation failed, 1 when the run failed, 2 when it succeeded.
-priv fn run_case(seed: u64, src: str, p: Pool) -> u64 needs { std.sys.Clock, runnable.Host } {
+priv fn run_case(seed: u64, src: str, p: Pool) -> u64 needs { std.sys.Clock } {
     let prog = match try runnable.compile(src) {
         .Ok(prog) => move prog,
         .Err(_) => return 0u64,
@@ -244,8 +255,16 @@ priv fn run_case(seed: u64, src: str, p: Pool) -> u64 needs { std.sys.Clock, run
             let _ = e.message()
         }
         .Ok(val) => {
-            let _ = vm.to_str(val)
+            let before = vm.to_str(val)
             let _ = try vm.to_json(val)
+            // A retained result survives collection unchanged.
+            if (try vm.retain(val)) is .Ok(h) {
+                vm.gc()
+                let after = if (try vm.get(h)) is .Ok(v) { vm.to_str(v) } else { "<lost handle>" }
+                if before != after { broken() }
+                let _ = try vm.release(h)
+                if (try vm.get(h)).is_ok() { broken() }
+            }
         }
     }
     vm.gc()
@@ -254,7 +273,8 @@ priv fn run_case(seed: u64, src: str, p: Pool) -> u64 needs { std.sys.Clock, run
     for i in 0..keys.len() {
         let exp = vm.get_export(keys[i]) ?? runnable.Value.Undefined
         if exp is .Closure(_) {
-            if (try vm.call(exp, [runnable.Value.Num(3.0), exp])) is .Ok(v) { let _ = vm.to_str(v) }
+            let outcome2 = provide { FuzzHost(seed, p.corpus) } { try vm.call(exp, [runnable.Value.Num(3.0), exp]) }
+            if outcome2 is .Ok(v) { let _ = vm.to_str(v) }
         }
     }
     if outcome.is_ok() { 2u64 } else { 1u64 }
