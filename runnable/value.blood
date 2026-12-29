@@ -82,6 +82,51 @@ pub struct ArrayObj {
 pub struct ObjectObj {
     pub keys: Vec<str>,
     pub vals: Vec<Value>,
+    // Open-addressed table of key positions + 1 (0 is empty), built only for
+    // large objects. Keys are never removed, so positions stay valid.
+    priv index: Vec<u32> = [],
+}
+
+priv const INDEX_AT: u64 = 32
+
+priv fn key_hash(key: str) -> u64 {
+    let bytes: [u8] = key
+    let x: u64 = 2166136261
+    for i in 0..bytes.len() { x = ((x ^ bytes[i].to_u64()) * 16777619u64) & 0xFFFFFFFFu64 }
+    x ^ (x >> 15u64)
+}
+
+// The table slot holding 'key', or the empty slot where it belongs.
+priv fn ObjectObj.slot(o: ObjectObj, key: str) -> u64 {
+    let mask = o.index.len() - 1u64
+    let s = key_hash(key) & mask
+    while o.index[s] != 0u32 && o.keys[(o.index[s] - 1u32).to_u64()] != key { s = (s + 1u64) & mask }
+    s
+}
+
+// Position of 'key', or the number of keys when absent.
+priv fn ObjectObj.find(o: ObjectObj, key: str) -> u64 {
+    let n = o.keys.len()
+    if o.index.len() > 0u64 {
+        let e = o.index[o.slot(key)]
+        return if e == 0u32 { n } else { (e - 1u32).to_u64() }
+    }
+    for i in 0..n { if o.keys[i] == key { return i } }
+    n
+}
+
+priv fn ObjectObj.reindex(mut o: ObjectObj) {
+    let n = o.keys.len()
+    let from = n - 1u64
+    if n * 2u64 > o.index.len() {
+        let size = if o.index.len() == 0u64 { 128u64 } else { o.index.len() * 2u64 }
+        o.index = Vec.filled<u32>(size, 0u32)
+        from = 0u64
+    }
+    for i in from..n {
+        let s = o.slot(o.keys[i])
+        o.index.set(s, (i + 1u64).to_u32()) catch { std.NotFound => () }
+    }
 }
 
 pub struct ClosureObj {
@@ -247,14 +292,8 @@ pub fn Heap.arr_set(mut h: Heap, id: u32, idx: u64, val: Value) fails { EsError 
 
 pub fn Heap.obj_get(h: Heap, id: u32, key: str) -> Value {
     if h.objects.get_view(id.to_u64()) is .Some(o) {
-        let n = o.keys.len()
-        loop (i: u64 = 0) {
-            if i >= n { break Value.Undefined }
-            if o.keys[i] == key {
-                break o.vals[i]
-            }
-            continue(i + 1u64)
-        }
+        let i = o.find(key)
+        if i < o.vals.len() { o.vals[i] } else { Value.Undefined }
     } else {
         Value.Undefined
     }
@@ -264,20 +303,15 @@ pub fn Heap.obj_set(mut h: Heap, id: u32, move key: str, val: Value) fails { EsE
     let oid = id.to_u64()
     if oid < h.objects.len() {
         let n = h.objects[oid].keys.len()
-        let found: Option<u64> = loop (i: u64 = 0) {
-            if i >= n { break .None }
-            if h.objects[oid].keys[i] == key {
-                break .Some(i)
-            }
-            continue(i + 1u64)
-        }
-        if found is .Some(pos) {
+        let pos = h.objects[oid].find(key)
+        if pos < n {
             h.objects[oid].vals.set(pos, val) catch { std.NotFound => () }
         } else {
-            let cost = 40u64 + key.len()
+            let cost = 40u64 + key.len() + if n > INDEX_AT { 16u64 } else if n == INDEX_AT { 16u64 * (n + 1u64) } else { 0u64 }
             h.charge(cost)?
             h.objects[oid].keys.push(move key)
             h.objects[oid].vals.push(val)
+            if n >= INDEX_AT { h.objects[oid].reindex() }
         }
     }
 }
@@ -387,6 +421,7 @@ pub fn Heap.mark_sweep(mut h: Heap, move roots: Vec<Value>, open_cells: Vec<u32>
         if m_obj[i] {
             live_bytes += 48u64
             let kn = h.objects[i].keys.len()
+            if kn > INDEX_AT { live_bytes += kn * 16u64 }
             loop (k: u64 = 0) {
                 if k >= kn { break }
                 live_bytes += 40u64 + h.objects[i].keys[k].len()
@@ -395,6 +430,7 @@ pub fn Heap.mark_sweep(mut h: Heap, move roots: Vec<Value>, open_cells: Vec<u32>
         } else {
             h.objects[i].keys.clear()
             h.objects[i].vals.clear()
+            if h.objects[i].index.len() > 0u64 { h.objects[i].index = [] }
             h.free_objects.push(i.to_u32())
         }
         continue(i + 1u64)

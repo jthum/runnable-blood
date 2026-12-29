@@ -1114,3 +1114,35 @@ test "gc: a mostly live heap is not rescanned at every safepoint" {
         assert vm.gc_cycles() > 2u64 && vm.gc_cycles() < 50u64
     }
 }
+
+test "objects: large indexed objects keep order, overwrites and accounting" {
+    provide { std.sys.Clock.Fixed, Host.Strict } {
+        let vm = Vm.new(Limits.default())
+        let _ = vm.eval(r#"export function build(tag) {
+            const o = {}
+            let i = 0
+            while (i < 100) { o[tag + i] = i; i += 1 }
+            o[tag + 5] = "five"
+            o[tag + 99] = "last"
+            return o
+        }
+        export const keep = build("k")
+        export const check = (o, tag) => [Object.keys(o).length, Object.keys(o)[0], Object.keys(o)[99], o[tag + 5], o[tag + 50], o[tag + 99], o.nope === undefined, ({ ...o })[tag + 70], JSON.parse(JSON.stringify(o))[tag + 80]].join()"#)?
+        let check = vm.get_export("check") ?? Value.Undefined
+        let build = vm.get_export("build") ?? Value.Undefined
+        let k = vm.str_val("k")?
+        assert vm.to_str(vm.call(check, [vm.get_export("keep") ?? Value.Undefined, k])?) == "100,k0,k99,five,50,last,true,70,80"
+        let used = vm.memory_used()
+        vm.gc()
+        assert vm.memory_used() < used
+        let settled = vm.memory_used()
+        for _i in 0..5 {
+            let z = vm.str_val("z")?
+            let o = vm.call(build, [z])?
+            let z2 = vm.str_val("z")?
+            assert vm.to_str(vm.call(check, [o, z2])?) == "100,z0,z99,five,50,last,true,70,80"
+            vm.gc()
+            assert vm.memory_used() == settled
+        }
+    }
+}
