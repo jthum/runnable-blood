@@ -5,14 +5,14 @@ A lean, pure-Blood bytecode compiler and sandboxed VM for a synchronous, strict 
 ## Design Goals
 - **One clean way to do things:** modern, readable ES subset without legacy JS baggage (`var`, `this`, `class`, `new`, prototypes, `==`, `eval`, `RegExp`, `async`/`await`).
 - **Tiny footprint:** single-pass Pratt bytecode compiler (`clox`-style, zero AST structs), flat arena heap with compact mark-sweep GC and freelist slot reuse.
-- **Capability-based sandboxing:** no ambient authority, deny-by-default imports with host import hooks, per-execution instruction budget, byte-level memory cap, call-depth and nesting caps, and optional wall-clock timeout.
+- **Capability-based sandboxing:** no ambient authority, deny-by-default imports decided by a single host service, per-execution instruction budget, byte-level memory cap, call-depth and nesting caps, and optional wall-clock timeout.
 
 ## Supported Subset (v0.3.0)
 - **Bindings & scoping:** block-scoped `const` and `let`, object/array destructuring with aliases and defaults (`const { email, tier: t = "standard" } = cust`, `const [a, b = 0] = xs`).
 - **Functions & closures:** `function` declarations/expressions, arrow functions (`x => expr`, `(a, b = 1) => { ... }`), default parameters, mutable captured upvalues, recursion.
 - **Data & literals:** plain objects `{ a: 1, b }` (shorthand & spread `{ ...a, vip: true }`), arrays `[1, ...xs, 2]`, template literals with `${...}` interpolation.
 - **Control flow & operators:** `if`/`else`, `while`, `for (const x of list)`, `break`, `continue`, `return`, `try`/`catch`/`throw`, `?.`, `??`, `typeof`, ternary `?:`, `===`, `!==`, `<`, `<=`, `>`, `>=`, `+`, `-`, `*`, `/`, `%`, `!`, `&&`, `||`, `=`, `+=`, `-=`, `*=`, `/=`.
-- **Modules:** top-level `import { a, b as c } from "mod"` with optional ES import attributes (`with { key: "value" }`), `export const/let/function`, `export { a }` — supporting mounted host modules, pre-registered scripts (`vm.add_script`), and host import hooks (`eval_with_imports` / `run_program_with_imports`) with per-instance caching and circular-import detection.
+- **Modules:** top-level `import { a, b as c } from "mod"` with optional ES import attributes (`with { key: "value" }`), `export const/let/function`, `export { a }` — supporting mounted host modules, pre-registered scripts (`vm.add_script`), and sources supplied by the `Host` service, with per-instance caching and circular-import detection.
 - **Built-ins:**
   - `Array`: `Array.isArray`, `.filter`, `.map`, `.flatMap`, `.find`, `.reduce`, `.some`, `.every`, `.includes`, `.slice`, `.sort`, `.join`, `.push`, `.length`
   - `String`: `.trim`, `.split`, `.slice`, `.replace`, `.toLowerCase`, `.toUpperCase`, `.includes`, `.startsWith`, `.endsWith`, `.length`
@@ -21,9 +21,9 @@ A lean, pure-Blood bytecode compiler and sandboxed VM for a synchronous, strict 
   - `JSON`: `JSON.parse`, `JSON.stringify`
 
 ## Security Model
-- **No ambient authority:** scripts have no filesystem, network, process, environment, clock, or `eval` access. The only globals are `JSON`, `Object`, `Array`, and `Math`. Everything else must be mounted by the host with `vm.mount(module, symbols)` or supplied through an import hook.
+- **No ambient authority:** scripts have no filesystem, network, process, environment, clock, or `eval` access. The only globals are `JSON`, `Object`, `Array`, and `Math`. Everything else must be mounted by the host with `vm.mount(module, symbols)` or supplied by the `Host` service.
 - **Build-time capability bound:** `blood_es/package.blood` declares `caps: [.Clock]`, and embedding packages grant the same in their `Dep`. Blood checks this for downloaded dependencies. For a local workspace path, Blood bounds what the package can `provide` but not access passed in by a caller, so the `needs { std.sys.Clock }` signatures are what show it there.
-- **Strict import default (behavior change):** without a custom hook, only the entry script may import mounted capabilities. A script it imports gets none, and trying raises `EsError.ImportDenied`. Imported scripts can still import other registered scripts, which run under the same restriction. For trusted code where every script should see every capability, pass `permissive_imports`. `eval_with_loader` and `run_program_with_loader` are replaced by the `*_with_imports` entry points.
+- **Strict import default:** under `Host.Strict`, and under any custom host that does not write `resolve`, only the entry script may import mounted capabilities. A script it imports gets none, and trying raises `EsError.ImportDenied`. Imported scripts can still import other registered scripts, which run under the same restriction. For trusted code where every script should see every capability, provide `Host.Permissive`.
 - **Resource limits (`Limits`):**
   - `max_steps`: aborts infinite loops (`EsError.StepLimit`). `sort` comparisons also count.
   - `max_memory_bytes`: arena byte accounting with automatic mark-sweep GC (`EsError.MemoryLimit`)
@@ -37,65 +37,105 @@ A lean, pure-Blood bytecode compiler and sandboxed VM for a synchronous, strict 
 **Maturity:** blood-es has had one fuzzing pass (see `fuzz/`) and a set of adversarial tests. It is not battle-tested like Luau, which has faced years of attackers. Compile time and compiled bytecode are not charged against `Limits`, so cap source size in the host, and keep `max_call_depth` modest because callbacks and imports use the native stack. For hostile third-party code, consider process-level isolation as well.
 
 ## Host API Quickstart
-The handler receives `(caller, module, function, args, vm)`. `caller` is the id of the module instance whose code made the call.
+A VM has three ways in: `vm.eval(source)`, `vm.run(program)`, and `vm.call(function, args)`. Everything a script asks of its embedder goes to one Blood service, `blood_es.Host`, which you provide once around that code.
 
 ```blood
-let vm = Vm.new(Limits.default())
-vm.mount("hooks", ["on"])
-vm.mount("mail", ["send"])
-
-let hooks: Map<str, Value> = Map.new()
-let _ = vm.eval_with(script) { _caller, mod_name, fn_name, args, mut v =>
-    if mod_name == "hooks" && fn_name == "on" {
-        hooks.insert(v.as_str(args[0])?, args[1])
+// A host that only answers calls. Imports keep the strict default.
+layer Greeter: blood_es.Host {
+    fn call(call: blood_es.HostCall, mut vm: blood_es.Vm) -> blood_es.Value fails { blood_es.EsError } {
+        vm.str_val("hello from ${call.name}")?
     }
-    Value.Undefined
-}?
+}
 
-// Compile once, run across isolated VMs:
-let prog = compile(source)?
-let _ = vm1.run_program(prog)?
-let _ = vm2.run_program(prog)?
+// In main:
+provide { Greeter } {
+    let vm = blood_es.Vm.new(blood_es.Limits.default())
+    vm.mount("greet", ["hello"])
+    let _ = vm.eval("import { hello } from 'greet'\nexport const hi = () => hello()")?
+    let hi = vm.get_export("hi") ?? blood_es.Value.Undefined
+    let _ = vm.call(hi, [])?
 
-// Lazy on-demand loading under the strict default:
-let _ = vm.eval_with_imports(
-    entry_src,
-    { req => strict_imports(req).with_source(lookup_script(req.specifier)) },
-    { _caller, _module, _fn, _args, mut _v => Value.Undefined },
-)?
+    // Compile once, run across isolated VMs:
+    let prog = blood_es.compile("1 + 1")?
+    let other = blood_es.Vm.new(blood_es.Limits.default())
+    let _ = vm.run(prog)?
+    let _ = other.run(prog)?
+}
 ```
 
-## Scoped Permissions Through Import Hooks
+- `Host.call(call, vm)` answers a call to a mounted function. `call` has `caller` (the instance id of the module whose code made the call), `module`, `name`, and `args`. The default returns `undefined`.
+- `Host.resolve(req)` decides an import. The default is the strict policy.
+- `Host.Strict` is what `main` gets when it declares `needs { blood_es.Host }` and provides nothing. `Host.Permissive` grants every script every capability. Tests provide a layer explicitly. Helpers that run scripts declare `needs { std.sys.Clock, blood_es.Host }`.
+
+**Why a service.** In Blood, trait methods must be pure and capturing closures cannot be stored, so a host kept inside the VM could not touch a database, files, or the network. A service layer can: add the services it uses to the layer, as in `layer App: blood_es.Host needs { std.sys.Fs }`. Two consequences follow. Mutable host state lives in a `Mutex` (or a `std.cell.Cell` for small values), because layers cannot borrow mutably. And the host reports failures as `EsError`, so map other errors onto it.
+
+This replaces the earlier `eval_with*`, `run_with`, `run_program*`, and `call_with` entry points and their separate closures.
+
+## Scoped Permissions Through the Host
 blood-es supplies the mechanism and the host owns the policy.
 
-- Every `import` statement, including one for an already cached module, goes to the hook as an `Import` with `importer`, `specifier`, `attrs`, `from_root`, and `is_mounted`.
-- The hook answers `Resolved.Capability(module)`, `Resolved.Script { id, source }`, or `Resolved.Deny(reason)`. Without `source`, the script registered under the specifier is used.
+- Every `import` statement, including one for an already cached module, goes to `resolve` as an `Import` with `importer`, `specifier`, `attrs`, `from_root`, and `is_mounted`.
+- The answer is `Resolved.Capability(module)`, `Resolved.Script { id, source }`, or `Resolved.Deny(reason)`. Without `source`, the script registered under the specifier is used. For lazy loading under a built-in policy, return `req.strict().with_source(lookup(req.specifier))`; `req.permissive()` works the same way.
 - Instances are cached by the host-chosen `id`, so the same source can run as separate instances. The entry script's id defaults to `"main"` and is set with `vm.set_root(id)`.
 - Passing a function value to another module delegates that function, by design. `caller` then names the module invoking it.
 
-A policy where a child can only receive a subset of its parent's grants. For `import { report } from "./report.js" with { allow: "db" }`:
+One host, with one table of grants that `resolve` writes and `call` can read. A child gets the intersection of its parent's grants and what the import asks for, and nothing when it asks for nothing:
 
 ```blood
-// Instance ids carry their grants first, e.g. "db|./report.js".
-pub fn scoped(req: Import) -> Resolved {
-    let held = req.importer.split("|")[0].split(",")
-    if req.is_mounted {
-        if held.contains(req.specifier) { return Resolved.Capability(req.specifier.clone()) }
-        return Resolved.Deny("not granted: ${req.specifier}")
-    }
-    let wanted = (req.attr("allow") ?? "").split(",")
-    let kept: Vec<str> = []
-    for i in 0..held.len() {
-        if held[i] != "" && wanted.contains(held[i]) { kept.push(held[i].clone()) }
-    }
-    Resolved.Script { id: "${std.text.join(kept, ",")}|${req.specifier}" }
+struct Turin {
+    grants: Map<str, Vec<str>> = Map.new(),          // instance id -> grants
+    instances: Map<(str, Vec<str>), str> = Map.new(), // (script, grants) -> instance id
 }
 
-// vm.set_root("db,git|harness")
-// vm.eval_with_imports(src, scoped, handler)?
+fn Turin.resolve(mut t: Turin, req: blood_es.Import) -> blood_es.Resolved {
+    let held = t.grants.get_cloned_str(req.importer) ?? []
+    if req.is_mounted {
+        if held.contains(req.specifier) { return blood_es.Resolved.Capability(req.specifier.clone()) }
+        return blood_es.Resolved.Deny("not granted: ${req.specifier}")
+    }
+    let wanted = (req.attr("allow") ?? "").split(",")
+    let kept = held.filter { cap => wanted.contains(cap) }
+    // Same script and same grants share an instance; different grants never do.
+    let key = (req.specifier.clone(), kept.clone())
+    if t.instances.get_cloned(key) is .Some(id) { return blood_es.Resolved.Script { id } }
+    let id = "script#${t.instances.len()}"
+    t.instances.insert(move key, id.clone())
+    t.grants.insert(id.clone(), move kept)
+    blood_es.Resolved.Script { id: move id }
+}
+
+fn Turin.call(mut t: Turin, call: blood_es.HostCall, mut vm: blood_es.Vm) -> blood_es.Value fails { blood_es.EsError } {
+    // call.caller says which instance is asking.
+    vm.str_val("${call.caller} called ${call.module}.${call.name}")?
+}
+
+layer Turin.Host(state: Shared<Mutex<Turin>>): blood_es.Host {
+    fn resolve(req: blood_es.Import) -> blood_es.Resolved {
+        state.with_mutex { t => t.resolve(req) }
+    }
+    fn call(call: blood_es.HostCall, mut vm: blood_es.Vm) -> blood_es.Value fails { blood_es.EsError } {
+        state.with_mutex { t => t.call(call, mut vm)? }
+    }
+}
 ```
 
-The hook and the handler are separate closures, so in Blood one cannot read state the other mutates. Putting grants in the id avoids that. A table-based version is in `blood_es/tests.blood`.
+```blood
+let turin = Turin {}
+turin.grants.insert("main", ["db", "git"])
+let state = Shared.new_mutex(move turin)
+defer state.release_mutex()
+
+let vm = blood_es.Vm.new(blood_es.Limits.default())
+vm.mount("db", ["read"])
+vm.mount("git", ["push"])
+vm.add_script("./report.js", "import { read } from 'db'\nexport const out = read()")
+provide { Turin.Host(state) } {
+    let result = vm.eval("import { out } from './report.js' with { allow: 'db,mail' }\nout")?
+    // result is "script#0 called db.read"
+}
+```
+
+If a host calls back into a VM from inside `call`, release the lock first so the nested call can take it.
 
 ## Workspace Layout
 `blood-es` is a Blood workspace. The library is separate from the command-line runner, the demo, and the benchmarks, so embedding `blood_es` never pulls in demo or benchmark code.
@@ -107,7 +147,7 @@ blood_es/                    the library (no entry point)
   lexer.blood                lexer
   compiler.blood             single-pass Pratt compiler
   value.blood                values and arena heap / GC
-  imports.blood              import hook types and built-in policies
+  host.blood                 the Host service, its request types, and built-in hosts
   vm.blood                   VM, built-ins, modules, limits
   tests.blood                test suite (29 tests)
 cli/                         blood-es: run one script from a file or stdin
@@ -149,7 +189,46 @@ blood build blood_es_cli.main --release --opt z --lto full -o blood-es && strip 
 
 ## Measured Benchmarks (Blood `0.0.25`, Linux x86_64, Clang `19.1.7`)
 
-### Cost of sandbox hardening and import hooks
+### Host service redesign and performance recovery
+`182e9b0` is before hardening, `e3631b7` added hardening and import hooks, and "now" is this version. Median of 5 interleaved runs of 1,000 iterations, each profile pinned to its own core. Checksums are identical. The `order` benchmark host now keeps its state in a `Mutex`, like a typical stateful host.
+
+`opt z`, µs per iteration:
+
+| Workload | `182e9b0` | `e3631b7` | now | vs `182e9b0` | vs `e3631b7` |
+|---|---:|---:|---:|---:|---:|
+| order cold | 9.80 | 10.84 | 10.10 | +3.1% | −6.9% |
+| order warm | 2.09 | 2.11 | 2.03 | −2.8% | −3.6% |
+| loop cold | 5,077.3 | 5,014.2 | 5,304.4 | +4.5% | +5.8% |
+| loop warm | 5,079.5 | 5,014.7 | 5,331.6 | +5.0% | +6.3% |
+| objects cold | 366.3 | 372.8 | 358.8 | −2.0% | −3.8% |
+| objects warm | 350.1 | 354.8 | 341.8 | −2.4% | −3.7% |
+| closures cold | 1,801.4 | 1,794.3 | 1,875.5 | +4.1% | +4.5% |
+| closures warm | 1,793.6 | 1,775.6 | 1,844.9 | +2.9% | +3.9% |
+
+`release`, µs per iteration:
+
+| Workload | `182e9b0` | `e3631b7` | now | vs `182e9b0` | vs `e3631b7` |
+|---|---:|---:|---:|---:|---:|
+| order cold | 7.41 | 8.16 | 7.54 | +1.8% | −7.5% |
+| order warm | 1.51 | 1.61 | 1.55 | +2.6% | −3.9% |
+| loop cold | 3,962.3 | 4,079.5 | 4,057.7 | +2.4% | −0.5% |
+| loop warm | 3,931.2 | 4,086.1 | 4,071.5 | +3.6% | −0.4% |
+| objects cold | 291.9 | 311.7 | 290.1 | −0.6% | −6.9% |
+| objects warm | 277.9 | 294.5 | 279.1 | +0.4% | −5.2% |
+| closures cold | 1,364.8 | 1,429.6 | 1,382.3 | +1.3% | −3.3% |
+| closures warm | 1,371.1 | 1,394.9 | 1,377.1 | +0.4% | −1.3% |
+
+These changes removed no limit or safety check:
+
+- The `Host` service replaced the two closures threaded through the VM. As a code generation side effect, the unchanged compiler now runs about 6% (release) to 9% (opt z) fewer instructions on the `order` script. Most of the earlier compile overhead had come from how Blood compiled the wrapper around statement parsing in `e3631b7`.
+- Concatenation, `join`, and `JSON.stringify` write strings and numbers straight into their output instead of through temporaries, and joining a flat array no longer allocates an ancestry list. The same depth, budget, cycle, and size checks apply.
+- Bytecode line runs are updated in place.
+
+In `opt z`, loop and closures execute about the same number of instructions as `e3631b7` but measured 4–6% slower; the cause was not found.
+
+The stripped `opt z` CLI is still 362,904 B. Its total code and read-only data (`size` text column) is 352,755 B, against 352,245 B at `e3631b7` and 348,439 B at `182e9b0`. The library sources are 4,772 lines (−34). A further 100,000 fuzz cases ran with no crashes or hangs.
+
+### Cost of sandbox hardening and import hooks (earlier measurement)
 "Before" is commit `182e9b0`; "after" adds the import hooks, caller ids, and hardening. Runs were interleaved, each profile pinned to its own core, and the figures are the median of 5 runs of 1,000 iterations, per iteration. Checksums are identical.
 
 | Workload | `opt z` before | `opt z` after | change | `release` before | `release` after | change |

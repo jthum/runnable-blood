@@ -481,19 +481,17 @@ pub fn Value.strict_eq(a: Value, b: Value, h: Heap) -> bool {
 }
 
 pub fn format_num(n: f64) -> str {
-    if std.f64.is_nan(n) { return "NaN" }
-    if std.f64.is_infinite(n) {
-        return if n < 0.0 { "-Infinity" } else { "Infinity" }
-    }
-    if n == 0.0 { return "0" }
-    let t = std.f64.trunc(n)
-    if t == n && n >= -9007199254740991.0 && n <= 9007199254740991.0 {
-        let iv = n.to_i64()
-        let out = ""
-        std.text.push_i64(mut out, iv)
-        return out
-    }
-    std.text.show(n)
+    let out = ""
+    push_num(mut out, n)
+    out
+}
+
+priv fn push_num(mut out: str, n: f64) {
+    if n == std.f64.trunc(n) && n >= -9007199254740991.0 && n <= 9007199254740991.0 {
+        std.text.push_i64(mut out, n.to_i64())
+    } else if std.f64.is_nan(n) { out.push("NaN") }
+    else if std.f64.is_infinite(n) { out.push(if n < 0.0 { "-Infinity" } else { "Infinity" }) }
+    else { out.push(std.text.show(n)) }
 }
 
 // Fails if building a text of 'size' extra bytes could never fit in the heap.
@@ -518,11 +516,12 @@ priv const MAX_TEXT_DEPTH: u64 = 64
 priv struct TextBuf {
     out: str,
     budget: u64,
-    path: Vec<u32>,
+    root: u32 = 0,      // outermost array of a join
+    path: Vec<u32> = [], // nested arrays being joined inside 'root'
 }
 
 priv fn TextBuf.new(h: Heap) -> TextBuf {
-    TextBuf { out: "", budget: h.max_memory_bytes, path: [] }
+    TextBuf { out: "", budget: h.max_memory_bytes }
 }
 
 priv fn TextBuf.check(buf: TextBuf, h: Heap, extra: u64) fails { EsError } {
@@ -542,29 +541,37 @@ priv fn TextBuf.visit(mut buf: TextBuf, depth: u64, what: str) fails { EsError }
 // Writes the items of an array like ES Array.prototype.join. A cyclic reference
 // contributes an empty string, as in ES.
 priv fn TextBuf.join(mut buf: TextBuf, h: Heap, id: u32, sep: str) fails { EsError } {
-    if buf.path.contains(id) { return }
-    buf.path.push(id)
-    let n = h.arr_len(id)
-    for i in 0..n {
-        buf.visit(buf.path.len(), "toString")?
+    let depth = buf.path.len() + 1u64
+    let .Some(arr) = h.arrays.get_view(id.to_u64()) else { return }
+    for i in 0..arr.items.len() {
+        buf.visit(depth, "toString")?
         if i > 0u64 {
             buf.check(h, sep.len())?
             buf.out.push(sep)
         }
-        let item = h.arr_get(id, i)
-        if item is .Array(sub) {
-            buf.join(h, sub, ",")?
+        let item = arr.items[i]
+        if item is .Str(sid) {
+            if h.strings.get_view(sid.to_u64()) is .Some(s) {
+                buf.check(h, s.len())?
+                buf.out.push(s)
+            }
+        } else if item is .Array(sub) {
+            if sub != buf.root && !buf.path.contains(sub) {
+                buf.path.push(sub)
+                buf.join(h, sub, ",")?
+                let _ = buf.path.pop() ?? 0u32
+            }
         } else if !item.is_nullish() {
             let s = item.scalar_str(h)
             buf.check(h, s.len())?
             buf.out.push(s)
         }
     }
-    let _ = buf.path.pop() ?? 0u32
 }
 
 pub fn Heap.join(h: Heap, id: u32, sep: str) -> str fails { EsError } {
     let buf = TextBuf.new(h)
+    buf.root = id
     buf.join(h, id, sep)?
     move buf.out
 }
@@ -576,7 +583,22 @@ pub fn Value.stringify(v: Value, h: Heap) -> str fails { EsError } {
 
 // Infallible rendering for hosts and messages; "..." when an array cannot be rendered.
 pub fn Value.to_str(v: Value, h: Heap) -> str {
-    v.stringify(h) ?? "..."
+    if v is .Array(id) { h.join(id, ",") ?? "..." } else { v.scalar_str(h) }
+}
+
+// The text of 'a' followed by the text of 'b', without an intermediate copy of 'b'.
+pub fn concat_text(a: Value, b: Value, h: Heap) -> str fails { EsError } {
+    let out = if a is .Array(id) { h.join(id, ",")? } else { a.scalar_str(h) }
+    if b is .Str(sid) {
+        if h.strings.get_view(sid.to_u64()) is .Some(s) { out.push(s) }
+    } else if b is .Num(n) {
+        push_num(mut out, n)
+    } else if b is .Array(id) {
+        out.push(h.join(id, ",")?)
+    } else {
+        out.push(b.scalar_str(h))
+    }
+    out
 }
 
 priv fn Value.scalar_str(v: Value, h: Heap) -> str {
@@ -636,9 +658,11 @@ priv fn TextBuf.json(mut buf: TextBuf, v: Value, h: Heap, depth: u64) fails { Es
     match v {
         .Bool(b) => buf.out.push(if b { "true" } else { "false" }),
         .Num(n) => {
-            if std.f64.is_nan(n) || std.f64.is_infinite(n) { buf.out.push("null") } else { buf.out.push(format_num(n)) }
+            if std.f64.is_nan(n) || std.f64.is_infinite(n) { buf.out.push("null") } else { push_num(mut buf.out, n) }
         }
-        .Str(id) => json_escape_into(mut buf.out, h.get_str(id)),
+        .Str(id) => {
+            if h.strings.get_view(id.to_u64()) is .Some(s) { json_escape_into(mut buf.out, s) } else { buf.out.push("\"\"") }
+        }
         .Array(id) => {
             buf.out.push("[")
             let n = h.arr_len(id)

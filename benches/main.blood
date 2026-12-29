@@ -53,44 +53,60 @@ priv fn build_order(mut vm: blood_es.Vm, email: str, tier: Option<str>, items_sp
     order
 }
 
-priv fn bench_order(iters: u64) -> str needs { std.sys.Clock } fails { blood_es.EsError } {
-    let src = order_hook_script()
+// Records the registered callback and counts sent mail, as the previous closures did.
+priv struct Recorder {
+    cb: blood_es.Value = blood_es.Value.Undefined,
+    sent: u64 = 0,
+}
+
+priv layer Recorder.Host(rec: Shared<Mutex<Recorder>>): blood_es.Host {
+    fn call(call: blood_es.HostCall, mut _vm: blood_es.Vm) -> blood_es.Value {
+        rec.with_mutex() { r =>
+            if call.module == "hooks" && call.name == "on" { r.cb = call.args[1] }
+            if call.module == "mail" && call.name == "send" { r.sent += 1u64 }
+        }
+        blood_es.Value.Undefined
+    }
+}
+
+priv fn recorded_cb(rec: Shared<Mutex<Recorder>>) -> blood_es.Value { rec.with_mutex { r => r.cb } }
+priv fn take_sent(rec: Shared<Mutex<Recorder>>) -> u64 { rec.with_mutex { r => std.mem.replace(mut r.sent, 0u64) } }
+
+priv fn bench_order(iters: u64) -> str needs { std.sys.Clock, blood_es.Host } fails { blood_es.EsError } {
 
     // Cold: compile + run + hook invocation on a fresh VM each iteration.
+    let rec = Shared.new_mutex(Recorder {})
+    defer rec.release_mutex()
+    provide { Recorder.Host(rec) } { bench_order_with(iters, rec)? }
+}
+
+priv fn bench_order_with(iters: u64, rec: Shared<Mutex<Recorder>>) -> str needs { std.sys.Clock, blood_es.Host } fails { blood_es.EsError } {
+    let src = order_hook_script()
     let t0 = std.sys.Clock.now()
-    let cold_sent: u64 = 0
     loop (i: u64 = 0) {
         if i >= iters { break }
         let vm = blood_es.Vm.new(blood_es.Limits.default())
         vm.mount("hooks", ["on"])
         vm.mount("mail", ["send"])
-        let cb = blood_es.Value.Undefined
-        let _ = vm.eval_with(src) { _caller, mod_name, fn_name, args, mut _v =>
-            if mod_name == "hooks" && fn_name == "on" { cb = args[1] }
-            blood_es.Value.Undefined
-        }?
+        let _ = vm.eval(src)?
+        let cb = recorded_cb(rec)
         let order = build_order(mut vm, "ada@example.com", .Some("vip"), [
             ("digital", "Blood Pocket Guide"),
             ("physical", "Coffee Mug"),
             ("digital", "VM Design Notes"),
         ])?
-        let _ = vm.call_with(cb, [order]) { _caller, mod_name, fn_name, _args, mut _v =>
-            if mod_name == "mail" && fn_name == "send" { cold_sent += 1u64 }
-            blood_es.Value.Undefined
-        }?
+        let _ = vm.call(cb, [order])?
         continue(i + 1u64)
     }
     let t1 = std.sys.Clock.now()
+    let cold_sent = take_sent(rec)
 
     // Warm: compile once, invoke the hook N times in one VM.
     let vm = blood_es.Vm.new(blood_es.Limits { max_steps: 100000, max_memory_bytes: 65536, max_call_depth: 64, max_duration_ms: 0 })
     vm.mount("hooks", ["on"])
     vm.mount("mail", ["send"])
-    let cb = blood_es.Value.Undefined
-    let _ = vm.eval_with(src) { _caller, mod_name, fn_name, args, mut _v =>
-        if mod_name == "hooks" && fn_name == "on" { cb = args[1] }
-        blood_es.Value.Undefined
-    }?
+    let _ = vm.eval(src)?
+    let cb = recorded_cb(rec)
     let order = build_order(mut vm, "ada@example.com", .Some("vip"), [
         ("digital", "Blood Pocket Guide"),
         ("physical", "Coffee Mug"),
@@ -98,18 +114,15 @@ priv fn bench_order(iters: u64) -> str needs { std.sys.Clock } fails { blood_es.
     ])?
     vm.pin(cb)
     vm.pin(order)
-    let warm_sent: u64 = 0
     let t2 = std.sys.Clock.now()
     loop (i: u64 = 0) {
         if i >= iters { break }
         vm.reset_steps()
-        let _ = vm.call_with(cb, [order]) { _caller, mod_name, fn_name, _args, mut _v =>
-            if mod_name == "mail" && fn_name == "send" { warm_sent += 1u64 }
-            blood_es.Value.Undefined
-        }?
+        let _ = vm.call(cb, [order])?
         continue(i + 1u64)
     }
     let t3 = std.sys.Clock.now()
+    let warm_sent = take_sent(rec)
 
     "order iters=$iters\ncold_total_ns=${t1 - t0} cold_sent=$cold_sent\nwarm_total_ns=${t3 - t2} warm_sent=$warm_sent\n"
 }
@@ -189,7 +202,7 @@ priv fn big_limits() -> blood_es.Limits {
 }
 
 // Cold: compile and run the script on a fresh VM each iteration.
-priv fn bench_script_cold(name: str, src: str, iters: u64) -> str needs { std.sys.Clock } fails { blood_es.EsError } {
+priv fn bench_script_cold(name: str, src: str, iters: u64) -> str needs { std.sys.Clock, blood_es.Host } fails { blood_es.EsError } {
     let checksum = ""
     let t0 = std.sys.Clock.now()
     loop (i: u64 = 0) {
@@ -204,14 +217,14 @@ priv fn bench_script_cold(name: str, src: str, iters: u64) -> str needs { std.sy
 }
 
 // Warm: compile once, run the compiled program N times, each on a fresh VM.
-priv fn bench_script_warm(name: str, src: str, iters: u64) -> str needs { std.sys.Clock } fails { blood_es.EsError } {
+priv fn bench_script_warm(name: str, src: str, iters: u64) -> str needs { std.sys.Clock, blood_es.Host } fails { blood_es.EsError } {
     let prog = blood_es.compile(src)?
     let checksum = ""
     let t0 = std.sys.Clock.now()
     loop (i: u64 = 0) {
         if i >= iters { break }
         let vm = blood_es.Vm.new(big_limits())
-        let _ = vm.run_program(prog)?
+        let _ = vm.run(prog)?
         if i == 0u64 { checksum = vm.to_str(vm.get_export("result") ?? blood_es.Value.Undefined) }
         continue(i + 1u64)
     }
@@ -219,7 +232,7 @@ priv fn bench_script_warm(name: str, src: str, iters: u64) -> str needs { std.sy
     "$name warm iters=$iters total_ns=${t1 - t0} result=$checksum\n"
 }
 
-pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Clock } fails { std.sys.IoError } {
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, blood_es.Host } fails { std.sys.IoError } {
     let args = std.os.args()
     let which = if args.len() > 0u64 { args[0].clone() } else { "all" }
     let iters = 1000u64

@@ -95,8 +95,7 @@ pub fn Chunk.new() -> Chunk {
 priv fn Chunk.push_line(mut c: Chunk, line: u32, n: u32) {
     let ln = c.lines.len()
     if ln > 0u64 && c.lines[ln - 1u64].line == line {
-        let cur = c.lines[ln - 1u64].count
-        c.lines.set(ln - 1u64, LineRun { line: line, count: cur + n }) catch { std.NotFound => () }
+        c.lines[ln - 1u64].count += n
     } else {
         c.lines.push(LineRun { line: line, count: n })
     }

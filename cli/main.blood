@@ -8,7 +8,7 @@ priv fn write_err(msg: str) needs { std.sys.Stdio } {
 
 // Runs one ES script read from a file (or stdin) and prints its completion value unless it is undefined.
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock } {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, blood_es.Host.Strict } {
         let args = std.os.args()
         if args.len() > 1u64 || (args.len() == 1u64 && (args[0] == "-h" || args[0] == "--help")) {
             write_err(USAGE)

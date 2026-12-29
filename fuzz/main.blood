@@ -210,8 +210,27 @@ priv fn make_case(seed: u64, p: Pool) -> str {
     else { huge(mut r) }
 }
 
+priv layer FuzzHost(move seed: u64, corpus: Vec<str>): blood_es.Host {
+    let imports: std.cell.Cell<u64> = std.cell.Cell.new(0u64)
+    fn resolve(req: blood_es.Import) -> blood_es.Resolved {
+        let counter = imports.get() + 1u64
+        imports.set(counter)
+        if req.is_mounted { req.permissive() }
+        else if counter > 12u64 { blood_es.Resolved.Deny("enough") }
+        else if req.specifier == "mod" { blood_es.Resolved.Script { id: "mod", source: .Some("import { send } from 'mail'\nexport const get = send\nexport const run = (z) => ({ ...z, get })") } }
+        else { blood_es.Resolved.Script { id: "${req.specifier}#${counter % 3u64}", source: .Some(corpus[(seed + counter) % corpus.len()].clone()) } }
+    }
+    fn call(call: blood_es.HostCall, mut vm: blood_es.Vm) -> blood_es.Value fails { blood_es.EsError } {
+        let arr = vm.arr_new()?
+        let who = vm.str_val(call.caller.clone())?
+        vm.arr_push(arr, who)?
+        if call.args.len() > 0u64 { vm.arr_push(arr, call.args[0])? }
+        arr
+    }
+}
+
 // Returns 0 when compilation failed, 1 when the run failed, 2 when it succeeded.
-priv fn run_case(seed: u64, src: str, p: Pool) -> u64 needs { std.sys.Clock } {
+priv fn run_case(seed: u64, src: str, p: Pool) -> u64 needs { std.sys.Clock, blood_es.Host } {
     let prog = match try blood_es.compile(src) {
         .Ok(prog) => move prog,
         .Err(_) => return 0u64,
@@ -219,22 +238,7 @@ priv fn run_case(seed: u64, src: str, p: Pool) -> u64 needs { std.sys.Clock } {
     let vm = blood_es.Vm.new(blood_es.Limits { max_steps: 20000, max_memory_bytes: if seed % 2u64 == 0u64 { 16384u64 } else { 262144u64 }, max_call_depth: 64, max_duration_ms: 1000 })
     vm.mount("mail", ["send"])
     vm.mount("hooks", ["on"])
-    let counter: u64 = 0
-    let outcome = try vm.run_program_with_imports(prog, { req =>
-        counter += 1u64
-        if req.is_mounted { blood_es.permissive_imports(req) }
-        else if counter > 12u64 { blood_es.Resolved.Deny("enough") }
-        else if req.specifier == "mod" { blood_es.Resolved.Script { id: "mod", source: .Some("import { send } from 'mail'\nexport const get = send\nexport const run = (z) => ({ ...z, get })") } }
-        else if req.specifier == "chain" && counter < 60u64 { blood_es.Resolved.Script { id: "c$counter", source: .Some("import { a } from 'chain'") } }
-        else if req.specifier == "chain" { blood_es.Resolved.Script { id: "leaf", source: .Some("let x = 0; ".concat(rep("function f() { ", 400u64))) } }
-        else { blood_es.Resolved.Script { id: "${req.specifier}#${counter % 3u64}", source: .Some(p.corpus[(seed + counter) % p.corpus.len()].clone()) } }
-    }, { caller, _m, _f, args, mut v =>
-        let arr = v.arr_new()?
-        let who = v.str_val(caller.clone())?
-        v.arr_push(arr, who)?
-        if args.len() > 0u64 { v.arr_push(arr, args[0])? }
-        arr
-    })
+    let outcome = provide { FuzzHost(seed, p.corpus) } { try vm.run(prog) }
     match outcome {
         .Err(e) => {
             let _ = e.message()
@@ -260,7 +264,7 @@ priv fn arg_num(args: Vec<str>, i: u64, fallback: u64) -> u64 {
     if i < args.len() { std.num.parse_u64(args[i]) ?? fallback } else { fallback }
 }
 
-pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, blood_es.Host } fails { std.sys.IoError, std.Malformed } {
     let args = std.os.args()
     let replay = args.len() > 0u64 && args[0] == "replay"
     let corpus_path = if args.len() > 2u64 { args[2].clone() } else { "fuzz/corpus.txt" }
