@@ -65,7 +65,7 @@ priv fn bench_order(iters: u64) -> str needs { std.sys.Clock } fails { blood_es.
         vm.mount("hooks", ["on"])
         vm.mount("mail", ["send"])
         let cb = blood_es.Value.Undefined
-        let _ = vm.eval_with(src) { mod_name, fn_name, args, mut _v =>
+        let _ = vm.eval_with(src) { _caller, mod_name, fn_name, args, mut _v =>
             if mod_name == "hooks" && fn_name == "on" { cb = args[1] }
             blood_es.Value.Undefined
         }?
@@ -74,7 +74,7 @@ priv fn bench_order(iters: u64) -> str needs { std.sys.Clock } fails { blood_es.
             ("physical", "Coffee Mug"),
             ("digital", "VM Design Notes"),
         ])?
-        let _ = vm.call_with(cb, [order]) { mod_name, fn_name, _args, mut _v =>
+        let _ = vm.call_with(cb, [order]) { _caller, mod_name, fn_name, _args, mut _v =>
             if mod_name == "mail" && fn_name == "send" { cold_sent += 1u64 }
             blood_es.Value.Undefined
         }?
@@ -87,7 +87,7 @@ priv fn bench_order(iters: u64) -> str needs { std.sys.Clock } fails { blood_es.
     vm.mount("hooks", ["on"])
     vm.mount("mail", ["send"])
     let cb = blood_es.Value.Undefined
-    let _ = vm.eval_with(src) { mod_name, fn_name, args, mut _v =>
+    let _ = vm.eval_with(src) { _caller, mod_name, fn_name, args, mut _v =>
         if mod_name == "hooks" && fn_name == "on" { cb = args[1] }
         blood_es.Value.Undefined
     }?
@@ -103,7 +103,7 @@ priv fn bench_order(iters: u64) -> str needs { std.sys.Clock } fails { blood_es.
     loop (i: u64 = 0) {
         if i >= iters { break }
         vm.reset_steps()
-        let _ = vm.call_with(cb, [order]) { mod_name, fn_name, _args, mut _v =>
+        let _ = vm.call_with(cb, [order]) { _caller, mod_name, fn_name, _args, mut _v =>
             if mod_name == "mail" && fn_name == "send" { warm_sent += 1u64 }
             blood_es.Value.Undefined
         }?

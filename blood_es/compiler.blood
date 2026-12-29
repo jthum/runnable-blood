@@ -13,6 +13,10 @@ priv const PREC_FACTOR: u8 = 9
 priv const PREC_UNARY: u8 = 10
 priv const PREC_CALL: u8 = 11
 
+// Cap on the recursion of the parser. Each active statement and expression
+// counts one level, so a nested block costs 1 and a nested function expression 3.
+pub const MAX_NESTING: u32 = 256
+
 priv struct Local {
     name: str,
     depth: u32,
@@ -24,6 +28,7 @@ priv struct LoopCtx {
     scope_depth: u32,
     continue_target: u64,
     is_for_of: bool,
+    try_depth: u32,
     continue_jumps: Vec<u64>,
     break_jumps: Vec<u64>,
 }
@@ -36,6 +41,7 @@ priv struct FnState {
     upvalues: Vec<UpvalDesc>,
     loops: Vec<LoopCtx>,
     scope_depth: u32,
+    try_depth: u32 = 0,
 }
 
 priv fn FnState.new(move name: str, arity: u16) -> FnState {
@@ -52,8 +58,11 @@ priv fn FnState.new(move name: str, arity: u16) -> FnState {
     }
 }
 
+// A lexer position, so replaying an expression never copies the source.
 priv struct SavedExpr {
-    lx: Lexer,
+    pos: u64,
+    line: u32,
+    depths: Vec<u32>,
     cur: Token,
     prev: Token,
 }
@@ -71,6 +80,24 @@ priv struct Compiler {
     prev: Token,
     protos: Vec<Proto>,
     fns: Vec<FnState>,
+    nesting: u32 = 0,
+    overflow: bool = false,
+}
+
+priv fn Compiler.enter(mut c: Compiler) fails { EsError } {
+    if c.nesting >= MAX_NESTING {
+        fail EsError.Syntax { msg: "maximum nesting depth exceeded ($MAX_NESTING)", line: c.cur.line }
+    }
+    c.nesting += 1u32
+}
+
+// Narrows a table index to its 16-bit operand; overflow fails compilation.
+priv fn Compiler.index16(mut c: Compiler, n: u64) -> u16 {
+    if n > 65535u64 {
+        c.overflow = true
+        return 0u16
+    }
+    n.to_u16()
 }
 
 priv fn Compiler.cur_fn_idx(c: Compiler) -> u64 {
@@ -158,11 +185,13 @@ priv fn Compiler.emit_loop(mut c: Compiler, loop_start: u64) fails { EsError } {
 
 priv fn Compiler.add_num_const(mut c: Compiler, n: f64) -> u16 {
     let idx = c.cur_fn_idx()
+    if c.fns[idx].chunk.consts.len() > 65535u64 { return c.index16(65536u64) }
     c.fns[idx].chunk.add_num(n)
 }
 
 priv fn Compiler.add_str_const(mut c: Compiler, move s: str) -> u16 {
     let idx = c.cur_fn_idx()
+    if c.fns[idx].chunk.consts.len() > 65535u64 { return c.index16(65536u64) }
     c.fns[idx].chunk.add_str(move s)
 }
 
@@ -225,7 +254,7 @@ priv fn Compiler.declare_local(mut c: Compiler, move name: str, is_const: bool) 
             continue(k)
         }
     }
-    let slot = n.to_u16()
+    let slot = c.index16(n)
     c.fns[idx].locals.push(Local { name: move name, depth: depth, is_const: is_const, is_captured: false })
     slot
 }
@@ -259,7 +288,7 @@ priv fn Compiler.add_upval(mut c: Compiler, fn_idx: u64, is_local: bool, index: 
         }
         continue(i + 1u64)
     }
-    let slot = n.to_u16()
+    let slot = c.index16(n)
     c.fns[fn_idx].upvalues.push(UpvalDesc { is_local: is_local, index: index })
     slot
 }
@@ -381,15 +410,13 @@ priv fn Compiler.compile_fn_params_and_body(
     let fidx = c.cur_fn_idx()
     c.fns[fidx].arity = arity
     c.expect(TokKind.RParen, "expected ')' after parameters")?
+    if expect_arrow { c.expect(TokKind.Arrow, "expected '=>'")? }
+    c.finish_fn(expect_arrow)?
+}
 
-    let is_expr_body = if expect_arrow {
-        c.expect(TokKind.Arrow, "expected '=>'")?
-        !c.check(TokKind.LBrace)
-    } else {
-        false
-    }
-
-    if is_expr_body {
+// Compiles the body of the innermost function and emits its closure in the parent.
+priv fn Compiler.finish_fn(mut c: Compiler, may_expr: bool) fails { EsError } {
+    if may_expr && !c.check(TokKind.LBrace) {
         c.parse_expr()?
         c.emit_u8(OP_RETURN)
     } else {
@@ -403,11 +430,10 @@ priv fn Compiler.compile_fn_params_and_body(
         c.emit_u8(OP_UNDEFINED)
         c.emit_u8(OP_RETURN)
     }
-
     let finished = c.fns.pop() catch {
         std.NotFound => fail EsError.Syntax { msg: "internal compiler stack underflow", line: c.prev.line }
     }
-    let proto_id = c.protos.len().to_u16()
+    let proto_id = c.index16(c.protos.len())
     c.protos.push(Proto {
         name: move finished.name,
         arity: finished.arity,
@@ -422,33 +448,7 @@ priv fn Compiler.compile_single_arrow(mut c: Compiler, move param: str) fails { 
     c.fns.push(FnState.new("<arrow>", 1u16))
     c.begin_scope()
     let _ = c.declare_local(move param, false)?
-    let is_expr = !c.check(TokKind.LBrace)
-    if is_expr {
-        c.parse_expr()?
-        c.emit_u8(OP_RETURN)
-    } else {
-        c.expect(TokKind.LBrace, "expected '{' before arrow body")?
-        loop () {
-            if c.check(TokKind.RBrace) || c.check(TokKind.Eof) { break }
-            c.parse_stmt()?
-            continue()
-        }
-        c.expect(TokKind.RBrace, "expected '}' after arrow body")?
-        c.emit_u8(OP_UNDEFINED)
-        c.emit_u8(OP_RETURN)
-    }
-    let finished = c.fns.pop() catch {
-        std.NotFound => fail EsError.Syntax { msg: "internal compiler stack underflow", line: c.prev.line }
-    }
-    let proto_id = c.protos.len().to_u16()
-    c.protos.push(Proto {
-        name: move finished.name,
-        arity: finished.arity,
-        proto_base: 0u32,
-        chunk: move finished.chunk,
-        upvalues: move finished.upvalues,
-    })
-    c.emit_op_u16(OP_CLOSURE, proto_id)
+    c.finish_fn(true)?
 }
 
 priv fn infix_prec(k: TokKind) -> u8 {
@@ -886,6 +886,7 @@ priv fn Compiler.parse_infix(mut c: Compiler, can_assign: bool) fails { EsError 
 }
 
 priv fn Compiler.parse_precedence(mut c: Compiler, min_prec: u8) fails { EsError } {
+    c.enter()?
     let can_assign = min_prec <= PREC_ASSIGN
     c.parse_prefix(can_assign)?
     loop () {
@@ -894,6 +895,7 @@ priv fn Compiler.parse_precedence(mut c: Compiler, min_prec: u8) fails { EsError
         c.parse_infix(can_assign)?
         continue()
     }
+    c.nesting -= 1u32
 }
 
 priv fn Compiler.parse_expr(mut c: Compiler) fails { EsError } {
@@ -904,24 +906,32 @@ priv fn clone_tok(t: Token) -> Token {
     Token { kind: t.kind, text: t.text.clone(), num: t.num, line: t.line }
 }
 
+priv fn Compiler.save_pos(c: Compiler) -> SavedExpr {
+    SavedExpr { pos: c.lx.pos, line: c.lx.line, depths: copy_depths(c.lx.tpl_depths), cur: clone_tok(c.cur), prev: clone_tok(c.prev) }
+}
+
+priv fn Compiler.restore_pos(mut c: Compiler, move saved: SavedExpr) {
+    c.lx.pos = saved.pos
+    c.lx.line = saved.line
+    c.lx.tpl_depths = move saved.depths
+    c.cur = move saved.cur
+    c.prev = move saved.prev
+}
+
 priv fn Compiler.capture_default_expr(mut c: Compiler, end_tok: TokKind) -> SavedExpr fails { EsError } {
-    let saved = SavedExpr {
-        lx: c.lx.clone_state(),
-        cur: clone_tok(c.cur),
-        prev: clone_tok(c.prev),
-    }
+    let saved = c.save_pos()
     let depth: u32 = 0
     loop () {
         if c.check(TokKind.Eof) {
             fail EsError.Syntax { msg: "unterminated destructuring default", line: c.cur.line }
         }
-        if depth == 0u32 && (c.check(TokKind.Comma) || c.check(end_tok)) {
+        if depth == 0u32 && (c.check(TokKind.Comma) || c.check(end_tok) || c.check(TokKind.RParen) || c.check(TokKind.RBracket) || c.check(TokKind.RBrace)) {
             break
         }
         let k = c.cur.kind
-        if k == TokKind.LParen || k == TokKind.LBracket || k == TokKind.LBrace {
+        if k == TokKind.LParen || k == TokKind.LBracket || k == TokKind.LBrace || k == TokKind.TplHead {
             depth += 1u32
-        } else if k == TokKind.RParen || k == TokKind.RBracket || k == TokKind.RBrace {
+        } else if k == TokKind.TplTail || k == TokKind.RParen || k == TokKind.RBracket || k == TokKind.RBrace {
             if depth > 0u32 { depth -= 1u32 }
         }
         c.advance()?
@@ -931,16 +941,13 @@ priv fn Compiler.capture_default_expr(mut c: Compiler, end_tok: TokKind) -> Save
 }
 
 priv fn Compiler.compile_saved_expr(mut c: Compiler, move saved: SavedExpr) fails { EsError } {
-    let old_lx = move c.lx
-    let old_cur = move c.cur
-    let old_prev = move c.prev
-    c.lx = move saved.lx
-    c.cur = move saved.cur
-    c.prev = move saved.prev
+    let resume = c.save_pos()
+    c.restore_pos(move saved)
     c.parse_expr()?
-    c.lx = move old_lx
-    c.cur = move old_cur
-    c.prev = move old_prev
+    if !c.check(TokKind.Comma) && !c.check(TokKind.RBrace) && !c.check(TokKind.RBracket) {
+        fail EsError.Syntax { msg: "unexpected token in destructuring default", line: c.cur.line }
+    }
+    c.restore_pos(move resume)
 }
 
 priv fn Compiler.parse_var_decl(mut c: Compiler, is_const: bool, do_export: bool) fails { EsError } {
@@ -976,9 +983,10 @@ priv fn Compiler.parse_var_decl(mut c: Compiler, is_const: bool, do_export: bool
         let _ = c.eat(TokKind.Semi)?
         let tmp_slot = c.declare_local("", true)?
         let n = items.len()
+        items.reverse()
         loop (i: u64 = 0) {
             if i >= n { break }
-            let item = items.remove(0u64) catch { std.NotFound => break }
+            let item = items.pop() catch { std.NotFound => break }
             c.emit_op_u16(OP_GET_LOCAL, tmp_slot)
             let pcid = c.add_str_const(move item.prop)
             c.emit_op_u16(OP_GET_PROP, pcid)
@@ -1026,9 +1034,10 @@ priv fn Compiler.parse_var_decl(mut c: Compiler, is_const: bool, do_export: bool
         let _ = c.eat(TokKind.Semi)?
         let tmp_slot = c.declare_local("", true)?
         let n = items.len()
+        items.reverse()
         loop (i: u64 = 0) {
             if i >= n { break }
-            let item = items.remove(0u64) catch { std.NotFound => break }
+            let item = items.pop() catch { std.NotFound => break }
             c.emit_op_u16(OP_GET_LOCAL, tmp_slot)
             let icid = c.add_num_const(i.to_f64())
             c.emit_op_u16(OP_CONST, icid)
@@ -1084,7 +1093,50 @@ priv fn Compiler.parse_fn_decl(mut c: Compiler, do_export: bool) fails { EsError
     }
 }
 
+// As in ES, import and export are only valid at the top level of a module.
+priv fn Compiler.expect_top_level(c: Compiler) fails { EsError } {
+    if c.fns.len() != 1u64 || c.fns[0].scope_depth != 0u32 {
+        fail EsError.Syntax { msg: "'${c.prev.text}' is only allowed at the top level of a module", line: c.prev.line }
+    }
+}
+
+// Reads an optional ES attributes clause: with { key: "value", ... }
+priv fn Compiler.parse_import_attrs(mut c: Compiler) -> Vec<(str, str)> fails { EsError } {
+    let attrs: Vec<(str, str)> = []
+    if !c.check(TokKind.Ident) || c.cur.text != "with" { return attrs }
+    c.advance()?
+    c.expect(TokKind.LBrace, "expected '{' after 'with'")?
+    while !c.check(TokKind.RBrace) {
+        if !c.check(TokKind.Str) && !c.cur.is_name() {
+            fail EsError.Syntax { msg: "expected import attribute name", line: c.cur.line }
+        }
+        c.advance()?
+        let key = c.prev.text.clone()
+        for i in 0..attrs.len() {
+            if attrs[i].0 == key { fail EsError.Syntax { msg: "duplicate import attribute '$key'", line: c.prev.line } }
+        }
+        c.expect(TokKind.Colon, "expected ':' after import attribute name")?
+        c.expect(TokKind.Str, "import attribute value must be a string literal")?
+        attrs.push((move key, c.prev.text.clone()))
+        if !c.eat(TokKind.Comma)? { break }
+    }
+    c.expect(TokKind.RBrace, "expected '}' after import attributes")?
+    attrs
+}
+
+priv fn Compiler.emit_count(mut c: Compiler, n: u64) {
+    let cid = c.index16(n)
+    c.emit_u16(cid)
+}
+
+priv fn Compiler.emit_str(mut c: Compiler, move s: str) {
+    let cid = c.add_str_const(move s)
+    c.emit_u16(cid)
+}
+
+// One OP_IMPORT per statement: module, attribute count, (key, value)*, symbol count, symbol*.
 priv fn Compiler.parse_import(mut c: Compiler) fails { EsError } {
+    c.expect_top_level()?
     c.expect(TokKind.LBrace, "expected '{' in import statement")?
     let imported_names: Vec<str> = []
     let local_names: Vec<str> = []
@@ -1110,22 +1162,25 @@ priv fn Compiler.parse_import(mut c: Compiler) fails { EsError } {
     c.expect(TokKind.KwFrom, "expected 'from' in import statement")?
     c.expect(TokKind.Str, "expected module path string after 'from'")?
     let mod_name = c.prev.text.clone()
+    let attrs = c.parse_import_attrs()?
     let _ = c.eat(TokKind.Semi)?
 
-    let mod_cid = c.add_str_const(move mod_name)
-    let n = imported_names.len()
-    loop (i: u64 = 0) {
-        if i >= n { break }
-        let sym_cid = c.add_str_const(imported_names[i].clone())
-        c.emit_u8(OP_IMPORT)
-        c.emit_u16(mod_cid)
-        c.emit_u16(sym_cid)
+    c.emit_u8(OP_IMPORT)
+    c.emit_str(move mod_name)
+    c.emit_count(attrs.len())
+    for i in 0..attrs.len() {
+        c.emit_str(attrs[i].0.clone())
+        c.emit_str(attrs[i].1.clone())
+    }
+    c.emit_count(imported_names.len())
+    for i in 0..imported_names.len() {
+        c.emit_str(imported_names[i].clone())
         let _ = c.declare_local(local_names[i].clone(), true)?
-        continue(i + 1u64)
     }
 }
 
 priv fn Compiler.parse_export(mut c: Compiler) fails { EsError } {
+    c.expect_top_level()?
     if c.eat(TokKind.KwConst)? {
         c.parse_var_decl(true, true)?
         return
@@ -1177,6 +1232,28 @@ priv fn Compiler.parse_block(mut c: Compiler) fails { EsError } {
 }
 
 priv fn Compiler.parse_stmt(mut c: Compiler) fails { EsError } {
+    c.enter()?
+    c.stmt_inner()?
+    c.nesting -= 1u32
+}
+
+// Body of an if or loop: ES does not allow a bare declaration here.
+priv fn Compiler.parse_body(mut c: Compiler) fails { EsError } {
+    let k = c.cur.kind
+    if k == TokKind.KwConst || k == TokKind.KwLet || k == TokKind.KwFunction || k == TokKind.KwImport || k == TokKind.KwExport {
+        fail EsError.Syntax { msg: "'${c.cur.text}' declaration must be inside a block here", line: c.cur.line }
+    }
+    c.parse_stmt()?
+}
+
+// Drops the try handlers opened inside the innermost loop before leaving it.
+priv fn Compiler.leave_tries(mut c: Compiler) {
+    let fi = c.cur_fn_idx()
+    let ln = c.fns[fi].loops.len()
+    for _i in c.fns[fi].loops[ln - 1u64].try_depth..c.fns[fi].try_depth { c.emit_u8(OP_POP_TRY) }
+}
+
+priv fn Compiler.stmt_inner(mut c: Compiler) fails { EsError } {
     if c.eat(TokKind.Semi)? { return }
     if c.eat(TokKind.KwImport)? { c.parse_import()?; return }
     if c.eat(TokKind.KwExport)? { c.parse_export()?; return }
@@ -1194,6 +1271,7 @@ priv fn Compiler.parse_stmt(mut c: Compiler) fails { EsError } {
             fail EsError.Syntax { msg: "'break' outside of loop", line: c.prev.line }
         }
         let target_depth = c.fns[fi].loops[ln - 1u64].scope_depth
+        c.leave_tries()
         c.unwind_to_depth(target_depth)
         let j = c.emit_jump(OP_JUMP)
         c.fns[fi].loops[ln - 1u64].break_jumps.push(j)
@@ -1211,6 +1289,7 @@ priv fn Compiler.parse_stmt(mut c: Compiler) fails { EsError } {
         let target_depth = c.fns[fi].loops[ln - 1u64].scope_depth
         let is_for = c.fns[fi].loops[ln - 1u64].is_for_of
         let ctarget = c.fns[fi].loops[ln - 1u64].continue_target
+        c.leave_tries()
         c.unwind_to_depth(target_depth)
         if is_for {
             let j = c.emit_jump(OP_JUMP)
@@ -1228,12 +1307,12 @@ priv fn Compiler.parse_stmt(mut c: Compiler) fails { EsError } {
         c.expect(TokKind.RParen, "expected ')' after condition")?
         let then_jump = c.emit_jump(OP_JUMP_IF_FALSE)
         c.emit_u8(OP_POP)
-        c.parse_stmt()?
+        c.parse_body()?
         let else_jump = c.emit_jump(OP_JUMP)
         c.patch_jump(then_jump)?
         c.emit_u8(OP_POP)
         if c.eat(TokKind.KwElse)? {
-            c.parse_stmt()?
+            c.parse_body()?
         }
         c.patch_jump(else_jump)?
         return
@@ -1253,10 +1332,11 @@ priv fn Compiler.parse_stmt(mut c: Compiler) fails { EsError } {
             scope_depth: base_depth,
             continue_target: loop_start,
             is_for_of: false,
+            try_depth: c.fns[fi].try_depth,
             continue_jumps: [],
             break_jumps: [],
         })
-        c.parse_stmt()?
+        c.parse_body()?
         let lctx = c.fns[fi].loops.pop() catch {
             std.NotFound => fail EsError.Syntax { msg: "internal loop stack error", line: c.prev.line }
         }
@@ -1313,10 +1393,11 @@ priv fn Compiler.parse_stmt(mut c: Compiler) fails { EsError } {
             scope_depth: outer_depth,
             continue_target: loop_start,
             is_for_of: true,
+            try_depth: c.fns[fi].try_depth,
             continue_jumps: [],
             break_jumps: [],
         })
-        c.parse_stmt()?
+        c.parse_body()?
         let lctx = c.fns[fi].loops.pop() catch {
             std.NotFound => fail EsError.Syntax { msg: "internal loop stack error", line: c.prev.line }
         }
@@ -1375,7 +1456,10 @@ priv fn Compiler.parse_stmt(mut c: Compiler) fails { EsError } {
     if c.eat(TokKind.KwTry)? {
         let catch_jump = c.emit_jump(OP_PUSH_TRY)
         c.expect(TokKind.LBrace, "expected '{' after 'try'")?
+        let fi = c.cur_fn_idx()
+        c.fns[fi].try_depth += 1u32
         c.parse_block()?
+        c.fns[fi].try_depth -= 1u32
         c.emit_u8(OP_POP_TRY)
         let end_jump = c.emit_jump(OP_JUMP)
 
@@ -1422,6 +1506,9 @@ pub fn compile(source: str) -> Program fails { EsError } {
         if c.check(TokKind.Eof) { break }
         c.parse_stmt()?
         continue()
+    }
+    if c.overflow {
+        fail EsError.Syntax { msg: "too many constants, functions, upvalues, or imports", line: c.prev.line }
     }
     c.emit_u8(OP_UNDEFINED)
     c.emit_u8(OP_RETURN)

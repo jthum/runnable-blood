@@ -168,6 +168,7 @@ pub struct Proto {
     pub name: str,
     pub arity: u16,
     pub proto_base: u32,
+    pub module: u32 = 0, // index of the owning module instance inside a Vm
     pub chunk: Chunk,
     pub upvalues: Vec<UpvalDesc>,
 }

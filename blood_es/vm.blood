@@ -26,6 +26,16 @@ priv struct ExecOut {
     unwound: bool,
 }
 
+// One module instance. While a child loads, 'exports' holds its importer's exports
+// so the collector can still see them.
+priv struct Instance {
+    id: str,
+    exports: Map<str, Value>,
+    is_root: bool,
+    loading: bool,
+    failed: bool = false,
+}
+
 pub struct Vm {
     pub limits: Limits,
     pub heap: Heap,
@@ -35,8 +45,8 @@ pub struct Vm {
     priv pinned: Vec<Value>,
     priv mounted: Map<str, Vec<str>>,
     priv scripts: Map<str, str>,
-    priv mod_cache: Map<str, Map<str, Value>>,
-    priv mod_loading: Vec<str>,
+    priv root: u32,
+    priv instances: Vec<Instance>,
     priv host_fns: Vec<HostFnDesc>,
     priv protos: Vec<Proto>,
     priv stack: Vec<Value>,
@@ -55,8 +65,8 @@ pub fn Vm.new(limits: Limits) -> Vm {
         pinned: [],
         mounted: Map.new(),
         scripts: Map.new(),
-        mod_cache: Map.new(),
-        mod_loading: [],
+        root: 0,
+        instances: [Instance { id: "main", exports: Map.new(), is_root: true, loading: false }],
         host_fns: [],
         protos: [],
         stack: [],
@@ -72,6 +82,12 @@ pub fn Vm.mount(mut vm: Vm, move mod_name: str, move symbols: Vec<str>) {
 
 pub fn Vm.add_script(mut vm: Vm, move path: str, move source: str) {
     vm.scripts.insert(move path, move source)
+}
+
+// Sets the instance id of entry scripts run from now on (default "main").
+pub fn Vm.set_root(mut vm: Vm, move id: str) {
+    vm.root = vm.instances.len().to_u32()
+    vm.instances.push(Instance { id: move id, exports: Map.new(), is_root: true, loading: false })
 }
 
 pub fn Vm.pin(mut vm: Vm, v: Value) {
@@ -110,30 +126,22 @@ pub fn Vm.gc(mut vm: Vm) {
         roots.push(Value.Closure(vm.frames[i].closure_id))
         continue(i + 1u64)
     }
-    let ek = vm.exports.keys()
-    loop (i: u64 = 0) {
-        if i >= ek.len() { break }
-        if vm.exports.get_cloned_str(ek[i]) is .Some(v) { roots.push(v) }
-        continue(i + 1u64)
-    }
-    let mk = vm.mod_cache.keys()
-    loop (i: u64 = 0) {
-        if i >= mk.len() { break }
-        if vm.mod_cache.get_view_str(mk[i]) is .Some(m) {
-            let mkeys = m.keys()
-            loop (j: u64 = 0) {
-                if j >= mkeys.len() { break }
-                if m.get_cloned_str(mkeys[j]) is .Some(v) { roots.push(v) }
-                continue(j + 1u64)
-            }
-        }
-        continue(i + 1u64)
-    }
+    push_exports(mut roots, vm.exports)
+    for i in 0..vm.instances.len() { push_exports(mut roots, vm.instances[i].exports) }
     vm.heap.mark_sweep(move roots, vm.open_upvals)
 }
 
+priv fn push_exports(mut roots: Vec<Value>, exports: Map<str, Value>) {
+    if exports.len() == 0u64 { return }
+    let keys = exports.keys()
+    for i in 0..keys.len() {
+        if exports.get_cloned_str(keys[i]) is .Some(v) { roots.push(v) }
+    }
+}
+
 priv fn Vm.maybe_gc(mut vm: Vm) {
-    if vm.heap.mem_bytes * 4u64 >= vm.limits.max_memory_bytes * 3u64 {
+    let cap = vm.limits.max_memory_bytes
+    if vm.heap.mem_bytes >= cap - cap / 4u64 {
         vm.gc()
     }
 }
@@ -243,22 +251,15 @@ pub fn Vm.get_export(vm: Vm, name: str) -> Option<Value> {
 
 // --- Internal Stack / Upvalue / Program Helpers ---
 
-priv fn Vm.append_program(mut vm: Vm, move prog: Program) -> u32 {
+priv fn Vm.append_program(mut vm: Vm, move prog: Program, module: u32) -> u32 {
     let base = vm.protos.len().to_u32()
-    let n = prog.protos.len()
-    loop (i: u64 = 0) {
-        if i >= n { break }
-        let p = prog.protos.remove(0u64) catch { std.NotFound => break }
-        vm.protos.push(Proto {
-            name: move p.name,
-            arity: p.arity,
-            proto_base: base,
-            chunk: move p.chunk,
-            upvalues: move p.upvalues,
-        })
-        continue(i + 1u64)
+    let entry = base + prog.entry
+    for i in 0..prog.protos.len() {
+        prog.protos[i].proto_base = base
+        prog.protos[i].module = module
     }
-    base + prog.entry
+    vm.protos.append_move(move prog.protos)
+    entry
 }
 
 priv fn Vm.append_program_ref(mut vm: Vm, prog: Program) -> u32 {
@@ -266,7 +267,9 @@ priv fn Vm.append_program_ref(mut vm: Vm, prog: Program) -> u32 {
     let n = prog.protos.len()
     loop (i: u64 = 0) {
         if i >= n { break }
-        vm.protos.push(prog.protos[i].clone_with_base(base))
+        let p = prog.protos[i].clone_with_base(base)
+        p.module = vm.root
+        vm.protos.push(move p)
         continue(i + 1u64)
     }
     base + prog.entry
@@ -366,70 +369,109 @@ priv fn Vm.load_const(mut vm: Vm, proto_id: u32, cid: u16) -> Value fails { EsEr
     vm.heap.alloc_str(move s)?
 }
 
+priv fn Vm.find_instance(vm: Vm, id: str) -> Option<u64> {
+    for i in 0..vm.instances.len() {
+        if !vm.instances[i].failed && vm.instances[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+// Runs one import statement and pushes its bound values.
 priv fn Vm.resolve_import(
     mut vm: Vm,
-    mod_name: str,
-    sym_name: str,
-    loader: str -> Option<str>,
-    handler: (str, str, Vec<Value>, mut Vm) -> Value fails E,
-) -> Value needs { std.sys.Clock } fails { EsError, E } {
-    // 1. Mounted host capability module
-    if vm.mounted.get_view_str(mod_name) is .Some(syms) {
-        let found = loop (i: u64 = 0) {
-            if i >= syms.len() { break false }
-            if syms[i] == sym_name { break true }
-            continue(i + 1u64)
-        }
-        if !found {
-            fail EsError.SymbolNotMounted { module: mod_name.clone(), symbol: sym_name.clone() }
-        }
-        let id = vm.host_fns.len().to_u32()
-        vm.host_fns.push(HostFnDesc { mod_name: mod_name.clone(), fn_name: sym_name.clone() })
-        return Value.HostFn(id)
+    proto_id: u32,
+    at: u64,
+    hook: Import -> Resolved,
+    handler: (str, str, str, Vec<Value>, mut Vm) -> Value fails E,
+) -> u64 needs { std.sys.Clock } fails { EsError, E } {
+    let owner = vm.protos[proto_id.to_u64()].module.to_u64()
+    let specifier = vm.read_const_str(proto_id, vm.read_u16(proto_id, at))
+    let nattrs = vm.read_u16(proto_id, at + 2u64).to_u64()
+    let ip = at + 4u64
+    let attrs: Vec<ImportAttr> = []
+    for _i in 0..nattrs {
+        let key = vm.read_const_str(proto_id, vm.read_u16(proto_id, ip))
+        let value = vm.read_const_str(proto_id, vm.read_u16(proto_id, ip + 2u64))
+        attrs.push(ImportAttr { key: move key, value: move value })
+        ip += 4u64
+    }
+    let is_mounted = vm.mounted.get_view_str(specifier).is_some()
+    let req = Import {
+        importer: vm.instances[owner].id.clone(),
+        specifier: specifier.clone(),
+        attrs: move attrs,
+        from_root: vm.instances[owner].is_root,
+        is_mounted: is_mounted,
     }
 
-    // 2. Cached script module
-    if vm.mod_cache.get_view_str(mod_name) is .Some(cached) {
-        if cached.get_cloned_str(sym_name) is .Some(val) {
-            return val
-        }
-        fail EsError.SymbolNotMounted { module: mod_name.clone(), symbol: sym_name.clone() }
-    }
-
-    // 3. Registered script module or lazy loader
-    let src_opt: Option<str> = if vm.scripts.get_cloned_str(mod_name) is .Some(s) {
-        .Some(s)
-    } else {
-        loader(mod_name)
-    }
-    if src_opt is .Some(src) {
-        let ln = vm.mod_loading.len()
-        loop (i: u64 = 0) {
-            if i >= ln { break }
-            if vm.mod_loading[i] == mod_name {
-                fail EsError.CircularImport { module: mod_name.clone() }
+    let nsyms = vm.read_u16(proto_id, ip).to_u64()
+    ip += 2u64
+    match hook(req) {
+        .Deny(reason) => fail EsError.ImportDenied { module: move specifier, reason: move reason },
+        .Capability(mod_name) => {
+            if vm.mounted.get_view_str(mod_name).is_none() {
+                fail EsError.ModuleNotMounted { module: move mod_name }
             }
-            continue(i + 1u64)
+            for _i in 0..nsyms {
+                let sym = vm.read_const_str(proto_id, vm.read_u16(proto_id, ip))
+                ip += 2u64
+                let found = if vm.mounted.get_view_str(mod_name) is .Some(syms) { syms.contains(sym) } else { false }
+                if !found { fail EsError.SymbolNotMounted { module: move mod_name, symbol: move sym } }
+                let hid = vm.host_fns.len().to_u32()
+                vm.host_fns.push(HostFnDesc { mod_name: mod_name.clone(), fn_name: move sym })
+                vm.push(Value.HostFn(hid))
+            }
         }
-        vm.mod_loading.push(mod_name.clone())
-        let prog = compile(src)?
-        let entry_pid = vm.append_program(move prog)
-        let saved_exports = move vm.exports
-        vm.exports = Map.new()
-        let entry_cl = vm.heap.alloc_closure(entry_pid, [])?
-        let _ = vm.invoke_value(entry_cl, [], loader, handler)?
-        let mod_exports = move vm.exports
-        vm.exports = move saved_exports
-        let _ = vm.mod_loading.pop() catch { std.NotFound => "" }
-        let res_opt = mod_exports.get_cloned_str(sym_name)
-        vm.mod_cache.insert(mod_name.clone(), move mod_exports)
-        if res_opt is .Some(val) {
-            return val
+        .Script { id, source } => {
+            let idx = if vm.find_instance(id) is .Some(live) {
+                if vm.instances[live].loading || vm.instances[live].is_root {
+                    if vm.instances[live].is_root {
+                        fail EsError.ImportDenied { module: move specifier, reason: "instance id '$id' belongs to the entry script" }
+                    }
+                    fail EsError.CircularImport { module: move specifier }
+                }
+                live
+            } else {
+                let src = match move source {
+                    .Some(s) => move s,
+                    .None => match vm.scripts.get_cloned_str(specifier) {
+                        .Some(s) => move s,
+                        .None => fail EsError.ModuleNotMounted { module: move specifier },
+                    },
+                }
+                let prog = compile(src)?
+                let idx = vm.instances.len()
+                let outer = std.mem.replace(mut vm.exports, Map.new())
+                vm.instances.push(Instance { id: move id, exports: move outer, is_root: false, loading: true })
+                let entry_pid = vm.append_program(move prog, idx.to_u32())
+                let entry_cl = vm.heap.alloc_closure(entry_pid, [])?
+                let _ = vm.invoke_value(entry_cl, [], hook, handler)?
+                std.mem.swap(mut vm.exports, mut vm.instances[idx].exports)
+                vm.instances[idx].loading = false
+                idx
+            }
+            for _i in 0..nsyms {
+                let sym = vm.read_const_str(proto_id, vm.read_u16(proto_id, ip))
+                ip += 2u64
+                if vm.instances[idx].exports.get_cloned_str(sym) is .Some(val) {
+                    vm.push(val)
+                } else {
+                    fail EsError.SymbolNotMounted { module: move specifier, symbol: move sym }
+                }
+            }
         }
-        fail EsError.SymbolNotMounted { module: mod_name.clone(), symbol: sym_name.clone() }
     }
+    ip
+}
 
-    fail EsError.ModuleNotMounted { module: mod_name.clone() }
+// Calls a host function, telling the handler which module instance made the call.
+priv fn Vm.call_host(mut vm: Vm, hid: u32, args: Vec<Value>, handler: (str, str, str, Vec<Value>, mut Vm) -> Value fails E) -> Value fails { E } {
+    let n = vm.frames.len()
+    let owner = if n == 0u64 { vm.root } else { vm.protos[vm.frames[n - 1u64].proto_id.to_u64()].module }
+    let caller = vm.instances[owner.to_u64()].id.clone()
+    let mod_name = vm.host_fns[hid.to_u64()].mod_name.clone()
+    let fn_name = vm.host_fns[hid.to_u64()].fn_name.clone()
+    handler(caller, mod_name, fn_name, args, mut vm)?
 }
 
 priv fn Vm.throw_value(mut vm: Vm, thrown: Value) -> bool fails { EsError } {
@@ -484,8 +526,8 @@ priv fn Vm.invoke_value(
     mut vm: Vm,
     callee: Value,
     move args: Vec<Value>,
-    loader: str -> Option<str>,
-    handler: (str, str, Vec<Value>, mut Vm) -> Value fails E,
+    hook: Import -> Resolved,
+    handler: (str, str, str, Vec<Value>, mut Vm) -> Value fails E,
 ) -> ExecOut needs { std.sys.Clock } fails { EsError, E } {
     match callee {
         .Closure(cid) => {
@@ -498,12 +540,10 @@ priv fn Vm.invoke_value(
                 continue(i + 1u64)
             }
             vm.push_closure_frame(cid, argc)?
-            vm.exec_loop(depth, loader, handler)?
+            vm.exec_loop(depth, hook, handler)?
         }
         .HostFn(hid) => {
-            let mod_name = vm.host_fns[hid.to_u64()].mod_name.clone()
-            let fn_name = vm.host_fns[hid.to_u64()].fn_name.clone()
-            let res = handler(mod_name, fn_name, args, mut vm)?
+            let res = vm.call_host(hid, args, handler)?
             ExecOut { val: res, unwound: false }
         }
         _ => fail vm.rt_err("value is not callable"),
@@ -519,8 +559,8 @@ priv fn Vm.invoke_callback(
     a0: Value,
     a1: Value,
     argc: u64,
-    loader: str -> Option<str>,
-    handler: (str, str, Vec<Value>, mut Vm) -> Value fails E,
+    hook: Import -> Resolved,
+    handler: (str, str, str, Vec<Value>, mut Vm) -> Value fails E,
 ) -> ExecOut needs { std.sys.Clock } fails { EsError, E } {
     if callee is .Closure(cid) {
         let depth = vm.frames.len()
@@ -528,22 +568,28 @@ priv fn Vm.invoke_callback(
         vm.push(a0)
         if argc == 2u64 { vm.push(a1) }
         vm.push_closure_frame(cid, argc)?
-        return vm.exec_loop(depth, loader, handler)?
+        return vm.exec_loop(depth, hook, handler)?
     }
     if argc == 2u64 {
-        return vm.invoke_value(callee, [a0, a1], loader, handler)?
+        return vm.invoke_value(callee, [a0, a1], hook, handler)?
     }
-    vm.invoke_value(callee, [a0], loader, handler)?
+    vm.invoke_value(callee, [a0], hook, handler)?
 }
 
 priv fn clamp_slice_idx(raw: f64, len: u64) -> u64 {
-    let iv = raw.to_i64()
-    let li = len.to_i64()
-    let adj = if iv < 0i64 { li + iv } else { iv }
-    if adj < 0i64 { 0u64 } else if adj > li { len } else { adj.to_u64() }
+    if std.f64.is_nan(raw) { return 0u64 }
+    let len_f = len.to_f64()
+    let t = std.f64.trunc(raw)
+    let adj = if t < 0.0 { len_f + t } else { t }
+    if adj <= 0.0 { 0u64 } else if adj >= len_f { len } else { adj.to_u64() }
 }
 
 // Copies argc values from the value stack starting at arg_start into an owned Vec.
+// Overwrites a stack slot, for example to keep a natively held value visible to the GC.
+priv fn Vm.hold(mut vm: Vm, slot: u64, v: Value) {
+    vm.stack.set(slot, v) catch { std.NotFound => () }
+}
+
 priv fn Vm.stack_args(vm: Vm, arg_start: u64, argc: u64) -> Vec<Value> {
     let args: Vec<Value> = []
     loop (i: u64 = 0) {
@@ -560,8 +606,8 @@ priv fn Vm.call_builtin(
     method: str,
     arg_start: u64,
     argc: u64,
-    loader: str -> Option<str>,
-    handler: (str, str, Vec<Value>, mut Vm) -> Value fails E,
+    hook: Import -> Resolved,
+    handler: (str, str, str, Vec<Value>, mut Vm) -> Value fails E,
 ) -> ExecOut needs { std.sys.Clock } fails { EsError, E } {
     match recv {
         .Array(aid) => {
@@ -576,17 +622,9 @@ priv fn Vm.call_builtin(
             }
             if method == "join" {
                 let sep = if argc > 0u64 && !(vm.stack[arg_start + 0] is .Undefined) {
-                    vm.stack[arg_start + 0].to_str(vm.heap)
+                    vm.stack[arg_start + 0].stringify(vm.heap)?
                 } else { "," }
-                let parts: Vec<str> = []
-                let n = vm.heap.arr_len(aid)
-                loop (i: u64 = 0) {
-                    if i >= n { break }
-                    let it = vm.heap.arr_get(aid, i)
-                    if it.is_nullish() { parts.push("") } else { parts.push(it.to_str(vm.heap)) }
-                    continue(i + 1u64)
-                }
-                let sv = vm.heap.alloc_str(std.text.join(parts, sep))?
+                let sv = vm.heap.alloc_str(vm.heap.join(aid, sep)?)?
                 return ExecOut { val: sv, unwound: false }
             }
             if method == "includes" {
@@ -617,11 +655,14 @@ priv fn Vm.call_builtin(
                 let out_arr = vm.heap.alloc_array([])?
                 let out_id = match out_arr { .Array(id) => id, _ => 0u32 }
                 vm.push(out_arr)
+                let held = vm.stack.len()
+                vm.push(Value.Undefined)
                 let n = vm.heap.arr_len(aid)
                 loop (i: u64 = 0) {
                     if i >= n { break }
                     let it = vm.heap.arr_get(aid, i)
-                    let r = vm.invoke_callback(cb, it, Value.Undefined, 1u64, loader, handler)?
+                    vm.hold(held, it)
+                    let r = vm.invoke_callback(cb, it, Value.Undefined, 1u64, hook, handler)?
                     if r.unwound { return r }
                     if r.val.is_truthy(vm.heap) { vm.heap.arr_push(out_id, it)? }
                     continue(i + 1u64)
@@ -638,7 +679,7 @@ priv fn Vm.call_builtin(
                 loop (i: u64 = 0) {
                     if i >= n { break }
                     let it = vm.heap.arr_get(aid, i)
-                    let r = vm.invoke_callback(cb, it, Value.Undefined, 1u64, loader, handler)?
+                    let r = vm.invoke_callback(cb, it, Value.Undefined, 1u64, hook, handler)?
                     if r.unwound { return r }
                     vm.heap.arr_push(out_id, r.val)?
                     continue(i + 1u64)
@@ -655,7 +696,7 @@ priv fn Vm.call_builtin(
                 loop (i: u64 = 0) {
                     if i >= n { break }
                     let it = vm.heap.arr_get(aid, i)
-                    let r = vm.invoke_callback(cb, it, Value.Undefined, 1u64, loader, handler)?
+                    let r = vm.invoke_callback(cb, it, Value.Undefined, 1u64, hook, handler)?
                     if r.unwound { return r }
                     if r.val is .Array(sub_id) {
                         let sn = vm.heap.arr_len(sub_id)
@@ -675,10 +716,13 @@ priv fn Vm.call_builtin(
             if method == "find" {
                 let cb = if argc > 0u64 { vm.stack[arg_start + 0] } else { Value.Undefined }
                 let n = vm.heap.arr_len(aid)
+                let held = vm.stack.len()
+                vm.push(Value.Undefined)
                 return loop (i: u64 = 0) {
                     if i >= n { break ExecOut { val: Value.Undefined, unwound: false } }
                     let it = vm.heap.arr_get(aid, i)
-                    let r = vm.invoke_callback(cb, it, Value.Undefined, 1u64, loader, handler)?
+                    vm.hold(held, it)
+                    let r = vm.invoke_callback(cb, it, Value.Undefined, 1u64, hook, handler)?
                     if r.unwound { return r }
                     if r.val.is_truthy(vm.heap) { break ExecOut { val: it, unwound: false } }
                     continue(i + 1u64)
@@ -690,7 +734,7 @@ priv fn Vm.call_builtin(
                 return loop (i: u64 = 0) {
                     if i >= n { break ExecOut { val: Value.Bool(false), unwound: false } }
                     let it = vm.heap.arr_get(aid, i)
-                    let r = vm.invoke_callback(cb, it, Value.Undefined, 1u64, loader, handler)?
+                    let r = vm.invoke_callback(cb, it, Value.Undefined, 1u64, hook, handler)?
                     if r.unwound { return r }
                     if r.val.is_truthy(vm.heap) { break ExecOut { val: Value.Bool(true), unwound: false } }
                     continue(i + 1u64)
@@ -702,7 +746,7 @@ priv fn Vm.call_builtin(
                 return loop (i: u64 = 0) {
                     if i >= n { break ExecOut { val: Value.Bool(true), unwound: false } }
                     let it = vm.heap.arr_get(aid, i)
-                    let r = vm.invoke_callback(cb, it, Value.Undefined, 1u64, loader, handler)?
+                    let r = vm.invoke_callback(cb, it, Value.Undefined, 1u64, hook, handler)?
                     if r.unwound { return r }
                     if !r.val.is_truthy(vm.heap) { break ExecOut { val: Value.Bool(false), unwound: false } }
                     continue(i + 1u64)
@@ -720,12 +764,15 @@ priv fn Vm.call_builtin(
                 } else {
                     fail vm.rt_err("reduce of empty array with no initial value")
                 }
+                let held = vm.stack.len()
+                vm.push(acc)
                 loop (i: u64 = start) {
                     if i >= n { break }
                     let it = vm.heap.arr_get(aid, i)
-                    let r = vm.invoke_callback(cb, acc, it, 2u64, loader, handler)?
+                    let r = vm.invoke_callback(cb, acc, it, 2u64, hook, handler)?
                     if r.unwound { return r }
                     acc = r.val
+                    vm.hold(held, acc)
                     continue(i + 1u64)
                 }
                 return ExecOut { val: acc, unwound: false }
@@ -734,6 +781,9 @@ priv fn Vm.call_builtin(
                 let has_cmp = argc > 0u64 && !(vm.stack[arg_start + 0] is .Undefined)
                 let cmp = if has_cmp { vm.stack[arg_start + 0] } else { Value.Undefined }
                 let n = vm.heap.arr_len(aid)
+                let held = vm.stack.len()
+                vm.push(Value.Undefined)
+                vm.push(Value.Undefined)
                 // Stable in-place insertion sort
                 loop (i: u64 = 1) {
                     if i >= n { break }
@@ -741,13 +791,17 @@ priv fn Vm.call_builtin(
                     let j = i
                     loop () {
                         if j == 0u64 { break }
+                        // Insertion sort is quadratic; charge it against the limits.
+                        vm.hold(held, key)
+                        vm.charge_step()?
                         let prev = vm.heap.arr_get(aid, j - 1u64)
                         let gt = if has_cmp {
-                            let r = vm.invoke_callback(cmp, prev, key, 2u64, loader, handler)?
+                            vm.hold(held + 1u64, prev)
+                            let r = vm.invoke_callback(cmp, prev, key, 2u64, hook, handler)?
                             if r.unwound { return r }
                             if r.val is .Num(d) { d > 0.0 } else { false }
                         } else {
-                            let ord = std.text.cmp(prev.to_str(vm.heap), key.to_str(vm.heap))
+                            let ord = std.text.cmp(prev.stringify(vm.heap)?, key.stringify(vm.heap)?)
                             ord is .Greater
                         }
                         if gt {
@@ -776,8 +830,8 @@ priv fn Vm.call_builtin(
                 return ExecOut { val: vm.heap.alloc_str(std.text.upper(s))?, unwound: false }
             }
             if method == "replace" {
-                let from = if argc > 0u64 { vm.stack[arg_start + 0].to_str(vm.heap) } else { "" }
-                let to = if argc > 1u64 { vm.stack[arg_start + 1].to_str(vm.heap) } else { "" }
+                let from = if argc > 0u64 { vm.stack[arg_start + 0].stringify(vm.heap)? } else { "" }
+                let to = if argc > 1u64 { vm.stack[arg_start + 1].stringify(vm.heap)? } else { "" }
                 let pos_opt: Option<u64> = try { .Some(s.find(from)?) } catch { std.NotFound => .None }
                 let out_s = if pos_opt is .Some(pos) {
                     let res = s[0u64..pos].clone()
@@ -793,20 +847,23 @@ priv fn Vm.call_builtin(
                 let n = s.len()
                 let s_idx = if argc > 0u64 && vm.stack[arg_start + 0] is .Num(x) { clamp_slice_idx(x, n) } else { 0u64 }
                 let e_idx = if argc > 1u64 && vm.stack[arg_start + 1] is .Num(y) { clamp_slice_idx(y, n) } else { n }
-                let sub = if s_idx < e_idx { s[s_idx..e_idx].clone() } else { "" }
+                let s_at = s.floor_char_boundary(s_idx)
+                let e_at = s.floor_char_boundary(e_idx)
+                let sub = if s_at < e_at { s[s_at..e_at].clone() } else { "" }
                 return ExecOut { val: vm.heap.alloc_str(move sub)?, unwound: false }
             }
             if method == "split" {
-                let sep = if argc > 0u64 { vm.stack[arg_start + 0].to_str(vm.heap) } else { "" }
+                let sep = if argc > 0u64 { vm.stack[arg_start + 0].stringify(vm.heap)? } else { "" }
                 let out_arr = vm.heap.alloc_array([])?
                 let out_id = match out_arr { .Array(id) => id, _ => 0u32 }
                 if sep.len() == 0u64 {
                     let n = s.len()
                     loop (i: u64 = 0) {
                         if i >= n { break }
-                        let sv = vm.heap.alloc_str(s[i..(i + 1u64)].clone())?
+                        let end = next_char(s, i)
+                        let sv = vm.heap.alloc_str(s[i..end].clone())?
                         vm.heap.arr_push(out_id, sv)?
-                        continue(i + 1u64)
+                        continue(end)
                     }
                 } else {
                     let parts = s.split(sep)
@@ -821,15 +878,15 @@ priv fn Vm.call_builtin(
                 return ExecOut { val: out_arr, unwound: false }
             }
             if method == "includes" {
-                let sub = if argc > 0u64 { vm.stack[arg_start + 0].to_str(vm.heap) } else { "" }
+                let sub = if argc > 0u64 { vm.stack[arg_start + 0].stringify(vm.heap)? } else { "" }
                 return ExecOut { val: Value.Bool(s.contains(sub)), unwound: false }
             }
             if method == "startsWith" {
-                let pre = if argc > 0u64 { vm.stack[arg_start + 0].to_str(vm.heap) } else { "" }
+                let pre = if argc > 0u64 { vm.stack[arg_start + 0].stringify(vm.heap)? } else { "" }
                 return ExecOut { val: Value.Bool(s.starts_with(pre)), unwound: false }
             }
             if method == "endsWith" {
-                let suf = if argc > 0u64 { vm.stack[arg_start + 0].to_str(vm.heap) } else { "" }
+                let suf = if argc > 0u64 { vm.stack[arg_start + 0].stringify(vm.heap)? } else { "" }
                 return ExecOut { val: Value.Bool(s.ends_with(suf)), unwound: false }
             }
             fail vm.rt_err("unknown string method '$method'")
@@ -841,7 +898,7 @@ priv fn Vm.call_builtin(
                 return ExecOut { val: vm.heap.alloc_str(move js)?, unwound: false }
             }
             if method == "parse" {
-                let src = if argc > 0u64 { vm.stack[arg_start + 0].to_str(vm.heap) } else { "" }
+                let src = if argc > 0u64 { vm.stack[arg_start + 0].stringify(vm.heap)? } else { "" }
                 return ExecOut { val: json_parse(src, mut vm.heap)?, unwound: false }
             }
             fail vm.rt_err("unknown JSON method '$method'")
@@ -921,17 +978,33 @@ priv fn Vm.call_builtin(
         }
         .Object(oid) => {
             let fn_val = vm.heap.obj_get(oid, method)
-            vm.invoke_value(fn_val, vm.stack_args(arg_start, argc), loader, handler)?
+            vm.invoke_value(fn_val, vm.stack_args(arg_start, argc), hook, handler)?
         }
         _ => fail vm.rt_err("cannot call method '$method' on this value"),
+    }
+}
+
+// Same accounting as the hot loop below, for work done inside built-ins.
+priv fn Vm.charge_step(mut vm: Vm) needs { std.sys.Clock } fails { EsError } {
+    vm.steps += 1u64
+    if vm.steps > vm.limits.max_steps {
+        fail EsError.StepLimit { limit: vm.limits.max_steps }
+    }
+    if (vm.steps & 1023u64) == 0u64 && vm.deadline_ns > 0u64 {
+        if std.sys.Clock.now() >= vm.deadline_ns {
+            fail EsError.Timeout { limit_ms: vm.limits.max_duration_ms }
+        }
+    }
+    if (vm.steps & 63u64) == 0u64 {
+        vm.maybe_gc()
     }
 }
 
 priv fn Vm.exec_loop(
     mut vm: Vm,
     target_depth: u64,
-    loader: str -> Option<str>,
-    handler: (str, str, Vec<Value>, mut Vm) -> Value fails E,
+    hook: Import -> Resolved,
+    handler: (str, str, str, Vec<Value>, mut Vm) -> Value fails E,
 ) -> ExecOut needs { std.sys.Clock } fails { EsError, E } {
     loop () {
         if vm.frames.len() <= target_depth {
@@ -1033,8 +1106,8 @@ priv fn Vm.exec_loop(
             if a is .Num(x) && b is .Num(y) {
                 vm.push(Value.Num(x + y))
             } else if a is .Str(_) || b is .Str(_) {
-                let s = a.to_str(vm.heap)
-                s.push(b.to_str(vm.heap))
+                let s = a.stringify(vm.heap)?
+                s.push(b.stringify(vm.heap)?)
                 let sv = vm.heap.alloc_str(move s)?
                 vm.push(sv)
             } else {
@@ -1045,8 +1118,8 @@ priv fn Vm.exec_loop(
         if op == OP_CONCAT_STR {
             let b = vm.pop()?
             let a = vm.pop()?
-            let s = a.to_str(vm.heap)
-            s.push(b.to_str(vm.heap))
+            let s = a.stringify(vm.heap)?
+            s.push(b.stringify(vm.heap)?)
             let sv = vm.heap.alloc_str(move s)?
             vm.push(sv)
             continue()
@@ -1303,12 +1376,12 @@ priv fn Vm.exec_loop(
                     if idx_v is .Num(n) && n >= 0.0 { vm.heap.arr_get(aid, n.to_u64()) }
                     else { Value.Undefined }
                 }
-                .Object(oid) => vm.heap.obj_get(oid, idx_v.to_str(vm.heap)),
+                .Object(oid) => vm.heap.obj_get(oid, idx_v.stringify(vm.heap)?),
                 .Str(sid) => {
                     if idx_v is .Num(n) && n >= 0.0 {
                         let s = vm.heap.get_str(sid)
                         let u = n.to_u64()
-                        if u < s.len() { vm.heap.alloc_str(s[u..(u + 1u64)].clone())? } else { Value.Undefined }
+                        if u < s.len() && s.is_char_boundary(u) { vm.heap.alloc_str(s[u..next_char(s, u)].clone())? } else { Value.Undefined }
                     } else { Value.Undefined }
                 }
                 _ => fail vm.rt_err("cannot index non-collection"),
@@ -1325,7 +1398,7 @@ priv fn Vm.exec_loop(
                     if idx_v is .Num(n) && n >= 0.0 { vm.heap.arr_set(aid, n.to_u64(), val)? }
                     else { fail vm.rt_err("array index must be a non-negative number") }
                 }
-                .Object(oid) => vm.heap.obj_set(oid, idx_v.to_str(vm.heap), val)?,
+                .Object(oid) => vm.heap.obj_set(oid, idx_v.stringify(vm.heap)?, val)?,
                 _ => fail vm.rt_err("cannot set index on non-collection"),
             }
             vm.push(val)
@@ -1371,16 +1444,9 @@ priv fn Vm.exec_loop(
                 .Closure(cid) => { vm.push_closure_frame(cid, argc)? }
                 .HostFn(hid) => {
                     let start = vm.stack.len() - argc
-                    let args: Vec<Value> = []
-                    loop (i: u64 = 0) {
-                        if i >= argc { break }
-                        args.push(vm.stack[start + i])
-                        continue(i + 1u64)
-                    }
+                    let args = vm.stack_args(start, argc)
                     vm.truncate_stack(start - 1u64)
-                    let mod_name = vm.host_fns[hid.to_u64()].mod_name.clone()
-                    let fn_name = vm.host_fns[hid.to_u64()].fn_name.clone()
-                    let res = handler(mod_name, fn_name, args, mut vm)?
+                    let res = vm.call_host(hid, args, handler)?
                     vm.push(res)
                 }
                 _ => fail vm.rt_err("attempted to call a non-function value"),
@@ -1394,9 +1460,18 @@ priv fn Vm.exec_loop(
             let method = vm.read_const_str(proto_id, cid)
             let start = vm.stack.len() - argc
             let recv = vm.stack[start - 1u64]
+            // A script method runs in the same loop, like a plain call.
+            if recv is .Object(oid) {
+                let fn_val = vm.heap.obj_get(oid, method)
+                if fn_val is .Closure(clid) {
+                    vm.hold(start - 1u64, fn_val)
+                    vm.push_closure_frame(clid, argc)?
+                    continue()
+                }
+            }
             // Arguments stay on the value stack while the method runs (callbacks push above
             // them), so no argument Vec is allocated for the call.
-            let out = vm.call_builtin(recv, method, start, argc, loader, handler)?
+            let out = vm.call_builtin(recv, method, start, argc, hook, handler)?
             if out.unwound {
                 if vm.frames.len() <= target_depth { return out }
                 continue()
@@ -1412,6 +1487,10 @@ priv fn Vm.exec_loop(
             }
             vm.close_upvals(frame.base)
             vm.truncate_stack(frame.base)
+            // Drop try handlers left behind by an early return.
+            while vm.try_handlers.len() > 0u64 && vm.try_handlers[vm.try_handlers.len() - 1u64].frame_depth > vm.frames.len() {
+                let _ = vm.try_handlers.pop() ?? TryHandler { frame_depth: 0, stack_len: 0, catch_ip: 0 }
+            }
             if vm.frames.len() <= target_depth {
                 return ExecOut { val: res, unwound: false }
             }
@@ -1445,13 +1524,7 @@ priv fn Vm.exec_loop(
 
         // Imports & exports
         if op == OP_IMPORT {
-            let mod_cid = vm.read_u16(proto_id, ip + 1u64)
-            let sym_cid = vm.read_u16(proto_id, ip + 3u64)
-            vm.frames[fi].ip = ip + 5u64
-            let mod_name = vm.read_const_str(proto_id, mod_cid)
-            let sym_name = vm.read_const_str(proto_id, sym_cid)
-            let hv = vm.resolve_import(mod_name, sym_name, loader, handler)?
-            vm.push(hv)
+            vm.frames[fi].ip = vm.resolve_import(proto_id, ip + 1u64, hook, handler)?
             continue()
         }
         if op == OP_EXPORT {
@@ -1469,86 +1542,131 @@ priv fn Vm.exec_loop(
 
 priv fn Vm.arm_deadline(mut vm: Vm) needs { std.sys.Clock } {
     if vm.limits.max_duration_ms > 0u64 {
-        vm.deadline_ns = std.sys.Clock.now() + vm.limits.max_duration_ms * 1000000u64
+        let span = if vm.limits.max_duration_ms > 1000000000000u64 { 1000000000000u64 } else { vm.limits.max_duration_ms }
+        vm.deadline_ns = std.sys.Clock.now() + span * 1000000u64
     } else {
         vm.deadline_ns = 0u64
     }
 }
 
-// --- Public Execution Entry Points ---
+// Clears execution state abandoned by a failed top-level run.
+priv fn Vm.abandon(mut vm: Vm, outer_depth: u64) {
+    if outer_depth > 0u64 { return }
+    // Slots stay put because escaped closures may still refer to them.
+    let restored = false
+    for i in 0..vm.instances.len() {
+        if vm.instances[i].loading {
+            // The outermost failed module holds the entry script's exports.
+            if !restored { std.mem.swap(mut vm.exports, mut vm.instances[i].exports) }
+            restored = true
+            vm.instances[i].exports = Map.new()
+            vm.instances[i].loading = false
+            vm.instances[i].failed = true
+        }
+    }
+    vm.close_upvals(0u64)
+    vm.stack.clear()
+    vm.frames.clear()
+    vm.try_handlers.clear()
+}
 
-pub fn Vm.run_program_with_loader(
-    mut vm: Vm,
-    prog: Program,
-    loader: str -> Option<str>,
-    handler: (str, str, Vec<Value>, mut Vm) -> Value fails E,
+// --- Execution ---
+
+priv fn Vm.run_entry(mut vm: Vm, entry_pid: u32, hook: Import -> Resolved,
+    handler: (str, str, str, Vec<Value>, mut Vm) -> Value fails E,
+) -> Value needs { std.sys.Clock } fails { EsError, E } {
+    let entry_cl = vm.heap.alloc_closure(entry_pid, [])?
+    vm.run_top(entry_cl, [], hook, handler)?
+}
+
+priv fn Vm.run_top(mut vm: Vm, callee: Value, move args: Vec<Value>, hook: Import -> Resolved,
+    handler: (str, str, str, Vec<Value>, mut Vm) -> Value fails E,
 ) -> Value needs { std.sys.Clock } fails { EsError, E } {
     vm.arm_deadline()
-    let entry_pid = vm.append_program_ref(prog)
-    let entry_cl = vm.heap.alloc_closure(entry_pid, [])?
-    let out = vm.invoke_value(entry_cl, [], loader, handler)?
+    let outer_depth = vm.frames.len()
+    errdefer vm.abandon(outer_depth)
+    let out = vm.invoke_value(callee, move args, hook, handler)?
     out.val
+}
+
+// --- Public Execution Entry Points ---
+//
+// The host handler receives (caller, module, function, args, vm), where 'caller' is
+// the id of the module instance whose code made the call. Entry points without an
+// import hook use strict_imports.
+
+pub fn Vm.run_program_with_imports(
+    mut vm: Vm,
+    prog: Program,
+    hook: Import -> Resolved,
+    handler: (str, str, str, Vec<Value>, mut Vm) -> Value fails E,
+) -> Value needs { std.sys.Clock } fails { EsError, E } {
+    let entry_pid = vm.append_program_ref(prog)
+    vm.run_entry(entry_pid, hook, handler)?
 }
 
 pub fn Vm.run_program_with(
     mut vm: Vm,
     prog: Program,
-    handler: (str, str, Vec<Value>, mut Vm) -> Value fails E,
+    handler: (str, str, str, Vec<Value>, mut Vm) -> Value fails E,
 ) -> Value needs { std.sys.Clock } fails { EsError, E } {
-    vm.run_program_with_loader(prog, { _p => Option<str>.None }, handler)?
+    vm.run_program_with_imports(prog, strict_imports, handler)?
 }
 
 pub fn Vm.run_program(mut vm: Vm, prog: Program) -> Value needs { std.sys.Clock } fails { EsError } {
-    vm.run_program_with(prog) { _m, _f, _a, mut _v => Value.Undefined }?
+    vm.run_program_with(prog) { _c, _m, _f, _a, mut _v => Value.Undefined }?
+}
+
+pub fn Vm.eval_with_imports(
+    mut vm: Vm,
+    source: str,
+    hook: Import -> Resolved,
+    handler: (str, str, str, Vec<Value>, mut Vm) -> Value fails E,
+) -> Value needs { std.sys.Clock } fails { EsError, E } {
+    let prog = compile(source)?
+    vm.run_owned(move prog, hook, handler)?
 }
 
 pub fn Vm.run_with(
     mut vm: Vm,
     move prog: Program,
-    handler: (str, str, Vec<Value>, mut Vm) -> Value fails E,
+    handler: (str, str, str, Vec<Value>, mut Vm) -> Value fails E,
 ) -> Value needs { std.sys.Clock } fails { EsError, E } {
-    vm.arm_deadline()
-    let entry_pid = vm.append_program(move prog)
-    let entry_cl = vm.heap.alloc_closure(entry_pid, [])?
-    let out = vm.invoke_value(entry_cl, [], { _p => Option<str>.None }, handler)?
-    out.val
+    vm.run_owned(move prog, strict_imports, handler)?
 }
 
-pub fn Vm.eval_with_loader(
-    mut vm: Vm,
-    source: str,
-    loader: str -> Option<str>,
-    handler: (str, str, Vec<Value>, mut Vm) -> Value fails E,
+priv fn Vm.run_owned(mut vm: Vm, move prog: Program, hook: Import -> Resolved,
+    handler: (str, str, str, Vec<Value>, mut Vm) -> Value fails E,
 ) -> Value needs { std.sys.Clock } fails { EsError, E } {
-    let prog = compile(source)?
-    vm.run_program_with_loader(prog, loader, handler)?
+    let root = vm.root
+    let entry_pid = vm.append_program(move prog, root)
+    vm.run_entry(entry_pid, hook, handler)?
 }
 
 pub fn Vm.eval_with(
     mut vm: Vm,
     source: str,
-    handler: (str, str, Vec<Value>, mut Vm) -> Value fails E,
+    handler: (str, str, str, Vec<Value>, mut Vm) -> Value fails E,
 ) -> Value needs { std.sys.Clock } fails { EsError, E } {
-    let prog = compile(source)?
-    vm.run_with(move prog, handler)?
+    vm.eval_with_imports(source, strict_imports, handler)?
 }
 
 pub fn Vm.eval(mut vm: Vm, source: str) -> Value needs { std.sys.Clock } fails { EsError } {
-    vm.eval_with(source) { _m, _f, _a, mut _v => Value.Undefined }?
+    vm.eval_with(source) { _c, _m, _f, _a, mut _v => Value.Undefined }?
 }
 
 pub fn Vm.call_with(
     mut vm: Vm,
     callee: Value,
     move args: Vec<Value>,
-    handler: (str, str, Vec<Value>, mut Vm) -> Value fails E,
+    handler: (str, str, str, Vec<Value>, mut Vm) -> Value fails E,
 ) -> Value needs { std.sys.Clock } fails { EsError, E } {
-    vm.arm_deadline()
-    let out = vm.invoke_value(callee, move args, { _p => Option<str>.None }, handler)?
+    let val = vm.run_top(callee, move args, strict_imports, handler)?
     vm.maybe_gc()
-    out.val
+    val
 }
 
 pub fn Vm.call(mut vm: Vm, callee: Value, move args: Vec<Value>) -> Value needs { std.sys.Clock } fails { EsError } {
-    vm.call_with(callee, move args) { _m, _f, _a, mut _v => Value.Undefined }?
+    vm.call_with(callee, move args) { _c, _m, _f, _a, mut _v => Value.Undefined }?
 }
+//END

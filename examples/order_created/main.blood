@@ -52,7 +52,7 @@ priv fn run_order_demo() -> str needs { std.sys.Clock } fails { blood_es.EsError
     let hooks: Map<str, blood_es.Value> = Map.new()
     let sent: Vec<str> = []
 
-    let _ = vm.eval_with(order_hook_script()) { mod_name, fn_name, args, mut v =>
+    let _ = vm.eval_with(order_hook_script()) { _caller, mod_name, fn_name, args, mut v =>
         if mod_name == "hooks" && fn_name == "on" {
             hooks.insert(v.as_str(args[0])?, args[1])
         }
@@ -66,7 +66,7 @@ priv fn run_order_demo() -> str needs { std.sys.Clock } fails { blood_es.EsError
         ("physical", "Coffee Mug"),
         ("digital", "VM Design Notes"),
     ])?
-    let _ = vm.call_with(cb, [vip_order]) { mod_name, fn_name, args, mut v =>
+    let _ = vm.call_with(cb, [vip_order]) { _caller, mod_name, fn_name, args, mut v =>
         if mod_name == "mail" && fn_name == "send" {
             sent.push(v.to_json(args[0])?)
         }
@@ -76,7 +76,7 @@ priv fn run_order_demo() -> str needs { std.sys.Clock } fails { blood_es.EsError
     let std_order = build_order(mut vm, "bob@example.com", .Some("standard"), [
         ("digital", "Blood Pocket Guide"),
     ])?
-    let _ = vm.call_with(cb, [std_order]) { mod_name, fn_name, args, mut v =>
+    let _ = vm.call_with(cb, [std_order]) { _caller, mod_name, fn_name, args, mut v =>
         if mod_name == "mail" && fn_name == "send" {
             sent.push(v.to_json(args[0])?)
         }

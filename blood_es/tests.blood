@@ -56,7 +56,7 @@ test "order.created hook VIP digital vs non-VIP vs no-digital" {
     let hooks: Map<str, Value> = Map.new()
     let sent: Vec<Value> = []
 
-    let _ = vm.eval_with(order_hook_script()) { mod_name, fn_name, args, mut v =>
+    let _ = vm.eval_with(order_hook_script()) { _caller, mod_name, fn_name, args, mut v =>
         if mod_name == "hooks" && fn_name == "on" {
             hooks.insert(v.as_str(args[0])?, args[1])
         }
@@ -70,7 +70,7 @@ test "order.created hook VIP digital vs non-VIP vs no-digital" {
         ("physical", "Sticker Pack"),
         ("digital", "VM Design Notes"),
     ])?
-    let _ = vm.call_with(cb, [vip]) { mod_name, fn_name, args, mut _v =>
+    let _ = vm.call_with(cb, [vip]) { _caller, mod_name, fn_name, args, mut _v =>
         if mod_name == "mail" && fn_name == "send" { sent.push(args[0]) }
         Value.Undefined
     }?
@@ -83,7 +83,7 @@ test "order.created hook VIP digital vs non-VIP vs no-digital" {
     let std_ord = build_order(mut vm, "bob@example.com", .Some("standard"), [
         ("digital", "Blood Pocket Guide"),
     ])?
-    let _ = vm.call_with(cb, [std_ord]) { mod_name, fn_name, args, mut _v =>
+    let _ = vm.call_with(cb, [std_ord]) { _caller, mod_name, fn_name, args, mut _v =>
         if mod_name == "mail" && fn_name == "send" { sent.push(args[0]) }
         Value.Undefined
     }?
@@ -93,7 +93,7 @@ test "order.created hook VIP digital vs non-VIP vs no-digital" {
     let phys = build_order(mut vm, "ada@example.com", .Some("vip"), [
         ("physical", "Coffee Mug"),
     ])?
-    let _ = vm.call_with(cb, [phys]) { mod_name, fn_name, args, mut _v =>
+    let _ = vm.call_with(cb, [phys]) { _caller, mod_name, fn_name, args, mut _v =>
         if mod_name == "mail" && fn_name == "send" { sent.push(args[0]) }
         Value.Undefined
     }?
@@ -103,7 +103,7 @@ test "order.created hook VIP digital vs non-VIP vs no-digital" {
     let guest = build_order(mut vm, "", .None, [
         ("digital", "Free Sample"),
     ])?
-    let _ = vm.call_with(cb, [guest]) { mod_name, fn_name, args, mut _v =>
+    let _ = vm.call_with(cb, [guest]) { _caller, mod_name, fn_name, args, mut _v =>
         if mod_name == "mail" && fn_name == "send" { sent.push(args[0]) }
         Value.Undefined
     }?
@@ -226,7 +226,7 @@ test "import alias, export list, and try/catch across .map()" {
         .concat("try { arr.map(x => { if (x === 2) { throw \"two!\" } return x }) } catch (e) { caught = e }\n")
         .concat("const summary = doubled.join(\"-\") + \"|\" + caught\n")
         .concat("export { summary }\n")
-    let _ = vm.eval_with(src) { mod_name, fn_name, args, mut _v =>
+    let _ = vm.eval_with(src) { _caller, mod_name, fn_name, args, mut _v =>
         if mod_name == "mathx" && fn_name == "double" {
             if args[0] is .Num(n) { return Value.Num(n * 2.0) }
         }
@@ -259,7 +259,7 @@ test "v0.2 GC: 10,000 hook calls in one long-lived VM under 64 KiB cap" {
     vm.mount("hooks", ["on"])
     vm.mount("mail", ["send"])
     let cb = Value.Undefined
-    let _ = vm.eval_with(order_hook_script()) { mod_name, fn_name, args, mut _v =>
+    let _ = vm.eval_with(order_hook_script()) { _caller, mod_name, fn_name, args, mut _v =>
         if mod_name == "hooks" && fn_name == "on" { cb = args[1] }
         Value.Undefined
     }?
@@ -274,7 +274,7 @@ test "v0.2 GC: 10,000 hook calls in one long-lived VM under 64 KiB cap" {
     loop (i: u64 = 0) {
         if i >= 10000u64 { break }
         vm.reset_steps()
-        let _ = vm.call_with(cb, [order]) { mod_name, fn_name, _args, mut _v =>
+        let _ = vm.call_with(cb, [order]) { _caller, mod_name, fn_name, _args, mut _v =>
             if mod_name == "mail" && fn_name == "send" { sent_count += 1u64 }
             Value.Undefined
         }?
@@ -296,10 +296,11 @@ test "v0.2 multi-file script-to-script import, caching, and circular rejection" 
     let main_src = "import { base } from \"./counter.js\"\n"
         .concat("import { score } from \"./utils.js\"\n")
         .concat("export const out = score(20) + base\n")
-    let _ = vm.eval_with(main_src) { m, f, _a, mut _v =>
+    // The imported script uses a host capability, so it needs an explicit grant.
+    let _ = vm.eval_with_imports(main_src, permissive_imports, { _caller, m, f, _a, mut _v =>
         if m == "host" && f == "tick" { ticks += 1u64 }
         Value.Undefined
-    }?
+    })?
     // counter.js imported twice (diamond) must only evaluate once
     assert ticks == 1u64
     assert vm.to_str(vm.get_export("out") ?? Value.Undefined) == "45"
@@ -425,17 +426,17 @@ test "v0.3 shared compiled Program reused across isolated VMs" {
 
         let vm1 = Vm.new(Limits.default())
         vm1.mount("ctx", ["tenant"])
-        let _ = vm1.run_program_with(prog) { _m, _f, _a, mut v => v.str_val("alpha")? }?
+        let _ = vm1.run_program_with(prog) { _caller, _m, _f, _a, mut v => v.str_val("alpha")? }?
 
         let vm2 = Vm.new(Limits.default())
         vm2.mount("ctx", ["tenant"])
-        let _ = vm2.run_program_with(prog) { _m, _f, _a, mut v => v.str_val("beta")? }?
+        let _ = vm2.run_program_with(prog) { _caller, _m, _f, _a, mut v => v.str_val("beta")? }?
 
         let b1 = vm1.get_export("bump") ?? Value.Undefined
         let b2 = vm2.get_export("bump") ?? Value.Undefined
-        let r1 = vm1.call_with(b1, [Value.Num(10.0)]) { _m, _f, _a, mut v => v.str_val("alpha")? }?
-        let r2 = vm2.call_with(b2, [Value.Num(3.0)]) { _m, _f, _a, mut v => v.str_val("beta")? }?
-        let r1b = vm1.call_with(b1, [Value.Num(5.0)]) { _m, _f, _a, mut v => v.str_val("alpha")? }?
+        let r1 = vm1.call_with(b1, [Value.Num(10.0)]) { _caller, _m, _f, _a, mut v => v.str_val("alpha")? }?
+        let r2 = vm2.call_with(b2, [Value.Num(3.0)]) { _caller, _m, _f, _a, mut v => v.str_val("beta")? }?
+        let r1b = vm1.call_with(b1, [Value.Num(5.0)]) { _caller, _m, _f, _a, mut v => v.str_val("alpha")? }?
 
         assert vm1.to_str(r1) == "alpha:10"
         assert vm2.to_str(r2) == "beta:3"
@@ -450,11 +451,14 @@ test "v0.3 lazy on-demand module loader with caching and deny-by-default" {
         let src = "import { total } from \"./pricing.js\"\n"
             .concat("import { rate } from \"./tax.js\"\n")
             .concat("export const out = `$${total(100)}@$${rate}`\n")
-        let _ = vm.eval_with_loader(
+        let asked: Vec<str> = []
+        let _ = vm.eval_with_imports(
             src,
-            { path =>
-                loaded.push(path.clone())
-                if path == "./pricing.js" {
+            { req =>
+                asked.push(req.specifier.clone())
+                let path = req.specifier.clone()
+                if loaded.contains(path) { return strict_imports(req) } // already live
+                let found: Option<str> = if path == "./pricing.js" {
                     .Some("import { rate } from \"./tax.js\"\nexport const total = (p) => p + p * rate\n")
                 } else if path == "./tax.js" {
                     .Some("export const rate = 0.2\n")
@@ -463,21 +467,269 @@ test "v0.3 lazy on-demand module loader with caching and deny-by-default" {
                 } else {
                     .None
                 }
+                loaded.push(move path)
+                strict_imports(req).with_source(move found)
             },
-            { _m, _f, _a, mut _v => Value.Undefined },
+            { _caller, _m, _f, _a, mut _v => Value.Undefined },
         )?
         assert vm.to_str(vm.get_export("out") ?? Value.Undefined) == "120@0.2"
         // pricing.js loaded once, tax.js loaded once (cached on second import), unused.js never loaded
         assert loaded.len() == 2u64
         assert loaded[0] == "./pricing.js"
         assert loaded[1] == "./tax.js"
+        // The hook itself still sees the cached import.
+        assert asked.len() == 3u64 && asked[2] == "./tax.js"
 
-        // Returning None preserves deny-by-default ModuleNotMounted
-        let _ = (vm.eval_with_loader(
+        // Returning no source preserves deny-by-default ModuleNotMounted
+        let _ = (vm.eval_with_imports(
             "import { secret } from \"./missing.js\"",
-            { _p => Option<str>.None },
-            { _m, _f, _a, mut _v => Value.Undefined },
+            { req => strict_imports(req).with_source(.None) },
+            { _caller, _m, _f, _a, mut _v => Value.Undefined },
         ) catch { e => { assert e is .ModuleNotMounted { .. }; return } })
         assert false
+    }
+}
+
+// ==================== SANDBOX AND IMPORT HOOK TESTS ====================
+
+priv fn repeat_str(s: str, n: u64) -> str {
+    let out = ""
+    for _i in 0..n { out.push(s) }
+    out
+}
+
+priv fn export_of(vm: Vm, name: str) -> str {
+    vm.to_str(vm.get_export(name) ?? Value.Undefined)
+}
+
+// A host-side policy, written only against the public hook: children get the
+// intersection of the parent's grants and the 'allow' attribute.
+priv fn scoped_policy(mut grants: Map<str, Vec<str>>, req: Import) -> Resolved {
+    let held = grants.get_cloned_str(req.importer) ?? []
+    if req.is_mounted {
+        if held.contains(req.specifier) { return Resolved.Capability(req.specifier.clone()) }
+        return Resolved.Deny("'${req.importer}' has no grant for '${req.specifier}'")
+    }
+    let wanted = (req.attr("allow") ?? "").split(",")
+    let kept: Vec<str> = []
+    for i in 0..held.len() {
+        if wanted.contains(held[i]) { kept.push(held[i].clone()) }
+    }
+    // The instance id encodes the grants, so different grants never share an instance.
+    let id = "${req.specifier}[${std.text.join(kept, ",")}]"
+    grants.insert(id.clone(), move kept)
+    Resolved.Script { id: move id }
+}
+
+priv fn scoped_vm() -> Vm {
+    let vm = Vm.new(Limits.default())
+    vm.set_root("harness")
+    vm.mount("db", ["read"])
+    vm.mount("git", ["push"])
+    vm
+}
+
+priv fn root_grants() -> Map<str, Vec<str>> {
+    let grants: Map<str, Vec<str>> = Map.new()
+    grants.insert("harness", ["db", "git"])
+    grants
+}
+
+priv fn run_scoped(mut vm: Vm, src: str, mut log: Vec<str>) -> Value needs { std.sys.Clock } fails { EsError } {
+    let grants = root_grants()
+    vm.eval_with_imports(src, { req => scoped_policy(mut grants, req) }, { caller, m, f, _a, mut v =>
+        log.push("$caller:$m.$f")
+        v.str_val(caller.clone())?
+    })?
+}
+
+test "imports: strict default denies capabilities to imported scripts" {
+    provide { std.sys.Host } {
+        let vm = scoped_vm()
+        vm.add_script("./child.js", "import { read } from \"db\"\nexport const x = read()\n")
+        let parent = "import { read } from \"db\"\nimport { x } from \"./child.js\"\nexport const out = x\n"
+        let err = try { vm.eval(parent)? }
+        assert (if err is .Err(e) { e is .ImportDenied { .. } } else { false })
+
+        let _ = vm.eval_with_imports(parent, permissive_imports, { _c, _m, _f, _a, mut _v => Value.Num(7.0) })?
+        assert export_of(vm, "out") == "7"
+    }
+}
+
+test "imports: attributes reach the hook and follow ES syntax" {
+    provide { std.sys.Host } {
+        let vm = scoped_vm()
+        let seen = ""
+        let src = "import { read } from \"store\" with { allow: \"db\", \"mode\": 'ro', if: \"x\", };\nexport const v = read()\nimport {} from \"side\""
+        let _ = vm.eval_with_imports(src, { req =>
+            seen.push("${req.importer}>${req.specifier}[${req.attr("allow") ?? "-"}|${req.attr("mode") ?? "-"}|${req.attr("if") ?? "-"}];")
+            Resolved.Capability(if req.specifier == "side" { "git" } else { "db" })
+        }, { _c, m, _f, _a, mut v => v.str_val(m.clone())? })?
+        assert seen == "harness>store[db|ro|x];harness>side[-|-|-];"
+        assert export_of(vm, "v") == "db"
+
+        let bad = [
+            "import { a } from \"m\" with { k: 1 }",
+            "import { a } from \"m\" with { k }",
+            "import { a } from \"m\" with { k: \"1\", k: \"2\" }",
+            "import { a } from \"m\" with \"k\"",
+            "function f() { import { a } from \"m\" }",
+            "{ export const a = 1 }",
+        ]
+        for i in 0..bad.len() { assert (try compile(bad[i])).is_err() }
+    }
+}
+
+test "imports: a host intersect policy stops children widening grants" {
+    provide { std.sys.Host } {
+        let child = "import { read } from \"db\"\nimport { deep } from \"./grand.js\" with { allow: \"db,git\" }\nexport const out = deep()\n"
+        let vm = scoped_vm()
+        vm.add_script("./child.js", child)
+        vm.add_script("./grand.js", "import { push } from \"git\"\nexport const deep = () => push()\n")
+        let log: Vec<str> = []
+        let err = try run_scoped(mut vm, "import { out } from \"./child.js\" with { allow: \"db\" }", mut log)
+        assert (if err is .Err(e) { e is .ImportDenied { module, .. } && module == "git" } else { false })
+        assert log.len() == 0u64
+
+        // No attribute means no grants.
+        let err2 = try run_scoped(mut vm, "import { out } from \"./child.js\"", mut log)
+        assert (if err2 is .Err(e) { e is .ImportDenied { module, .. } && module == "db" } else { false })
+
+        // Within the intersection everything works, and each call names its caller.
+        vm.add_script("./grand.js", "import { read } from \"db\"\nexport const deep = () => read()\n")
+        let _ = run_scoped(mut vm, "import { push } from \"git\"\npush()\nimport { out } from \"./child.js\" with { allow: \"db,mail\" }\nexport const who = out", mut log)?
+        assert export_of(vm, "who") == "./grand.js[db]"
+        assert std.text.join(log, " ") == "harness:git.push ./grand.js[db]:db.read"
+    }
+}
+
+test "imports: instances are cached per id and do not cross grants" {
+    provide { std.sys.Host } {
+        let vm = scoped_vm()
+        vm.add_script("./lib.js", "let n = 0\nexport const bump = () => { n += 1; return n }\nexport const box = {}\n")
+        let log: Vec<str> = []
+        let src = r#"
+            import { bump as a, box as ba } from "./lib.js" with { allow: "db" }
+            import { bump as a2, box as ba2 } from "./lib.js" with { allow: "db" }
+            import { bump as b, box as bb } from "./lib.js" with { allow: "git" }
+            a(); a2()
+            export const out = a() + ":" + b() + ":" + (ba === ba2) + ":" + (ba === bb)
+            "#
+        let _ = run_scoped(mut vm, src, mut log)?
+        assert export_of(vm, "out") == "3:1:true:false"
+
+        // A cached instance is still subject to the hook.
+        let denied = try vm.eval_with_imports("import { bump } from \"./lib.js\"", { _r => Resolved.Deny("revoked") }, { _c, _m, _f, _a, mut _v => Value.Undefined })
+        assert (if denied is .Err(e) { e is .ImportDenied { .. } } else { false })
+        // A child may not take over the entry script's id.
+        let clash = try vm.eval_with_imports("import { bump } from \"./lib.js\"", { _r => Resolved.Script { id: "harness" } }, { _c, _m, _f, _a, mut _v => Value.Undefined })
+        assert (if clash is .Err(e) { e is .ImportDenied { .. } } else { false })
+    }
+}
+
+test "imports: passing a function value delegates exactly that capability" {
+    provide { std.sys.Host } {
+        let vm = scoped_vm()
+        vm.add_script("./child.js", "export const use = (f) => f()\nexport const all = (f) => [1].map(f)[0]\nexport const viaObj = (f) => ({ f }).f()\nexport const later = (f) => () => f()")
+        let log: Vec<str> = []
+        let src = r#"import { read } from "db"
+            import { use, all, viaObj, later } from "./child.js"
+            use(read); all(read); viaObj(read)
+            export const cb = later(read)"#
+        let _ = run_scoped(mut vm, src, mut log)?
+        let cb = vm.get_export("cb") ?? Value.Undefined
+        let who = vm.call_with(cb, []) { caller, _m, _f, _a, mut v => v.str_val(caller.clone())? }?
+        assert vm.to_str(who) == "./child.js[]"
+        assert std.text.join(log, " ") == "./child.js[]:db.read ./child.js[]:db.read ./child.js[]:db.read"
+    }
+}
+
+priv fn eval_err(src: str) -> str needs { std.sys.Clock } {
+    let vm = Vm.new(Limits.default())
+    match try { vm.eval(src)? } {
+        .Ok(_) => "ok",
+        .Err(e) => e.message(),
+    }
+}
+
+test "imports: failed loads leave the VM usable and the importer's exports survive GC" {
+    provide { std.sys.Host } {
+        let vm = Vm.new(Limits { max_memory_bytes: 8192 })
+        vm.add_script("./bad.js", "throw \"nope\"")
+        let _ = try vm.eval("export const keep = 1\nimport { x } from \"./bad.js\"")
+        assert export_of(vm, "keep") == "1"
+        vm.add_script("./bad.js", "let i = 0; while (i < 400) { const junk = { v: \"junk\" + i }; i += 1 }\nexport const x = 2")
+        // 'obj' is reachable only through the exports table while the child loads.
+        let _ = vm.eval("let held = { v: \"alive\" + \"!\" }\nexport { held as obj }\nheld = null\nimport { x } from \"./bad.js\"")?
+        assert vm.gc_cycles() > 0u64
+        assert vm.to_str(vm.obj_get(vm.get_export("obj") ?? Value.Undefined, "v")) == "alive!"
+    }
+}
+
+test "nesting: every recursive construct stops at the depth limit" {
+    provide { std.sys.Host } {
+        let vm = Vm.new(Limits.default())
+        let ok = vm.eval(repeat_str("(", 100).concat("7").concat(repeat_str(")", 100)))?
+        assert vm.to_str(ok) == "7"
+        let flat = vm.eval("0".concat(repeat_str(" + 1", 2000)))?
+        assert vm.to_str(flat) == "2000"
+        let shapes: Vec<(str, str)> = [
+            ("(", ")"), ("[", "]"), ("[{a:", "}]"), ("!", ""), ("-", ""), ("typeof ", ""),
+            ("Math.max(", ")"), ("x=", ""), ("true?", ":0"), ("true || (", ")"), ("a=>", ""),
+            ("(a)=>", ""), ("(function(){return ", "})"), ("((a=", ")=>a)"), ("x[", "]"),
+            ("`$${", "}`"), ("{ ", " }"), ("if (true) ", ""), ("while (false) ", ""),
+            ("for (const i of []) ", ""), ("try {", "} catch {}"), ("(()=>{", "})"),
+            ("function g() {", "}"), ("[(function(d=", "){})]"),
+        ]
+        for i in 0..shapes.len() {
+            let src = "let x = 0;\n".concat(repeat_str(shapes[i].0, 5000)).concat("1").concat(repeat_str(shapes[i].1, 5000))
+            match try compile(src) {
+                .Err(e) => assert e.message().contains("maximum nesting depth exceeded")
+                .Ok(_) => assert false,
+            }
+        }
+    }
+}
+
+test "hardening: hostile values fail cleanly instead of crashing" {
+    provide { std.sys.Host } {
+        let vm = Vm.new(Limits.default())
+        let cyc = vm.eval("const a = [1]; a.push(a); '' + a")?
+        assert vm.to_str(cyc) == "1,"
+        let dag = "let a = ['0123456789abcdef']; let i = 0; while (i < 60) { a = [a, a]; i += 1 }\n"
+        let e1 = eval_err(dag.concat("'' + a"))
+        assert e1.contains("MemoryLimitError")
+        let e2 = eval_err(dag.concat("JSON.stringify(a)"))
+        assert e2.contains("MemoryLimitError")
+        let errors = [
+            "let a = []; a[1 / 0] = 1",
+            "let a = []; let i = 0; while (i < 100) { a = [a]; i += 1 } '' + a",
+            "if (false) let x = 1; x",
+            "while (false) let x = 1; x",
+            "while (true) { try { break } catch (e) { } } throw 'out'",
+            "function f() { try { return 1 } catch (e) { return 2 } } f(); throw 'out'",
+        ]
+        for i in 0..errors.len() {
+            let msg = eval_err(errors[i])
+            assert msg != "ok"
+            if i >= 5u64 { assert msg.contains("Uncaught") }
+        }
+        let u = vm.eval(r#"const s = "é\é"; [s[0], s[1] === undefined, s.split("").length, s.slice(1), JSON.stringify({ "é": "ü" }), JSON.parse('"\\é"')].join("|")"#)?
+        assert vm.to_str(u) == r#"é|true|2|éé|{"é":"ü"}|é"#
+    }
+}
+
+test "hardening: destructuring defaults, early exits from try, method recursion" {
+    provide { std.sys.Host } {
+        let vm = Vm.new(Limits.default())
+        let out = vm.eval(r#"
+            const [a = `${Math.max(1, 2)}`, b = 3] = []
+            function f() { try { return 4 } catch (e) { return 0 } }
+            let o; o = { down: (n) => n === 0 ? 5 : o.down(n - 1), up: () => { throw 6 } }
+            let c = 0
+            for (const i of [1, 2, 3]) { try { if (i < 3) continue; break } catch (e) {} }
+            try { c = f(); o.up() } catch (e) { c += e }
+            [a, b, c, o.down(10)].join(",")"#)?
+        assert vm.to_str(out) == "2,3,10,5"
     }
 }

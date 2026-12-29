@@ -27,6 +27,7 @@ pub enum EsError {
     ModuleNotMounted { module: str },
     SymbolNotMounted { module: str, symbol: str },
     CircularImport { module: str },
+    ImportDenied { module: str, reason: str },
     Thrown { msg: str, line: u32, func: str, trace: Vec<StackFrame> },
 }
 
@@ -52,6 +53,7 @@ pub fn EsError.message(e: EsError) -> str {
         .ModuleNotMounted { module } => "ModuleError: module '$module' is not mounted",
         .SymbolNotMounted { module, symbol } => "ModuleError: '$symbol' is not exported by '$module'",
         .CircularImport { module } => "ModuleError: circular import of '$module'",
+        .ImportDenied { module, reason } => "ModuleError: import of '$module' denied: $reason",
         .Thrown { msg, line, func, trace } => "Uncaught exception at $func (line $line): $msg${format_trace(trace)}",
     }
 }
@@ -229,8 +231,10 @@ pub fn Heap.arr_set(mut h: Heap, id: u32, idx: u64, val: Value) fails { EsError 
         if idx < cur_len {
             h.arrays[aid].items.set(idx, val) catch { std.NotFound => () }
         } else {
-            let grow = (idx - cur_len) + 1u64
-            h.charge(grow * 16u64)?
+            if idx - cur_len >= h.max_memory_bytes / 16u64 {
+                fail EsError.Runtime { msg: "array index too large", line: 0, func: "<array>", trace: [] }
+            }
+            h.charge((idx - cur_len + 1u64) * 16u64)?
             loop (i: u64 = cur_len) {
                 if i >= idx { break }
                 h.arrays[aid].items.push(Value.Undefined)
@@ -492,28 +496,97 @@ pub fn format_num(n: f64) -> str {
     std.text.show(n)
 }
 
+// Fails if building a text of 'size' extra bytes could never fit in the heap.
+// Text builders check this up front so one operation cannot outgrow the memory cap.
+pub fn Heap.ensure_room(h: Heap, size: u64) fails { EsError } {
+    if size > h.max_memory_bytes {
+        fail EsError.MemoryLimit { used: size, limit: h.max_memory_bytes }
+    }
+}
+
+// End offset of the UTF-8 character that starts at byte 'i'.
+pub fn next_char(s: str, i: u64) -> u64 {
+    let end = i + 1u64
+    while end < s.len() && !s.is_char_boundary(end) { end += 1u64 }
+    end
+}
+
+priv const MAX_TEXT_DEPTH: u64 = 64
+
+// Bounded text output for serializing nested values. Shared substructure can expand
+// exponentially, so both the bytes written and the values visited are capped.
+priv struct TextBuf {
+    out: str,
+    budget: u64,
+    path: Vec<u32>,
+}
+
+priv fn TextBuf.new(h: Heap) -> TextBuf {
+    TextBuf { out: "", budget: h.max_memory_bytes, path: [] }
+}
+
+priv fn TextBuf.check(buf: TextBuf, h: Heap, extra: u64) fails { EsError } {
+    h.ensure_room(buf.out.len() + extra)?
+}
+
+priv fn TextBuf.visit(mut buf: TextBuf, depth: u64, what: str) fails { EsError } {
+    if depth > MAX_TEXT_DEPTH {
+        fail EsError.Runtime { msg: "$what: maximum nesting depth exceeded", line: 0, func: what.clone(), trace: [] }
+    }
+    if buf.budget == 0u64 {
+        fail EsError.Runtime { msg: "$what: too many nested values", line: 0, func: what.clone(), trace: [] }
+    }
+    buf.budget -= 1u64
+}
+
+// Writes the items of an array like ES Array.prototype.join. A cyclic reference
+// contributes an empty string, as in ES.
+priv fn TextBuf.join(mut buf: TextBuf, h: Heap, id: u32, sep: str) fails { EsError } {
+    if buf.path.contains(id) { return }
+    buf.path.push(id)
+    let n = h.arr_len(id)
+    for i in 0..n {
+        buf.visit(buf.path.len(), "toString")?
+        if i > 0u64 {
+            buf.check(h, sep.len())?
+            buf.out.push(sep)
+        }
+        let item = h.arr_get(id, i)
+        if item is .Array(sub) {
+            buf.join(h, sub, ",")?
+        } else if !item.is_nullish() {
+            let s = item.scalar_str(h)
+            buf.check(h, s.len())?
+            buf.out.push(s)
+        }
+    }
+    let _ = buf.path.pop() ?? 0u32
+}
+
+pub fn Heap.join(h: Heap, id: u32, sep: str) -> str fails { EsError } {
+    let buf = TextBuf.new(h)
+    buf.join(h, id, sep)?
+    move buf.out
+}
+
+// ES string conversion, failing instead of overflowing on hostile nesting.
+pub fn Value.stringify(v: Value, h: Heap) -> str fails { EsError } {
+    if v is .Array(id) { h.join(id, ",")? } else { v.scalar_str(h) }
+}
+
+// Infallible rendering for hosts and messages; "..." when an array cannot be rendered.
 pub fn Value.to_str(v: Value, h: Heap) -> str {
+    v.stringify(h) ?? "..."
+}
+
+priv fn Value.scalar_str(v: Value, h: Heap) -> str {
     match v {
         .Undefined => "undefined",
         .Null => "null",
         .Bool(b) => if b { "true" } else { "false" },
         .Num(n) => format_num(n),
         .Str(id) => h.get_str(id),
-        .Array(id) => {
-            let parts: Vec<str> = []
-            let n = h.arr_len(id)
-            loop (i: u64 = 0) {
-                if i >= n { break }
-                let item = h.arr_get(id, i)
-                if item.is_nullish() {
-                    parts.push("")
-                } else {
-                    parts.push(item.to_str(h))
-                }
-                continue(i + 1u64)
-            }
-            std.text.join(parts, ",")
-        }
+        .Array(_) => "",
         .Object(_) => "[object Object]",
         .Closure(_) => "[Function]",
         .HostFn(_) => "[HostFunction]",
@@ -524,71 +597,75 @@ pub fn Value.to_str(v: Value, h: Heap) -> str {
     }
 }
 
-pub fn json_escape_str(s: str) -> str {
-    let out = "\""
+priv fn json_escape_into(mut out: str, s: str) {
     let n = s.len()
-    loop (i: u64 = 0) {
-        if i >= n { break }
-        let b = s.byte(i)
-        if b == 34u8 { out.push("\\\"") }
-        else if b == 92u8 { out.push("\\\\") }
-        else if b == 10u8 { out.push("\\n") }
-        else if b == 13u8 { out.push("\\r") }
-        else if b == 9u8 { out.push("\\t") }
-        else { out.push(s[i..(i + 1u64)]) }
-        continue(i + 1u64)
-    }
+    let bytes: [u8] = s
+    let start: u64 = 0
     out.push("\"")
+    for i in 0..n {
+        let b = bytes[i]
+        if b == 34u8 || b == 92u8 || b == 10u8 || b == 13u8 || b == 9u8 {
+            out.push(s[start..i])
+            if b == 34u8 { out.push("\\\"") }
+            else if b == 92u8 { out.push("\\\\") }
+            else if b == 10u8 { out.push("\\n") }
+            else if b == 13u8 { out.push("\\r") }
+            else { out.push("\\t") }
+            start = i + 1u64
+        }
+    }
+    out.push(s[start..n])
+    out.push("\"")
+}
+
+pub fn json_escape_str(s: str) -> str {
+    let out = ""
+    json_escape_into(mut out, s)
     out
 }
 
 pub fn json_stringify_depth(v: Value, h: Heap, depth: u64) -> str fails { EsError } {
-    if depth > 64u64 {
-        fail EsError.Runtime { msg: "JSON.stringify: maximum nesting depth exceeded", line: 0, func: "JSON.stringify", trace: [] }
-    }
+    let buf = TextBuf.new(h)
+    buf.json(v, h, depth)?
+    move buf.out
+}
+
+priv fn TextBuf.json(mut buf: TextBuf, v: Value, h: Heap, depth: u64) fails { EsError } {
+    buf.visit(depth, "JSON.stringify")?
+    buf.check(h, 0u64)?
     match v {
-        .Undefined => "null",
-        .Null => "null",
-        .Bool(b) => if b { "true" } else { "false" },
+        .Bool(b) => buf.out.push(if b { "true" } else { "false" }),
         .Num(n) => {
-            if std.f64.is_nan(n) || std.f64.is_infinite(n) { "null" } else { format_num(n) }
+            if std.f64.is_nan(n) || std.f64.is_infinite(n) { buf.out.push("null") } else { buf.out.push(format_num(n)) }
         }
-        .Str(id) => json_escape_str(h.get_str(id)),
+        .Str(id) => json_escape_into(mut buf.out, h.get_str(id)),
         .Array(id) => {
-            let out = "["
+            buf.out.push("[")
             let n = h.arr_len(id)
-            loop (i: u64 = 0) {
-                if i >= n { break }
-                if i > 0u64 { out.push(",") }
-                let item = h.arr_get(id, i)
-                out.push(json_stringify_depth(item, h, depth + 1u64)?)
-                continue(i + 1u64)
+            for i in 0..n {
+                if i > 0u64 { buf.out.push(",") }
+                buf.json(h.arr_get(id, i), h, depth + 1u64)?
             }
-            out.push("]")
-            out
+            buf.out.push("]")
         }
         .Object(id) => {
-            let out = "{"
+            buf.out.push("{")
             if h.objects.get_view(id.to_u64()) is .Some(o) {
-                let n = o.keys.len()
                 let first = true
-                loop (i: u64 = 0) {
-                    if i >= n { break }
+                for i in 0..o.keys.len() {
                     let val = o.vals[i]
                     if !(val is .Undefined) && !(val is .Closure(_)) && !(val is .HostFn(_)) {
-                        if !first { out.push(",") }
+                        if !first { buf.out.push(",") }
                         first = false
-                        out.push(json_escape_str(o.keys[i]))
-                        out.push(":")
-                        out.push(json_stringify_depth(val, h, depth + 1u64)?)
+                        json_escape_into(mut buf.out, o.keys[i])
+                        buf.out.push(":")
+                        buf.json(val, h, depth + 1u64)?
                     }
-                    continue(i + 1u64)
                 }
             }
-            out.push("}")
-            out
+            buf.out.push("}")
         }
-        _ => "null",
+        _ => buf.out.push("null"),
     }
 }
 
@@ -639,7 +716,11 @@ priv fn JsonParser.parse_string(mut p: JsonParser) -> str fails { EsError } {
             else if esc == 110u8 { out.push("\n") }
             else if esc == 114u8 { out.push("\r") }
             else if esc == 116u8 { out.push("\t") }
-            else { out.push(p.src[(p.pos - 1u64)..p.pos]) }
+            else {
+                let end = next_char(p.src, p.pos - 1u64)
+                out.push(p.src[(p.pos - 1u64)..end])
+                p.pos = end
+            }
             continue()
         }
         let start = p.pos

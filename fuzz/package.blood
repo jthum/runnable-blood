@@ -1,0 +1,6 @@
+Package {
+    name: "blood_es_fuzz"
+    version: "0.3.0"
+    entry: "blood_es_fuzz.main"
+    deps: [Dep { name: "blood_es", source: .Path { path: "../blood_es" }, caps: [.Clock] }]
+}
