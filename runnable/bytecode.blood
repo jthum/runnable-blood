@@ -8,6 +8,8 @@ pub const OP_TRUE: u8 = 4
 pub const OP_FALSE: u8 = 5
 pub const OP_POP: u8 = 6
 pub const OP_DUP: u8 = 7
+pub const OP_EMPTY: u8 = 8
+pub const OP_INIT_LOCAL: u8 = 9
 
 pub const OP_GET_LOCAL: u8 = 10
 pub const OP_SET_LOCAL: u8 = 11
@@ -15,6 +17,11 @@ pub const OP_GET_UPVAL: u8 = 12
 pub const OP_SET_UPVAL: u8 = 13
 pub const OP_CLOSE_UPVAL: u8 = 14
 pub const OP_GET_GLOBAL: u8 = 15
+// Reads and writes that may happen before a lexical binding is initialized.
+pub const OP_GET_LOCAL_TDZ: u8 = 16
+pub const OP_SET_LOCAL_TDZ: u8 = 17
+pub const OP_GET_UPVAL_TDZ: u8 = 18
+pub const OP_SET_UPVAL_TDZ: u8 = 19
 
 pub const OP_ADD: u8 = 20
 pub const OP_SUB: u8 = 21

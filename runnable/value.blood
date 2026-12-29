@@ -73,6 +73,8 @@ pub enum Value {
     ObjectGlobal,
     ArrayGlobal,
     MathGlobal,
+    // A lexical binding declared but not yet initialized (its dead zone).
+    Empty,
 }
 
 pub struct ArrayObj {
@@ -521,6 +523,7 @@ pub fn Value.strict_eq(a: Value, b: Value, h: Heap) -> bool {
         .ObjectGlobal => b is .ObjectGlobal,
         .ArrayGlobal => b is .ArrayGlobal,
         .MathGlobal => b is .MathGlobal,
+        .Empty => b is .Empty,
     }
 }
 
@@ -673,6 +676,7 @@ priv fn Value.scalar_str(v: Value, h: Heap) -> str {
         .ObjectGlobal => "[Function: Object]",
         .ArrayGlobal => "[Function: Array]",
         .MathGlobal => "[object Math]",
+        .Empty => "undefined",
     }
 }
 

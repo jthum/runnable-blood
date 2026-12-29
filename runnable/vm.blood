@@ -1201,6 +1201,15 @@ priv fn Vm.exec_loop(
         if op == OP_TRUE { vm.push(Value.Bool(true)); continue() }
         if op == OP_FALSE { vm.push(Value.Bool(false)); continue() }
         if op == OP_POP { let _ = vm.pop()?; continue() }
+        if op == OP_EMPTY { vm.push(Value.Empty); continue() }
+        if op == OP_INIT_LOCAL {
+            let slot = vm.read_u16(proto_id, ip + 1u64).to_u64()
+            vm.frames[fi].ip = ip + 3u64
+            let idx = vm.frames[fi].base + slot
+            let val = vm.peek(0u64)?
+            vm.stack.set(idx, val) catch { std.NotFound => () }
+            continue()
+        }
         if op == OP_DUP { let v = vm.peek(0u64)?; vm.push(v); continue() }
 
         if op == OP_GET_LOCAL {
@@ -1248,6 +1257,52 @@ priv fn Vm.exec_loop(
             let _ = vm.pop()?
             continue()
         }
+        // Dead-zone checks, kept apart so ordinary reads and writes stay unchanged.
+        if op == OP_GET_LOCAL_TDZ {
+            let slot = vm.read_u16(proto_id, ip + 1u64).to_u64()
+            vm.frames[fi].ip = ip + 3u64
+            let v = vm.stack[vm.frames[fi].base + slot]
+            if v is .Empty { fail vm.rt_err("cannot access a lexical binding before initialization") }
+            vm.push(v)
+            continue()
+        }
+        if op == OP_SET_LOCAL_TDZ {
+            let slot = vm.read_u16(proto_id, ip + 1u64).to_u64()
+            vm.frames[fi].ip = ip + 3u64
+            let idx = vm.frames[fi].base + slot
+            if vm.stack[idx] is .Empty { fail vm.rt_err("cannot access a lexical binding before initialization") }
+            let val = vm.peek(0u64)?
+            vm.stack.set(idx, val) catch { std.NotFound => () }
+            continue()
+        }
+        if op == OP_GET_UPVAL_TDZ {
+            let slot = vm.read_u16(proto_id, ip + 1u64).to_u64()
+            vm.frames[fi].ip = ip + 3u64
+            let cl_id = vm.frames[fi].closure_id
+            let cell_id = vm.heap.closures[cl_id.to_u64()].upvalues[slot]
+            let sidx = vm.heap.cells[cell_id.to_u64()].open_stack_idx
+            let val = if sidx >= 0i64 { vm.stack[sidx.to_u64()] } else { vm.heap.cells[cell_id.to_u64()].val }
+            if val is .Empty { fail vm.rt_err("cannot access a lexical binding before initialization") }
+            vm.push(val)
+            continue()
+        }
+        if op == OP_SET_UPVAL_TDZ {
+            let slot = vm.read_u16(proto_id, ip + 1u64).to_u64()
+            vm.frames[fi].ip = ip + 3u64
+            let cl_id = vm.frames[fi].closure_id
+            let cell_id = vm.heap.closures[cl_id.to_u64()].upvalues[slot]
+            let sidx = vm.heap.cells[cell_id.to_u64()].open_stack_idx
+            let cur = if sidx >= 0i64 { vm.stack[sidx.to_u64()] } else { vm.heap.cells[cell_id.to_u64()].val }
+            if cur is .Empty { fail vm.rt_err("cannot access a lexical binding before initialization") }
+            let val = vm.peek(0u64)?
+            if sidx >= 0i64 {
+                vm.stack.set(sidx.to_u64(), val) catch { std.NotFound => () }
+            } else {
+                vm.heap.cells[cell_id.to_u64()].val = val
+            }
+            continue()
+        }
+
         if op == OP_GET_GLOBAL {
             let cid = vm.read_u16(proto_id, ip + 1u64)
             vm.frames[fi].ip = ip + 3u64

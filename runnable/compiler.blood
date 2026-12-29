@@ -22,6 +22,8 @@ priv struct Local {
     depth: u32,
     is_const: bool,
     is_captured: bool,
+    // Declared ahead of its declaration by scope hoisting, not yet declared.
+    pending: bool = false,
 }
 
 priv struct LoopCtx {
@@ -46,7 +48,7 @@ priv struct FnState {
 
 priv fn FnState.new(move name: str, arity: u16) -> FnState {
     let locals: Vec<Local> = []
-    locals.push(Local { name: "", depth: 0, is_const: true, is_captured: false })
+    locals.push(Local { name: "", depth: 0, is_const: true, is_captured: false, pending: false })
     FnState {
         name: move name,
         arity: arity,
@@ -71,6 +73,12 @@ priv struct DestructItem {
     prop: str,
     alias: str,
     has_default: bool,
+    default_expr: Option<SavedExpr>,
+    slot: u16 = 0,
+}
+
+priv struct ParamDefault {
+    slot: u16,
     default_expr: Option<SavedExpr>,
 }
 
@@ -249,20 +257,24 @@ priv fn Compiler.declare_local(mut c: Compiler, move name: str, is_const: bool) 
             let k = i - 1u64
             if c.fns[idx].locals[k].depth < depth { break }
             if c.fns[idx].locals[k].name == name {
+                if c.fns[idx].locals[k].pending {
+                    c.fns[idx].locals[k].is_const = is_const
+                    return k.to_u16()
+                }
                 fail EsError.Syntax { msg: "redeclaration of '$name' in same scope", line: c.prev.line }
             }
             continue(k)
         }
     }
     let slot = c.index16(n)
-    c.fns[idx].locals.push(Local { name: move name, depth: depth, is_const: is_const, is_captured: false })
+    c.fns[idx].locals.push(Local { name: move name, depth: depth, is_const: is_const, is_captured: false, pending: false })
     slot
 }
 
 @derive(Copy)
 priv enum VarLoc {
-    Local { slot: u16, is_const: bool },
-    Upval { slot: u16, is_const: bool },
+    Local { slot: u16, is_const: bool, pending: bool },
+    Upval { slot: u16, is_const: bool, pending: bool },
     NotFound,
 }
 
@@ -272,7 +284,7 @@ priv fn Compiler.resolve_local_in(c: Compiler, fn_idx: u64, name: str) -> VarLoc
         if i == 0u64 { break VarLoc.NotFound }
         let k = i - 1u64
         if c.fns[fn_idx].locals[k].name == name {
-            break VarLoc.Local { slot: k.to_u16(), is_const: c.fns[fn_idx].locals[k].is_const }
+            break VarLoc.Local { slot: k.to_u16(), is_const: c.fns[fn_idx].locals[k].is_const, pending: c.fns[fn_idx].locals[k].pending }
         }
         continue(k)
     }
@@ -299,15 +311,15 @@ priv fn Compiler.resolve_upval_in(mut c: Compiler, fn_idx: u64, name: str) -> Va
     }
     let parent = fn_idx - 1u64
     let loc = c.resolve_local_in(parent, name)
-    if loc is .Local { slot, is_const } {
+    if loc is .Local { slot, is_const, pending } {
         c.fns[parent].locals[slot.to_u64()].is_captured = true
         let uv = c.add_upval(fn_idx, true, slot)
-        return VarLoc.Upval { slot: uv, is_const: is_const }
+        return VarLoc.Upval { slot: uv, is_const: is_const, pending: pending }
     }
     let up = c.resolve_upval_in(parent, name)
-    if up is .Upval { slot, is_const } {
+    if up is .Upval { slot, is_const, pending } {
         let uv = c.add_upval(fn_idx, false, slot)
-        return VarLoc.Upval { slot: uv, is_const: is_const }
+        return VarLoc.Upval { slot: uv, is_const: is_const, pending: pending }
     }
     VarLoc.NotFound
 }
@@ -385,26 +397,58 @@ priv fn Compiler.compile_fn_params_and_body(
     c.fns.push(FnState.new(move name, 0u16))
     c.begin_scope()
     let arity: u16 = 0
+    let params: Vec<ParamDefault> = []
+    let any_default = false
     if !c.check(TokKind.RParen) {
         loop () {
             c.expect(TokKind.Ident, "expected parameter name")?
             let pname = c.prev.text.clone()
             let slot = c.declare_local(move pname, false)?
             arity += 1u16
-            if c.eat(TokKind.Eq)? {
-                c.emit_op_u16(OP_GET_LOCAL, slot)
-                let skip = c.emit_jump(OP_JUMP_IF_NOT_UNDEF)
-                c.emit_u8(OP_POP)
-                c.parse_expr()?
-                c.emit_op_u16(OP_SET_LOCAL, slot)
-                c.patch_jump(skip)?
-                c.emit_u8(OP_POP)
+            let def_expr: Option<SavedExpr> = if c.eat(TokKind.Eq)? {
+                any_default = true
+                .Some(c.capture_default_expr(TokKind.RParen)?)
+            } else {
+                .None
             }
+            params.push(ParamDefault { slot: slot, default_expr: move def_expr })
             if c.eat(TokKind.Comma)? {
                 if c.check(TokKind.RParen) { break }
                 continue()
             }
             break
+        }
+    }
+    // Parameters initialize left to right. When any has a default, every
+    // parameter starts uninitialized, arguments are kept in hidden locals, and
+    // each parameter takes its argument (or default) in turn.
+    if any_default {
+        let fidxp = c.cur_fn_idx()
+        for p in params { c.fns[fidxp].locals[p.slot.to_u64()].pending = true }
+        for p in params { c.emit_op_u16(OP_GET_LOCAL, p.slot) }
+        for _p in params { let _ = c.declare_local("", true)? }
+        for p in params {
+            c.emit_u8(OP_EMPTY)
+            c.emit_op_u16(OP_SET_LOCAL, p.slot)
+            c.emit_u8(OP_POP)
+        }
+        let fidx0 = c.cur_fn_idx()
+        let hidden_base = c.fns[fidx0].locals.len() - params.len()
+        loop (i: u64 = 0) {
+            if i >= params.len() { break }
+            let hs = c.index16(hidden_base + i)
+            c.emit_op_u16(OP_GET_LOCAL, hs)
+            if params[i].default_expr is .Some(se) {
+                let saved = SavedExpr { pos: se.pos, line: se.line, depths: copy_depths(se.depths), cur: clone_tok(se.cur), prev: clone_tok(se.prev) }
+                let skip = c.emit_jump(OP_JUMP_IF_NOT_UNDEF)
+                c.emit_u8(OP_POP)
+                c.compile_saved_expr(move saved)?
+                c.patch_jump(skip)?
+            }
+            c.emit_op_u16(OP_INIT_LOCAL, params[i].slot)
+            c.emit_u8(OP_POP)
+            c.mark_initialized(params[i].slot)
+            continue(i + 1u64)
         }
     }
     let fidx = c.cur_fn_idx()
@@ -421,6 +465,7 @@ priv fn Compiler.finish_fn(mut c: Compiler, may_expr: bool) fails { EsError } {
         c.emit_u8(OP_RETURN)
     } else {
         c.expect(TokKind.LBrace, "expected '{' before function body")?
+        c.hoist_scope()?
         loop () {
             if c.check(TokKind.RBrace) || c.check(TokKind.Eof) { break }
             c.parse_stmt()?
@@ -672,31 +717,31 @@ priv fn Compiler.parse_prefix(mut c: Compiler, can_assign: bool) fails { EsError
             c.advance()?
             let loc = c.resolve_var(name)
             match loc {
-                .Local { slot, is_const } => {
+                .Local { slot, is_const, pending } => {
                     if is_const {
                         fail EsError.Syntax { msg: "cannot assign to const '$name'", line: line }
                     }
                     if op_kind == TokKind.Eq {
                         c.parse_expr()?
                     } else {
-                        c.emit_op_u16(OP_GET_LOCAL, slot)
+                        c.emit_op_u16(if pending { OP_GET_LOCAL_TDZ } else { OP_GET_LOCAL }, slot)
                         c.parse_expr()?
                         c.emit_u8(compound_op_code(op_kind))
                     }
-                    c.emit_op_u16(OP_SET_LOCAL, slot)
+                    c.emit_op_u16(if pending { OP_SET_LOCAL_TDZ } else { OP_SET_LOCAL }, slot)
                 }
-                .Upval { slot, is_const } => {
+                .Upval { slot, is_const, pending } => {
                     if is_const {
                         fail EsError.Syntax { msg: "cannot assign to const '$name'", line: line }
                     }
                     if op_kind == TokKind.Eq {
                         c.parse_expr()?
                     } else {
-                        c.emit_op_u16(OP_GET_UPVAL, slot)
+                        c.emit_op_u16(if pending { OP_GET_UPVAL_TDZ } else { OP_GET_UPVAL }, slot)
                         c.parse_expr()?
                         c.emit_u8(compound_op_code(op_kind))
                     }
-                    c.emit_op_u16(OP_SET_UPVAL, slot)
+                    c.emit_op_u16(if pending { OP_SET_UPVAL_TDZ } else { OP_SET_UPVAL }, slot)
                 }
                 .NotFound => {
                     fail EsError.Syntax { msg: "undeclared variable '$name'", line: line }
@@ -714,8 +759,8 @@ priv fn Compiler.parse_prefix(mut c: Compiler, can_assign: bool) fails { EsError
 priv fn Compiler.emit_var_get(mut c: Compiler, name: str, line: u32) fails { EsError } {
     let loc = c.resolve_var(name)
     match loc {
-        .Local { slot, .. } => c.emit_op_u16(OP_GET_LOCAL, slot),
-        .Upval { slot, .. } => c.emit_op_u16(OP_GET_UPVAL, slot),
+        .Local { slot, pending, .. } => c.emit_op_u16(if pending { OP_GET_LOCAL_TDZ } else { OP_GET_LOCAL }, slot),
+        .Upval { slot, pending, .. } => c.emit_op_u16(if pending { OP_GET_UPVAL_TDZ } else { OP_GET_UPVAL }, slot),
         .NotFound => {
             if name == "JSON" || name == "Object" || name == "Array" || name == "Math" {
                 let cid = c.add_str_const(name.clone())
@@ -944,10 +989,129 @@ priv fn Compiler.compile_saved_expr(mut c: Compiler, move saved: SavedExpr) fail
     let resume = c.save_pos()
     c.restore_pos(move saved)
     c.parse_expr()?
-    if !c.check(TokKind.Comma) && !c.check(TokKind.RBrace) && !c.check(TokKind.RBracket) {
+    if !c.check(TokKind.Comma) && !c.check(TokKind.RBrace) && !c.check(TokKind.RBracket) && !c.check(TokKind.RParen) {
         fail EsError.Syntax { msg: "unexpected token in destructuring default", line: c.cur.line }
     }
     c.restore_pos(move resume)
+}
+
+// Declares each destructured binding, uninitialized, before the initializer runs.
+priv fn Compiler.declare_pattern(mut c: Compiler, mut items: Vec<DestructItem>, is_const: bool) fails { EsError } {
+    loop (i: u64 = 0) {
+        if i >= items.len() { break }
+        if !c.hoisted_here(items[i].alias) { c.emit_u8(OP_EMPTY) }
+        items[i].slot = c.declare_local(items[i].alias.clone(), is_const)?
+        continue(i + 1u64)
+    }
+}
+
+
+// True when 'name' is a hoisted binding of the current scope that its
+// declaration has not reached yet.
+// Marks a binding initialized: later reads and writes need no dead-zone check.
+priv fn Compiler.mark_initialized(mut c: Compiler, slot: u16) {
+    let idx = c.cur_fn_idx()
+    c.fns[idx].locals[slot.to_u64()].pending = false
+}
+
+priv fn Compiler.hoisted_here(c: Compiler, name: str) -> bool {
+    let idx = c.cur_fn_idx()
+    let depth = c.fns[idx].scope_depth
+    let n = c.fns[idx].locals.len()
+    loop (i: u64 = n) {
+        if i == 0u64 { break false }
+        let k = i - 1u64
+        if c.fns[idx].locals[k].depth < depth { break false }
+        if c.fns[idx].locals[k].name == name { break c.fns[idx].locals[k].pending }
+        continue(k)
+    }
+}
+
+priv fn Compiler.hoist_name(mut c: Compiler, move name: str) fails { EsError } {
+    c.emit_u8(OP_EMPTY)
+    let slot = c.declare_local(move name, false)?
+    let idx = c.cur_fn_idx()
+    c.fns[idx].locals[slot.to_u64()].pending = true
+}
+
+// Lexical bindings are in scope throughout their block, so collect the
+// let/const/import names of this scope before compiling it and reserve each
+// slot, uninitialized. Nested blocks, loop heads and function bodies are skipped.
+priv fn Compiler.hoist_scope(mut c: Compiler) fails { EsError } {
+    let saved = c.save_pos()
+    let names: Vec<str> = []
+    let depth: u32 = 0
+    loop () {
+        let k = c.cur.kind
+        if k == TokKind.Eof { break }
+        if k == TokKind.RBrace && depth == 0u32 { break }
+        if depth == 0u32 && (k == TokKind.KwLet || k == TokKind.KwConst) {
+            c.advance()?
+            if c.check(TokKind.Ident) {
+                names.push(c.cur.text.clone())
+            } else if c.check(TokKind.LBrace) || c.check(TokKind.LBracket) {
+                let close = if c.check(TokKind.LBrace) { TokKind.RBrace } else { TokKind.RBracket }
+                let object = c.check(TokKind.LBrace)
+                let inner: u32 = 0
+                let want = true
+                loop () {
+                    c.advance()?
+                    let t = c.cur.kind
+                    if t == TokKind.Eof { break }
+                    if inner == 0u32 && t == close { break }
+                    if t == TokKind.LParen || t == TokKind.LBracket || t == TokKind.LBrace || t == TokKind.TplHead { inner += 1u32 }
+                    else if t == TokKind.TplTail || t == TokKind.RParen || t == TokKind.RBracket || t == TokKind.RBrace { if inner > 0u32 { inner -= 1u32 } }
+                    else if inner == 0u32 && t == TokKind.Comma { want = true }
+                    else if inner == 0u32 && t == TokKind.Eq { want = false }
+                    else if inner == 0u32 && t == TokKind.Colon && object { want = true }
+                    else if inner == 0u32 && t == TokKind.Ident && want {
+                        names.push(c.cur.text.clone())
+                        want = false
+                    }
+                    continue()
+                }
+            }
+            continue()
+        }
+        if depth == 0u32 && k == TokKind.KwImport {
+            loop () {
+                c.advance()?
+                let t = c.cur.kind
+                if t == TokKind.Eof || t == TokKind.RBrace { break }
+                if t == TokKind.Ident { names.push(c.cur.text.clone()) }
+                if t == TokKind.KwAs {
+                    c.advance()?
+                    if names.len() > 0u64 { let _ = names.pop() catch { std.NotFound => "" } }
+                    if c.cur.kind == TokKind.Ident { names.push(c.cur.text.clone()) }
+                }
+                continue()
+            }
+            c.advance()?
+            continue()
+        }
+        if depth == 0u32 && k == TokKind.KwFor {
+            // Skip the loop head: its variable belongs to the loop's own scope.
+            let parens: u32 = 0
+            loop () {
+                c.advance()?
+                let t = c.cur.kind
+                if t == TokKind.Eof { break }
+                if t == TokKind.LParen { parens += 1u32 }
+                if t == TokKind.RParen {
+                    if parens <= 1u32 { break }
+                    parens -= 1u32
+                }
+                continue()
+            }
+            continue()
+        }
+        if k == TokKind.LBrace { depth += 1u32 }
+        if k == TokKind.RBrace { depth -= 1u32 }
+        c.advance()?
+        continue()
+    }
+    c.restore_pos(move saved)
+    for n in names { c.hoist_name(n.clone())? }
 }
 
 priv fn Compiler.parse_var_decl(mut c: Compiler, is_const: bool, do_export: bool) fails { EsError } {
@@ -969,7 +1133,7 @@ priv fn Compiler.parse_var_decl(mut c: Compiler, is_const: bool, do_export: bool
                     .None
                 }
                 let has_def = def_expr.is_some()
-                items.push(DestructItem { prop: move prop, alias: move alias, has_default: has_def, default_expr: move def_expr })
+                items.push(DestructItem { prop: move prop, alias: move alias, has_default: has_def, default_expr: move def_expr, slot: 0u16 })
                 if c.eat(TokKind.Comma)? {
                     if c.check(TokKind.RBrace) { break }
                     continue()
@@ -979,6 +1143,7 @@ priv fn Compiler.parse_var_decl(mut c: Compiler, is_const: bool, do_export: bool
         }
         c.expect(TokKind.RBrace, "expected '}' in object destructuring")?
         c.expect(TokKind.Eq, "expected '=' in destructuring declaration")?
+        c.declare_pattern(mut items, is_const)?
         c.parse_expr()?
         let _ = c.eat(TokKind.Semi)?
         let tmp_slot = c.declare_local("", true)?
@@ -996,7 +1161,10 @@ priv fn Compiler.parse_var_decl(mut c: Compiler, is_const: bool, do_export: bool
                 c.compile_saved_expr(move se)?
                 c.patch_jump(skip)?
             }
-            let slot = c.declare_local(item.alias.clone(), is_const)?
+            let slot = item.slot
+            c.emit_op_u16(OP_INIT_LOCAL, slot)
+            c.emit_u8(OP_POP)
+            c.mark_initialized(slot)
             if do_export {
                 let ecid = c.add_str_const(move item.alias)
                 c.emit_op_u16(OP_GET_LOCAL, slot)
@@ -1020,7 +1188,7 @@ priv fn Compiler.parse_var_decl(mut c: Compiler, is_const: bool, do_export: bool
                     .None
                 }
                 let has_def = def_expr.is_some()
-                items.push(DestructItem { prop: "", alias: move alias, has_default: has_def, default_expr: move def_expr })
+                items.push(DestructItem { prop: "", alias: move alias, has_default: has_def, default_expr: move def_expr, slot: 0u16 })
                 if c.eat(TokKind.Comma)? {
                     if c.check(TokKind.RBracket) { break }
                     continue()
@@ -1030,6 +1198,7 @@ priv fn Compiler.parse_var_decl(mut c: Compiler, is_const: bool, do_export: bool
         }
         c.expect(TokKind.RBracket, "expected ']' in array destructuring")?
         c.expect(TokKind.Eq, "expected '=' in array destructuring")?
+        c.declare_pattern(mut items, is_const)?
         c.parse_expr()?
         let _ = c.eat(TokKind.Semi)?
         let tmp_slot = c.declare_local("", true)?
@@ -1048,7 +1217,10 @@ priv fn Compiler.parse_var_decl(mut c: Compiler, is_const: bool, do_export: bool
                 c.compile_saved_expr(move se)?
                 c.patch_jump(skip)?
             }
-            let slot = c.declare_local(item.alias.clone(), is_const)?
+            let slot = item.slot
+            c.emit_op_u16(OP_INIT_LOCAL, slot)
+            c.emit_u8(OP_POP)
+            c.mark_initialized(slot)
             if do_export {
                 let ecid = c.add_str_const(move item.alias)
                 c.emit_op_u16(OP_GET_LOCAL, slot)
@@ -1061,6 +1233,12 @@ priv fn Compiler.parse_var_decl(mut c: Compiler, is_const: bool, do_export: bool
 
     c.expect(TokKind.Ident, "expected variable name")?
     let name = c.prev.text.clone()
+    // The binding exists, uninitialized, while its initializer runs, so a
+    // closure there can capture it; reading it before initialization fails.
+    // Scope hoisting usually reserves the slot already.
+    let fresh = !c.hoisted_here(name)
+    if fresh { c.emit_u8(OP_EMPTY) }
+    let slot = c.declare_local(name.clone(), is_const)?
     if c.eat(TokKind.Eq)? {
         c.parse_expr()?
     } else if is_const {
@@ -1068,8 +1246,10 @@ priv fn Compiler.parse_var_decl(mut c: Compiler, is_const: bool, do_export: bool
     } else {
         c.emit_u8(OP_UNDEFINED)
     }
+    c.emit_op_u16(OP_INIT_LOCAL, slot)
+    c.emit_u8(OP_POP)
+    c.mark_initialized(slot)
     let _ = c.eat(TokKind.Semi)?
-    let slot = c.declare_local(name.clone(), is_const)?
     if do_export {
         let cid = c.add_str_const(move name)
         c.emit_op_u16(OP_GET_LOCAL, slot)
@@ -1175,7 +1355,22 @@ priv fn Compiler.parse_import(mut c: Compiler) fails { EsError } {
     c.emit_count(imported_names.len())
     for i in 0..imported_names.len() {
         c.emit_str(imported_names[i].clone())
-        let _ = c.declare_local(local_names[i].clone(), true)?
+    }
+    // The import pushes its values in order, so hoisted slots, which sit below
+    // them, are filled from the last value down.
+    let n_imp = imported_names.len()
+    loop (j: u64 = 0) {
+        if j >= n_imp { break }
+        let i = n_imp - 1u64 - j
+        if c.hoisted_here(local_names[i]) {
+            let islot = c.declare_local(local_names[i].clone(), true)?
+            c.emit_op_u16(OP_INIT_LOCAL, islot)
+            c.emit_u8(OP_POP)
+            c.mark_initialized(islot)
+        } else {
+            let _ = c.declare_local(local_names[i].clone(), true)?
+        }
+        continue(j + 1u64)
     }
 }
 
@@ -1222,6 +1417,7 @@ priv fn Compiler.parse_export(mut c: Compiler) fails { EsError } {
 
 priv fn Compiler.parse_block(mut c: Compiler) fails { EsError } {
     c.begin_scope()
+    c.hoist_scope()?
     loop () {
         if c.check(TokKind.RBrace) || c.check(TokKind.Eof) { break }
         c.parse_stmt()?
@@ -1366,6 +1562,12 @@ priv fn Compiler.stmt_inner(mut c: Compiler) fails { EsError } {
         c.expect(TokKind.Ident, "expected loop variable name")?
         let var_name = c.prev.text.clone()
         c.expect(TokKind.KwOf, "expected 'of' in for..of loop")?
+        // The loop variable is in its dead zone while the iterable runs. It is
+        // never initialized; each iteration binds its own copy in an inner scope.
+        if !c.hoisted_here(var_name) { c.emit_u8(OP_EMPTY) }
+        let tdz_slot = c.declare_local(var_name.clone(), true)?
+        let fidx_for = c.cur_fn_idx()
+        c.fns[fidx_for].locals[tdz_slot.to_u64()].pending = true
         c.parse_expr()?
         c.expect(TokKind.RParen, "expected ')' after for..of header")?
 
@@ -1502,6 +1704,7 @@ pub fn compile(source: str) -> Program fails { EsError } {
         protos: [],
         fns: [FnState.new("<script>", 0u16)],
     }
+    c.hoist_scope()?
     loop () {
         if c.check(TokKind.Eof) { break }
         c.parse_stmt()?
