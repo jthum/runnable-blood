@@ -1311,3 +1311,35 @@ test "modules: set_root clears previous root exports and blocks importing active
         assert failure(try vm.eval("import { x } from \"rootB\"")).contains("belongs to the entry script")
     }
 }
+
+priv layer GcMemHost: Host {
+    fn resolve(req: Import) -> Resolved { req.permissive() }
+    fn call(_call: HostCall, mut vm: Vm) -> Value {
+        vm.gc()
+        Value.Num(vm.memory_used().to_f64())
+    }
+}
+
+test "memory: open cells, dead temporaries, failed-call GC, and preflight steps" {
+    // P2.perf1 & P2.perf2: open cells and destructuring/default temporaries do not pin dead values
+    provide { std.sys.Clock.Fixed, GcMemHost } {
+        let vm = Vm.new(Limits.default())
+        vm.mount("h", ["mem"])
+        let m1 = vm.eval("import { mem } from 'h'; const rep = () => { let s = 'a'; while (s.length < 32768) { s = s + s }; return s }; const f = () => { let x = rep(); const g = () => x; x = null; const m = mem(); g(); return m }; f()")?
+        assert (match m1 { .Num(n) => n < 1024.0, _ => false })
+        let m2 = vm.eval("import { mem } from 'h'; const rep = () => { let s = 'a'; while (s.length < 32768) { s = s + s }; return s }; const f = () => { let big = rep(); const { small } = { small: 1, big }; big = null; return mem() + small - small }; f()")?
+        assert (match m2 { .Num(n) => n < 1024.0, _ => false })
+        let m3 = vm.eval("import { mem } from 'h'; const rep = () => { let s = 'a'; while (s.length < 32768) { s = s + s }; return s }; const f = (a, b = 1) => { a = null; return mem() + b - b }; f(rep())")?
+        assert (match m3 { .Num(n) => n < 1024.0, _ => false })
+    }
+    // P2.perf4 & P2.perf5: abandon reclaims memory and preflight failures reset vm.steps
+    provide { std.sys.Clock.Fixed, Host.Strict } {
+        let vm = Vm.new(Limits { max_memory_bytes: 32768 })
+        let _ = vm.eval("let i = 0; while (i < 50) { i += 1 }; i")?
+        assert vm.steps > 0u64
+        let _ = try vm.eval("const =")
+        assert vm.steps == 0u64
+        let _ = try vm.eval("let s = 'x'; while (s.length < 16384) { s = s + s }; let t = 'y'; while (t.length < 24000) { t = t + t }; s + t")
+        assert vm.memory_used() < 1024u64
+    }
+}

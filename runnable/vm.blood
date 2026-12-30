@@ -1871,6 +1871,7 @@ priv fn Vm.abandon(mut vm: Vm) {
     vm.stack.clear()
     vm.frames.clear()
     vm.try_handlers.clear()
+    vm.gc()
 }
 
 // --- Execution ---
@@ -1892,6 +1893,7 @@ priv fn Vm.run_entry(mut vm: Vm, entry_pid: u32) -> Value needs { std.sys.Clock,
 /// Compiles and runs a script.
 pub fn Vm.eval(mut vm: Vm, source: str) -> Value needs { std.sys.Clock, Host } fails { EsError } {
     vm.check_idle()?
+    vm.steps = 0
     let root = vm.root
     let entry_pid = vm.append_program(compile(source)?, root)
     vm.run_entry(entry_pid)?
@@ -1900,6 +1902,7 @@ pub fn Vm.eval(mut vm: Vm, source: str) -> Value needs { std.sys.Clock, Host } f
 /// Runs a program compiled ahead of time. The same Program can serve many VMs.
 pub fn Vm.run(mut vm: Vm, prog: Program) -> Value needs { std.sys.Clock, Host } fails { EsError } {
     vm.check_idle()?
+    vm.steps = 0
     let entry_pid = vm.append_program_ref(prog)
     vm.run_entry(entry_pid)?
 }
@@ -1907,6 +1910,7 @@ pub fn Vm.run(mut vm: Vm, prog: Program) -> Value needs { std.sys.Clock, Host } 
 /// Calls a function value, such as an export or a callback a script registered.
 pub fn Vm.call(mut vm: Vm, callee: Value, move args: Vec<Value>) -> Value needs { std.sys.Clock, Host } fails { EsError } {
     vm.check_idle()?
+    vm.steps = 0
     vm.check_value(callee)?
     for i in 0..args.len() { vm.check_value(args[i])? }
     let val = vm.run_top(callee, move args)?

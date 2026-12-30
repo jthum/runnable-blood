@@ -469,6 +469,9 @@ priv fn Compiler.compile_fn_params_and_body(
             c.emit_op_u16(OP_INIT_LOCAL, params[i].slot)
             c.emit_u8(OP_POP)
             c.mark_initialized(params[i].slot)
+            c.emit_u8(OP_UNDEFINED)
+            c.emit_op_u16(OP_SET_LOCAL, hs)
+            c.emit_u8(OP_POP)
             continue(i + 1u64)
         }
     }
@@ -1482,6 +1485,9 @@ priv fn Compiler.parse_var_decl(mut c: Compiler, is_const: bool, do_export: bool
             }
             continue(i + 1u64)
         }
+        c.emit_u8(OP_UNDEFINED)
+        c.emit_op_u16(OP_SET_LOCAL, tmp_slot)
+        c.emit_u8(OP_POP)
         return
     }
 
@@ -1538,6 +1544,9 @@ priv fn Compiler.parse_var_decl(mut c: Compiler, is_const: bool, do_export: bool
             }
             continue(i + 1u64)
         }
+        c.emit_u8(OP_UNDEFINED)
+        c.emit_op_u16(OP_SET_LOCAL, tmp_slot)
+        c.emit_u8(OP_POP)
         return
     }
 

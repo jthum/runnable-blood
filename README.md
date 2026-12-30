@@ -183,7 +183,7 @@ runnable/                    the library (no entry point)
   value.blood                values and arena heap / GC
   host.blood                 the Host service, its request types, and built-in hosts
   vm.blood                   VM, built-ins, modules, limits
-  tests.blood                test suite (50 tests)
+  tests.blood                test suite (51 tests)
 cli/                         runnable: run one script from a file or stdin
 examples/order_created/      order.created hook demo with mounted host modules
 benches/                     external benchmark harness (order, loop, objects, closures)

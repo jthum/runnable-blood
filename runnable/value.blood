@@ -332,7 +332,6 @@ pub fn Heap.mark_sweep(mut h: Heap, move roots: Vec<Value>, open_cells: Vec<u32>
         let cid = open_cells[i].to_u64()
         if cid < m_cell.len() && !m_cell[cid] {
             m_cell.set(cid, true) catch { std.NotFound => () }
-            work.push(h.cells[cid].val)
         }
         continue(i + 1u64)
     }
@@ -379,7 +378,9 @@ pub fn Heap.mark_sweep(mut h: Heap, move roots: Vec<Value>, open_cells: Vec<u32>
                         let cid = h.closures[u].upvalues[i].to_u64()
                         if cid < m_cell.len() && !m_cell[cid] {
                             m_cell.set(cid, true) catch { std.NotFound => () }
-                            work.push(h.cells[cid].val)
+                            if h.cells[cid].open_stack_idx < 0i64 {
+                                work.push(h.cells[cid].val)
+                            }
                         }
                         continue(i + 1u64)
                     }
