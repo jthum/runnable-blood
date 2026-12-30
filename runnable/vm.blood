@@ -56,7 +56,7 @@ priv struct Retained {
 priv const RETAIN_COST: u64 = 32
 
 pub struct Vm {
-    pub limits: Limits,
+    priv limits: Limits,
     pub heap: Heap,
     pub steps: u64,
     pub exports: Map<str, Value>,
@@ -109,8 +109,24 @@ pub fn Vm.add_script(mut vm: Vm, move path: str, move source: str) {
     vm.scripts.insert(move path, move source)
 }
 
-// Sets the instance id of entry scripts run from now on (default "main").
+/// Current execution limits for this VM.
+pub fn Vm.limits(vm: Vm) -> Limits {
+    vm.limits
+}
+
+/// Replaces execution limits and synchronizes the heap's memory cap and GC threshold.
+pub fn Vm.set_limits(mut vm: Vm, limits: Limits) {
+    vm.limits = limits
+    vm.heap.max_memory_bytes = limits.max_memory_bytes
+    if vm.gc_at > limits.max_memory_bytes {
+        vm.gc_at = limits.max_memory_bytes
+    }
+}
+
+/// Sets the instance id of entry scripts run from now on (default "main")
+/// and clears exports from the previous root.
 pub fn Vm.set_root(mut vm: Vm, move id: str) {
+    vm.exports = Map.new()
     vm.root = vm.instances.len().to_u32()
     vm.instances.push(Instance { id: move id, exports: Map.new(), is_root: true, loading: false })
 }
@@ -477,7 +493,9 @@ priv fn Vm.resolve_import(
 
     let nsyms = vm.read_u16(proto_id, ip).to_u64()
     ip += 2u64
-    match Host.resolve(req) {
+    let resolution = Host.resolve(req)
+    vm.check_deadline()?
+    match move resolution {
         .Deny(reason) => fail EsError.ImportDenied { module: move specifier, reason: move reason },
         .Capability(mod_name) => {
             if vm.mounted.get_view_str(mod_name).is_none() {
@@ -494,6 +512,9 @@ priv fn Vm.resolve_import(
             }
         }
         .Script { id, source } => {
+            if id == vm.instances[vm.root.to_u64()].id {
+                fail EsError.ImportDenied { module: move specifier, reason: "instance id '$id' belongs to the entry script" }
+            }
             let idx = if vm.find_instance(id) is .Some(live) {
                 if vm.instances[live].loading || vm.instances[live].is_root {
                     if vm.instances[live].is_root {
@@ -539,6 +560,7 @@ priv fn Vm.resolve_import(
 // The arguments stay on the value stack, where the collector sees them, for as
 // long as the host runs.
 priv fn Vm.call_host(mut vm: Vm, hid: u32, arg_start: u64, argc: u64) -> Value needs { std.sys.Clock, Host } fails { EsError } {
+    vm.charge_step()?
     let n = vm.frames.len()
     let owner = if n == 0u64 { vm.root } else { vm.protos[vm.frames[n - 1u64].proto_id.to_u64()].module }
     let call = HostCall {
@@ -657,6 +679,42 @@ priv fn Vm.invoke_callback(
         return vm.invoke_value(callee, [a0, a1])?
     }
     vm.invoke_value(callee, [a0])?
+}
+
+priv fn parse_canonical_index(s: str) -> Option<u64> {
+    let bytes: [u8] = s
+    let n = bytes.len()
+    if n == 0u64 || n > 10u64 { return .None }
+    if n == 1u64 {
+        let b = bytes[0]
+        if b >= '0' && b <= '9' { return .Some((b - '0').to_u64()) }
+        return .None
+    }
+    if bytes[0] < '1' || bytes[0] > '9' { return .None }
+    let acc: u64 = 0
+    for i in 0..n {
+        let b = bytes[i]
+        if b < '0' || b > '9' { return .None }
+        acc = acc * 10u64 + (b - '0').to_u64()
+    }
+    if acc > 4294967294u64 { return .None }
+    .Some(acc)
+}
+
+priv fn to_array_index(v: Value, h: Heap) -> Option<u64> {
+    match v {
+        .Num(n) => {
+            if !std.f64.is_nan(n) && !std.f64.is_infinite(n) && n >= 0.0 && n <= 4294967294.0 && std.f64.trunc(n) == n {
+                .Some(n.to_u64())
+            } else {
+                .None
+            }
+        }
+        .Str(sid) => {
+            if h.strings.get_view(sid.to_u64()) is .Some(s) { parse_canonical_index(s) } else { .None }
+        }
+        _ => .None,
+    }
 }
 
 priv fn clamp_slice_idx(raw: f64, len: u64) -> u64 {
@@ -1127,11 +1185,6 @@ priv fn Vm.call_builtin(
             }
             fail vm.rt_err("unknown Math method '$method'")
         }
-        .Object(oid) => {
-            let fn_val = vm.heap.obj_get(oid, method)
-            if fn_val is .HostFn(hid) { return ExecOut { val: vm.call_host(hid, arg_start, argc)?, unwound: false } }
-            vm.invoke_value(fn_val, vm.stack_args(arg_start, argc))?
-        }
         _ => fail vm.rt_err("cannot call method '$method' on this value"),
     }
 }
@@ -1211,6 +1264,13 @@ priv fn Vm.exec_loop(
             continue()
         }
         if op == OP_DUP { let v = vm.peek(0u64)?; vm.push(v); continue() }
+        if op == OP_DUP2 {
+            let a = vm.peek(1u64)?
+            let b = vm.peek(0u64)?
+            vm.push(a)
+            vm.push(b)
+            continue()
+        }
 
         if op == OP_GET_LOCAL {
             let slot = vm.read_u16(proto_id, ip + 1u64).to_u64()
@@ -1587,16 +1647,16 @@ priv fn Vm.exec_loop(
             let target = vm.pop()?
             let res = match target {
                 .Array(aid) => {
-                    if idx_v is .Num(n) && n >= 0.0 { vm.heap.arr_get(aid, n.to_u64()) }
+                    if to_array_index(idx_v, vm.heap) is .Some(u) { vm.heap.arr_get(aid, u) }
                     else { Value.Undefined }
                 }
                 .Object(oid) => vm.heap.obj_get(oid, idx_v.stringify(vm.heap)?),
                 .Str(sid) => {
-                    if idx_v is .Num(n) && n >= 0.0 {
-                        if n >= 256.0 { vm.charge_work(vm.heap.str_len(sid))? }
+                    if to_array_index(idx_v, vm.heap) is .Some(u) {
+                        if u >= 256u64 { vm.charge_work(vm.heap.str_len(sid))? }
                         let ch = if vm.heap.strings.get_view(sid.to_u64()) is .Some(s) {
-                            let u = if n < s.len().to_f64() { char_offset(s, n.to_u64()) } else { s.len() }
-                            if u < s.len() { s[u..next_char(s, u)].clone() } else { "" }
+                            let off = if u < s.len() { char_offset(s, u) } else { s.len() }
+                            if off < s.len() { s[off..next_char(s, off)].clone() } else { "" }
                         } else { "" }
                         if ch.len() > 0u64 { vm.heap.alloc_str(move ch)? } else { Value.Undefined }
                     } else { Value.Undefined }
@@ -1612,12 +1672,12 @@ priv fn Vm.exec_loop(
             let target = vm.pop()?
             match target {
                 .Array(aid) => {
-                    if idx_v is .Num(n) && n >= 0.0 {
+                    if to_array_index(idx_v, vm.heap) is .Some(u) {
                         let len = vm.heap.arr_len(aid)
-                        vm.heap.arr_set(aid, n.to_u64(), val)?
+                        vm.heap.arr_set(aid, u, val)?
                         if vm.heap.arr_len(aid) > len + 16u64 { vm.charge_work((vm.heap.arr_len(aid) - len) * 16u64)? }
                     }
-                    else { fail vm.rt_err("array index must be a non-negative number") }
+                    else { fail vm.rt_err("array index must be a non-negative integer") }
                 }
                 .Object(oid) => vm.heap.obj_set(oid, idx_v.stringify(vm.heap)?, val)?,
                 _ => fail vm.rt_err("cannot set index on non-collection"),
@@ -1673,6 +1733,18 @@ priv fn Vm.exec_loop(
             }
             continue()
         }
+        if op == OP_PREP_METHOD {
+            let cid = vm.read_u16(proto_id, ip + 1u64)
+            vm.frames[fi].ip = ip + 3u64
+            let recv = vm.peek(0u64)?
+            if recv is .Object(oid) {
+                let method = vm.read_const_str(proto_id, cid)
+                let fn_val = vm.heap.obj_get(oid, method)
+                let resolved = if fn_val is .Closure(_) || fn_val is .HostFn(_) { fn_val } else { Value.Undefined }
+                vm.hold(vm.stack.len() - 1u64, resolved)
+            }
+            continue()
+        }
         if op == OP_CALL_METHOD {
             let cid = vm.read_u16(proto_id, ip + 1u64)
             let argc = vm.read_u8(proto_id, ip + 3u64).to_u64()
@@ -1680,14 +1752,16 @@ priv fn Vm.exec_loop(
             let method = vm.read_const_str(proto_id, cid)
             let start = vm.stack.len() - argc
             let recv = vm.stack[start - 1u64]
-            // A script method runs in the same loop, like a plain call.
-            if recv is .Object(oid) {
-                let fn_val = vm.heap.obj_get(oid, method)
-                if fn_val is .Closure(clid) {
-                    vm.hold(start - 1u64, fn_val)
-                    vm.push_closure_frame(clid, argc)?
-                    continue()
-                }
+            // Object methods were resolved before arguments by OP_PREP_METHOD.
+            if recv is .Closure(clid) {
+                vm.push_closure_frame(clid, argc)?
+                continue()
+            }
+            if recv is .HostFn(hid) {
+                let res = vm.call_host(hid, start, argc)?
+                vm.truncate_stack(start - 1u64)
+                vm.push(res)
+                continue()
             }
             // Arguments stay on the value stack while the method runs (callbacks push above
             // them), so no argument Vec is allocated for the call.

@@ -1,0 +1,2 @@
+error
+SyntaxError (line 1): redeclaration of 'x' in same scope

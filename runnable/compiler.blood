@@ -22,8 +22,10 @@ priv struct Local {
     depth: u32,
     is_const: bool,
     is_captured: bool,
-    // Declared ahead of its declaration by scope hoisting, not yet declared.
+    // Declared ahead of its declaration by scope hoisting, not yet initialized.
     pending: bool = false,
+    // True once the declaration itself has claimed this slot (false for hoisted placeholders).
+    bound: bool = false,
 }
 
 priv struct LoopCtx {
@@ -46,9 +48,10 @@ priv struct FnState {
     try_depth: u32 = 0,
 }
 
-priv fn FnState.new(move name: str, arity: u16) -> FnState {
+priv fn FnState.new(move name: str, arity: u16, self_bind: bool) -> FnState {
     let locals: Vec<Local> = []
-    locals.push(Local { name: "", depth: 0, is_const: true, is_captured: false, pending: false })
+    let self_name = if self_bind { name.clone() } else { "" }
+    locals.push(Local { name: move self_name, depth: 0, is_const: true, is_captured: false, pending: false, bound: true })
     FnState {
         name: move name,
         arity: arity,
@@ -247,6 +250,19 @@ priv fn Compiler.unwind_to_depth(mut c: Compiler, target_depth: u32) {
     }
 }
 
+priv fn Compiler.has_local_in_scope(c: Compiler, name: str) -> bool {
+    let idx = c.cur_fn_idx()
+    let depth = c.fns[idx].scope_depth
+    let n = c.fns[idx].locals.len()
+    loop (i: u64 = n) {
+        if i == 0u64 { break false }
+        let k = i - 1u64
+        if c.fns[idx].locals[k].depth < depth { break false }
+        if c.fns[idx].locals[k].name == name { break true }
+        continue(k)
+    }
+}
+
 priv fn Compiler.declare_local(mut c: Compiler, move name: str, is_const: bool) -> u16 fails { EsError } {
     let idx = c.cur_fn_idx()
     let depth = c.fns[idx].scope_depth
@@ -260,7 +276,8 @@ priv fn Compiler.declare_local(mut c: Compiler, move name: str, is_const: bool) 
             let k = i - 1u64
             if c.fns[idx].locals[k].depth < depth { break }
             if c.fns[idx].locals[k].name == name {
-                if c.fns[idx].locals[k].pending {
+                if !c.fns[idx].locals[k].bound {
+                    c.fns[idx].locals[k].bound = true
                     c.fns[idx].locals[k].is_const = is_const
                     return k.to_u16()
                 }
@@ -270,7 +287,7 @@ priv fn Compiler.declare_local(mut c: Compiler, move name: str, is_const: bool) 
         }
     }
     let slot = c.index16(n)
-    c.fns[idx].locals.push(Local { name: move name, depth: depth, is_const: is_const, is_captured: false, pending: false })
+    c.fns[idx].locals.push(Local { name: move name, depth: depth, is_const: is_const, is_captured: false, pending: false, bound: true })
     slot
 }
 
@@ -396,8 +413,9 @@ priv fn Compiler.compile_fn_params_and_body(
     mut c: Compiler,
     move name: str,
     expect_arrow: bool,
+    self_bind: bool,
 ) fails { EsError } {
-    c.fns.push(FnState.new(move name, 0u16))
+    c.fns.push(FnState.new(move name, 0u16, self_bind))
     c.begin_scope()
     let arity: u16 = 0
     let params: Vec<ParamDefault> = []
@@ -493,7 +511,7 @@ priv fn Compiler.finish_fn(mut c: Compiler, may_expr: bool) fails { EsError } {
 }
 
 priv fn Compiler.compile_single_arrow(mut c: Compiler, move param: str) fails { EsError } {
-    c.fns.push(FnState.new("<arrow>", 1u16))
+    c.fns.push(FnState.new("<arrow>", 1u16, false))
     c.begin_scope()
     let _ = c.declare_local(move param, false)?
     c.finish_fn(true)?
@@ -624,7 +642,7 @@ priv fn Compiler.parse_prefix(mut c: Compiler, can_assign: bool) fails { EsError
     // Grouping or arrow function: () => ... / (a, b = 1) => ...
     if kind == TokKind.LParen {
         if c.is_arrow_params() {
-            c.compile_fn_params_and_body("<arrow>", true)?
+            c.compile_fn_params_and_body("<arrow>", true, false)?
             return
         }
         c.parse_expr()?
@@ -700,11 +718,13 @@ priv fn Compiler.parse_prefix(mut c: Compiler, can_assign: bool) fails { EsError
     // Function expression: function [name](a, b = 1) { ... }
     if kind == TokKind.KwFunction {
         let fname = "<fn>"
+        let self_bind = false
         if c.eat(TokKind.Ident)? {
             fname = c.prev.text.clone()
+            self_bind = true
         }
         c.expect(TokKind.LParen, "expected '(' after function")?
-        c.compile_fn_params_and_body(move fname, false)?
+        c.compile_fn_params_and_body(move fname, false, self_bind)?
         return
     }
 
@@ -831,6 +851,7 @@ priv fn Compiler.parse_infix(mut c: Compiler, can_assign: bool) fails { EsError 
         let prop = c.parse_prop_name()?
         let cid = c.add_str_const(move prop)
         if c.eat(TokKind.LParen)? {
+            c.emit_op_u16(OP_PREP_METHOD, cid)
             let argc = c.parse_args()?
             c.emit_op_u16(OP_CALL_METHOD, cid)
             c.emit_u8(argc)
@@ -856,8 +877,17 @@ priv fn Compiler.parse_infix(mut c: Compiler, can_assign: bool) fails { EsError 
     if op == TokKind.LBracket {
         c.parse_expr()?
         c.expect(TokKind.RBracket, "expected ']' after index")?
-        if can_assign && c.eat(TokKind.Eq)? {
-            c.parse_expr()?
+        if can_assign && is_assign_op(c.cur.kind) {
+            let ak = c.cur.kind
+            c.advance()?
+            if ak == TokKind.Eq {
+                c.parse_expr()?
+            } else {
+                c.emit_u8(OP_DUP2)
+                c.emit_u8(OP_GET_INDEX)
+                c.parse_expr()?
+                c.emit_u8(compound_op_code(ak))
+            }
             c.emit_u8(OP_SET_INDEX)
             return
         }
@@ -878,6 +908,7 @@ priv fn Compiler.parse_infix(mut c: Compiler, can_assign: bool) fails { EsError 
             let prop = c.parse_prop_name()?
             let cid = c.add_str_const(move prop)
             if c.eat(TokKind.LParen)? {
+                c.emit_op_u16(OP_PREP_METHOD, cid)
                 let argc = c.parse_args()?
                 c.emit_op_u16(OP_CALL_METHOD, cid)
                 c.emit_u8(argc)
@@ -890,6 +921,7 @@ priv fn Compiler.parse_infix(mut c: Compiler, can_assign: bool) fails { EsError 
                 let p = c.parse_prop_name()?
                 let pcid = c.add_str_const(move p)
                 if c.eat(TokKind.LParen)? {
+                    c.emit_op_u16(OP_PREP_METHOD, pcid)
                     let argc = c.parse_args()?
                     c.emit_op_u16(OP_CALL_METHOD, pcid)
                     c.emit_u8(argc)
@@ -1016,7 +1048,7 @@ priv fn Compiler.mark_initialized(mut c: Compiler, slot: u16) {
 }
 
 // True when 'name' is a hoisted binding of the current scope that its
-// declaration has not reached yet.
+// declaration has not claimed yet.
 priv fn Compiler.hoisted_here(c: Compiler, name: str) -> bool {
     let idx = c.cur_fn_idx()
     let depth = c.fns[idx].scope_depth
@@ -1025,16 +1057,24 @@ priv fn Compiler.hoisted_here(c: Compiler, name: str) -> bool {
         if i == 0u64 { break false }
         let k = i - 1u64
         if c.fns[idx].locals[k].depth < depth { break false }
-        if c.fns[idx].locals[k].name == name { break c.fns[idx].locals[k].pending }
+        if c.fns[idx].locals[k].name == name { break !c.fns[idx].locals[k].bound }
         continue(k)
     }
 }
 
-priv fn Compiler.hoist_name(mut c: Compiler, move name: str) fails { EsError } {
-    c.emit_u8(OP_EMPTY)
-    let slot = c.declare_local(move name, false)?
+priv fn Compiler.hoist_name(mut c: Compiler, move name: str, is_const: bool) fails { EsError } {
+    if c.has_local_in_scope(name) {
+        fail EsError.Syntax { msg: "redeclaration of '$name' in same scope", line: c.cur.line }
+    }
     let idx = c.cur_fn_idx()
-    c.fns[idx].locals[slot.to_u64()].pending = true
+    let n = c.fns[idx].locals.len()
+    if n >= 65535u64 {
+        fail EsError.Syntax { msg: "too many local variables", line: c.cur.line }
+    }
+    c.emit_u8(OP_EMPTY)
+    let depth = c.fns[idx].scope_depth
+    let _ = c.index16(n)
+    c.fns[idx].locals.push(Local { name: move name, depth: depth, is_const: is_const, is_captured: false, pending: true, bound: false })
 }
 
 // ---------- Hoisting ----------
@@ -1051,6 +1091,7 @@ priv struct HoistName {
     start: u64,
     end: u64,
     next: u64,
+    is_const: bool,
 }
 
 // A brace group, keyed by the source offset just past its '{' (0 at top level).
@@ -1068,9 +1109,9 @@ priv struct HoistIndex {
     cursor: u64 = 0,
 }
 
-priv fn HoistIndex.add(mut ix: HoistIndex, g: u64, start: u64, end: u64) {
+priv fn HoistIndex.add(mut ix: HoistIndex, g: u64, start: u64, end: u64, is_const: bool) {
     let at = ix.names.len()
-    ix.names.push(HoistName { start: start, end: end, next: NO_HOIST })
+    ix.names.push(HoistName { start: start, end: end, next: NO_HOIST, is_const: is_const })
     let tail = ix.groups[g].tail
     if tail == NO_HOIST { ix.groups[g].head = at } else { ix.names[tail].next = at }
     ix.groups[g].tail = at
@@ -1158,10 +1199,12 @@ priv fn skip_literal(bytes: [u8], mut lx: Lexer, open: u64, quote: u8) -> u64 {
 
 // Reads the names of a destructuring pattern after its opening bracket.
 // Returns the offset just past the pattern.
-priv fn HoistIndex.read_pattern(mut ix: HoistIndex, g: u64, mut lx: Lexer, object: bool) -> u64 {
+priv fn HoistIndex.read_pattern(mut ix: HoistIndex, g: u64, mut lx: Lexer, object: bool, is_const: bool) -> u64 {
     let close = if object { TokKind.RBrace } else { TokKind.RBracket }
     let inner: u32 = 0
     let want = true
+    let in_default = false
+    let last = NO_HOIST
     lx.tpl_depths.clear()
     loop () {
         let before = lx.pos
@@ -1174,11 +1217,29 @@ priv fn HoistIndex.read_pattern(mut ix: HoistIndex, g: u64, mut lx: Lexer, objec
             if inner == 0u32 { return before }
             inner -= 1u32
         }
-        else if inner == 0u32 && t == TokKind.Comma { want = true }
-        else if inner == 0u32 && t == TokKind.Eq { want = false }
-        else if inner == 0u32 && t == TokKind.Colon && object { want = true }
+        else if inner == 0u32 && t == TokKind.Comma {
+            want = true
+            in_default = false
+            last = NO_HOIST
+        }
+        else if inner == 0u32 && t == TokKind.Eq {
+            want = false
+            in_default = true
+            last = NO_HOIST
+        }
+        else if inner == 0u32 && t == TokKind.Colon && object && !in_default {
+            want = true
+        }
         else if inner == 0u32 && t == TokKind.Ident && want {
-            ix.add(g, lx.pos - tok.text.len(), lx.pos)
+            let start = lx.pos - tok.text.len()
+            if last != NO_HOIST {
+                ix.names[last].start = start
+                ix.names[last].end = lx.pos
+                last = NO_HOIST
+            } else {
+                last = ix.names.len()
+                ix.add(g, start, lx.pos, is_const)
+            }
             want = false
         }
         continue()
@@ -1197,7 +1258,7 @@ priv fn HoistIndex.read_import(mut ix: HoistIndex, g: u64, mut lx: Lexer) -> u64
         if t == TokKind.Eof || t == TokKind.LBrace { return before }
         if t == TokKind.Ident {
             last = ix.names.len()
-            ix.add(g, lx.pos - tok.text.len(), lx.pos)
+            ix.add(g, lx.pos - tok.text.len(), lx.pos, true)
         } else if t == TokKind.KwAs {
             let alias = lx.next() catch { _ => return before }
             if alias.kind == TokKind.Ident {
@@ -1207,7 +1268,7 @@ priv fn HoistIndex.read_import(mut ix: HoistIndex, g: u64, mut lx: Lexer) -> u64
                     ix.names[last].end = lx.pos
                     last = NO_HOIST
                 } else {
-                    ix.add(g, start, lx.pos)
+                    ix.add(g, start, lx.pos, true)
                 }
             } else if alias.kind == TokKind.RBrace {
                 return lx.pos
@@ -1217,14 +1278,14 @@ priv fn HoistIndex.read_import(mut ix: HoistIndex, g: u64, mut lx: Lexer) -> u64
     }
 }
 
-// Classifies a word: 'd' let or const, 'f' for, 'i' import, 0 anything else.
+// Classifies a word: 'l' let, 'c' const, 'f' for, 'i' import, 0 anything else.
 priv fn decl_keyword(src: str, bytes: [u8], s: u64, e: u64) -> u8 {
     let b = bytes[s]
     let len = e - s
     if !((len == 3u64 && (b == 'l' || b == 'f')) || (len == 5u64 && b == 'c') || (len == 6u64 && b == 'i')) { return 0u8 }
     match src[s..e] {
-        "let" => 'd',
-        "const" => 'd',
+        "let" => 'l',
+        "const" => 'c',
         "for" => 'f',
         "import" => 'i',
         _ => 0u8,
@@ -1252,37 +1313,43 @@ priv fn HoistIndex.scan(mut ix: HoistIndex, src: str, mut lx: Lexer) -> bool {
     let level = n + 1u64           // paren balance, offset so it stays positive
     let g: u64 = 0
     let i: u64 = 0
+    let after_dot = false
     while i < n {
         let b = bytes[i]
-        if b == ' ' || b == '\n' { i += 1u64; continue }
+        if b == ' ' || b == '\n' || b == '\t' || b == '\r' { i += 1u64; continue }
         if is_alpha(b) {
             let end = word_end(bytes, i)
-            let kw = decl_keyword(src, bytes, i, end)
+            let was_dot = after_dot
+            after_dot = false
+            let kw = if was_dot { 0u8 } else { decl_keyword(src, bytes, i, end) }
             if kw != 0u8 && i >= ix.groups[g].mute {
+                let s = skip_trivia(bytes, end)
+                if s == NO_HOIST { return false }
+                let c = if s < n { bytes[s] } else { 0u8 }
                 if kw == 'f' {
-                    // A for head's variable belongs to the loop's own scope.
-                    fors.push((g, level))
-                    ix.groups[g].mute = NO_HOIST
+                    if c == '(' {
+                        // A for head's variable belongs to the loop's own scope.
+                        fors.push((g, level))
+                        ix.groups[g].mute = NO_HOIST
+                    }
+                } else if kw == 'i' {
+                    if c == '{' {
+                        lx.pos = s + 1u64
+                        let stop = ix.read_import(g, mut lx)
+                        ix.groups[g].mute = stop
+                    }
                 } else {
-                    let s = skip_trivia(bytes, end)
-                    if s == NO_HOIST { return false }
-                    let c = if s < n { bytes[s] } else { 0u8 }
-                    if kw == 'i' {
-                        if c == '{' {
-                            lx.pos = s + 1u64
-                            let stop = ix.read_import(g, mut lx)
-                            ix.groups[g].mute = stop
-                        }
-                    } else if is_alpha(c) {
+                    let is_const = kw == 'c'
+                    if is_alpha(c) {
                         let e = word_end(bytes, s)
                         if keyword_kind(src[s..e]) == TokKind.Ident {
-                            ix.add(g, s, e)
+                            ix.add(g, s, e, is_const)
                             i = e
                             continue
                         }
                     } else if c == '{' || c == '[' {
                         lx.pos = s + 1u64
-                        let stop = ix.read_pattern(g, mut lx, c == '{')
+                        let stop = ix.read_pattern(g, mut lx, c == '{', is_const)
                         ix.groups[g].mute = stop
                     }
                 }
@@ -1291,6 +1358,15 @@ priv fn HoistIndex.scan(mut ix: HoistIndex, src: str, mut lx: Lexer) -> bool {
             continue
         }
         i += 1u64
+        if b == '.' { after_dot = true; continue }
+        if b == '/' {
+            let e = skip_trivia(bytes, i - 1u64)
+            if e == NO_HOIST { return false }
+            if e > i { i = e; continue }
+            after_dot = false
+            continue
+        }
+        after_dot = false
         if is_plain_punct(b) { continue }
         if b == '(' { level += 1u64; continue }
         if b == ')' {
@@ -1325,12 +1401,6 @@ priv fn HoistIndex.scan(mut ix: HoistIndex, src: str, mut lx: Lexer) -> bool {
             if quote == 96u8 && bytes[i - 1u64] == '{' { tpls.push(open.len()) }
             continue
         }
-        if b == '/' {
-            let e = skip_trivia(bytes, i - 1u64)
-            if e == NO_HOIST { return false }
-            if e > i { i = e }
-            continue
-        }
         if b == '=' || b == '!' {
             if i < n && bytes[i] == '=' {
                 if i + 1u64 >= n || bytes[i + 1u64] != '=' { return false }
@@ -1349,7 +1419,7 @@ priv fn Compiler.hoist_scope(mut c: Compiler, key: u64) fails { EsError } {
     let at = c.hoists.first(key)
     while at != NO_HOIST {
         let h = c.hoists.names[at]
-        c.hoist_name(c.lx.src[h.start..h.end].clone())?
+        c.hoist_name(c.lx.src[h.start..h.end].clone(), h.is_const)?
         at = h.next
     }
 }
@@ -1500,10 +1570,13 @@ priv fn Compiler.parse_var_decl(mut c: Compiler, is_const: bool, do_export: bool
 priv fn Compiler.parse_fn_decl(mut c: Compiler, do_export: bool) fails { EsError } {
     c.expect(TokKind.Ident, "expected function name")?
     let name = c.prev.text.clone()
+    if c.has_local_in_scope(name) {
+        fail EsError.Syntax { msg: "redeclaration of '$name' in same scope", line: c.prev.line }
+    }
     c.emit_u8(OP_UNDEFINED)
     let slot = c.declare_local(name.clone(), false)?
     c.expect(TokKind.LParen, "expected '(' after function name")?
-    c.compile_fn_params_and_body(name.clone(), false)?
+    c.compile_fn_params_and_body(name.clone(), false, false)?
     c.emit_op_u16(OP_SET_LOCAL, slot)
     c.emit_u8(OP_POP)
     if do_export {
@@ -1953,7 +2026,7 @@ pub fn compile(source: str) -> Program fails { EsError } {
         cur: move first,
         prev: move dummy,
         protos: [],
-        fns: [FnState.new("<script>", 0u16)],
+        fns: [FnState.new("<script>", 0u16, false)],
         hoists: move hoists,
     }
     c.hoist_scope(0u64)?

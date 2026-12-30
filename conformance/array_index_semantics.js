@@ -1,0 +1,1 @@
+const a = [4, 5]; let calls = 0; const idx = () => { calls += 1; return 1 }; a[idx()] += 3; [a[0.5] === undefined, a[0 / 0] === undefined, a[1 / 0] === undefined, a['1'], 'abc'['1'], 'abc'[0.5] === undefined, calls].join(',')

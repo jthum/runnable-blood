@@ -795,7 +795,7 @@ test "hardening: destructuring defaults, early exits from try, method recursion"
 // few dozen instructions clear of the in-loop safepoint, so the only collection
 // happens between the function returning and Vm.call returning.
 priv fn arm_exit_gc(mut vm: Vm) fails { EsError } {
-    let cap = vm.limits.max_memory_bytes
+    let cap = vm.limits().max_memory_bytes
     while vm.memory_used() < cap - cap / 4u64 + 64u64 { let _ = vm.str_val(repeat_str("g", 1000))? }
     vm.steps = 1
 }
@@ -1078,12 +1078,16 @@ test "limits: native work on large values is charged and observes the deadline" 
             export const find = () => { while (true) { xs.includes(0) } }
             export const spread = () => { while (true) { [...xs] } }
             export const slow = () => { try { wait(); return "late" } catch (e) { return "caught" } }"#)?
-        vm.limits.max_steps = 20000
+        let lim1 = vm.limits()
+        lim1.max_steps = 20000
+        vm.set_limits(lim1)
         for name in ["scan", "find", "spread"] {
             assert failure(try vm.call(vm.get_export(name) ?? Value.Undefined, [])).starts_with("StepLimitError")
         }
-        vm.limits.max_steps = 1000000
-        vm.limits.max_duration_ms = 10
+        let lim2 = vm.limits()
+        lim2.max_steps = 1000000
+        lim2.max_duration_ms = 10
+        vm.set_limits(lim2)
         assert failure(try vm.call(vm.get_export("slow") ?? Value.Undefined, [])).starts_with("TimeoutError")
         std.sys.Clock.Test.set_step(std.time.millis(100))
         assert failure(try vm.call(vm.get_export("scan") ?? Value.Undefined, [])).starts_with("TimeoutError")
@@ -1201,5 +1205,109 @@ test "gc stress: collecting at every host transition changes nothing" {
         let stressed = provide { StressHost } { stress_run()? }
         assert plain == stressed
         assert !stressed.contains("clobbered")
+    }
+}
+
+// ==================== REVIEW 2 SEMANTIC TESTS ====================
+
+priv layer SlowResolveHost: Host needs { std.sys.Clock } {
+    fn resolve(req: Import) -> Resolved {
+        let _ = std.sys.Clock.now()
+        req.permissive()
+    }
+    fn call(_call: HostCall, mut _vm: Vm) -> Value { Value.Undefined }
+}
+
+priv layer NoopHost: Host {
+    fn resolve(req: Import) -> Resolved { req.permissive() }
+    fn call(_call: HostCall, mut _vm: Vm) -> Value { Value.Num(1.0) }
+}
+
+test "hoisting: forward const write, alias/ternary defaults, duplicates, and obj.for" {
+    provide { std.sys.Clock.Fixed, Host.Strict } {
+        let vm = Vm.new(Limits.default())
+        // P1.1: forward closure cannot assign to hoisted const
+        assert failure(try vm.eval("const set = () => { x = 2 }; const x = 1; set(); x")).contains("cannot assign to const 'x'")
+        // Forward closure CAN assign to hoisted let
+        assert vm.to_str(vm.eval("const set = () => { x = 2 }; let x = 1; set(); x")?) == "2"
+        // P1.2: destructuring alias and ternary in default do not shadow outer bindings
+        assert vm.to_str(vm.eval("let a = 7; let out = ''; { const r = () => a; const { a: b } = { a: 3 }; out = [r(), b].join(',') }; out")?) == "7,3"
+        assert vm.to_str(vm.eval("let b = 9; let out = ''; { const r = () => b; const { a = false ? 0 : b } = {}; out = [r(), a].join(',') }; out")?) == "9,9"
+        // P1.3: duplicate bindings fail cleanly without stack slot desync
+        assert failure(try vm.eval("const [x, x] = [1, 2]")).contains("redeclaration of 'x'")
+        assert failure(try vm.eval("const { a: x, b: x } = { a: 1, b: 2 }")).contains("redeclaration of 'x'")
+        assert failure(try vm.eval("function f() { return 1 }; let f = 2")).contains("redeclaration of 'f'")
+        assert failure(try vm.eval("let f = 2; function f() { return 1 }")).contains("redeclaration of 'f'")
+        // P2.sem1: property named 'for' does not mute hoisting
+        assert vm.to_str(vm.eval("const obj = { \"for\": 1 }; obj.for; const read = x => later; const later = 7; read(1)")?) == "7"
+    }
+}
+
+test "semantics: named fn expr, method eval order, array index and compound bracket" {
+    provide { std.sys.Clock.Fixed, Host.Strict } {
+        let vm = Vm.new(Limits.default())
+        // P2.sem2: named function expression self-binding, shadowing, closure capture, and constness
+        assert vm.to_str(vm.eval("const f = function fact(n) { return n <= 1 ? 1 : n * fact(n - 1) }; f(5)")?) == "120"
+        assert vm.to_str(vm.eval("const f = function g(g) { return g === 9 }; f(9)")?) == "true"
+        assert vm.to_str(vm.eval("const f = function g(n) { const sub = () => n <= 0 ? 1 : g(n - 1); return sub() }; f(3)")?) == "1"
+        assert failure(try vm.eval("const f = function g() { g = 1 }; f()")).contains("cannot assign to const 'g'")
+        // P2.sem3: method resolved before arguments evaluate
+        assert vm.to_str(vm.eval("const o = { m: () => 1 }; const swap = () => { o.m = () => 2; return 0 }; o.m(swap())")?) == "1"
+        // P2.sem4: fractional/non-finite indices read undefined, writes fail cleanly, canonical string index & compound assign
+        assert vm.to_str(vm.eval("const a = [4, 5]; [a[0.5] === undefined, a[0 / 0] === undefined, a['1'], 'hi'['1']].join(',')")?) == "true,true,5,i"
+        assert failure(try vm.eval("const a = [4, 5]; a[0.5] = 7")).contains("non-negative integer")
+        assert vm.to_str(vm.eval("const a = [4, 5]; let n = 0; const i = () => { n += 1; return 1 }; a[i()] += 3; [a[1], n].join(',')")?) == "8,1"
+        assert vm.to_str(vm.eval("const o = { k: 10 }; o['k'] *= 2; o.k")?) == "20"
+    }
+}
+
+test "limits: direct host callbacks charge steps and resolver honors deadline" {
+    // P1.4: direct host callback in array built-in charges a step per call
+    provide { std.sys.Clock.Fixed, NoopHost } {
+        let vm = Vm.new(Limits { max_steps: 50 })
+        vm.mount("h", ["noop"])
+        let arr = vm.arr_new()?
+        for i in 0..200 { vm.arr_push(arr, Value.Num(i.to_f64()))? }
+        let _ = vm.eval("import { noop } from \"h\"\nexport const run = (a) => a.map(noop)")?
+        let r = try vm.call(vm.get_export("run") ?? Value.Undefined, [arr])
+        assert failure(r).starts_with("StepLimitError")
+    }
+    // P1.5: Host.resolve exceeding max_duration_ms fails with TimeoutError
+    provide { std.sys.Clock.Test, SlowResolveHost } {
+        std.sys.Clock.Test.set_step(std.time.millis(50))
+        let vm = Vm.new(Limits { max_duration_ms: 10 })
+        vm.mount("h", ["noop"])
+        let r = try vm.eval("import { noop } from \"h\"; 1 + 1")
+        assert failure(r).starts_with("TimeoutError")
+    }
+}
+
+test "limits: set_limits synchronizes heap memory cap" {
+    provide { std.sys.Clock.Fixed, Host.Strict } {
+        let vm = Vm.new(Limits { max_memory_bytes: 65536 })
+        let low = vm.limits()
+        low.max_memory_bytes = 8192
+        vm.set_limits(low)
+        assert failure(try vm.str_val(repeat_str("a", 12000))).starts_with("MemoryLimitError")
+        let high = vm.limits()
+        high.max_memory_bytes = 65536
+        vm.set_limits(high)
+        assert vm.str_val(repeat_str("a", 12000))? is .Str(_)
+    }
+}
+
+test "modules: set_root clears previous root exports and blocks importing active root" {
+    provide { std.sys.Clock.Fixed, Host.Permissive } {
+        let vm = Vm.new(Limits.default())
+        vm.set_root("rootA")
+        let _ = vm.eval("export const a = 1")?
+        assert vm.get_export("a").is_some()
+        vm.set_root("rootB")
+        assert vm.get_export("a").is_none()
+        let _ = vm.eval("export const b = 2")?
+        assert vm.get_export("a").is_none()
+        assert export_of(vm, "b") == "2"
+        vm.add_script("rootB", "export const x = 1")
+        assert failure(try vm.eval("import { x } from \"rootB\"")).contains("belongs to the entry script")
     }
 }

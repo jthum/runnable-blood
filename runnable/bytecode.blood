@@ -63,6 +63,8 @@ pub const OP_CLOSURE: u8 = 60
 pub const OP_CALL: u8 = 61
 pub const OP_CALL_METHOD: u8 = 62
 pub const OP_RETURN: u8 = 63
+pub const OP_PREP_METHOD: u8 = 64
+pub const OP_DUP2: u8 = 65
 
 pub const OP_PUSH_TRY: u8 = 70
 pub const OP_POP_TRY: u8 = 71

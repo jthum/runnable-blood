@@ -39,7 +39,7 @@ A lean, pure-Blood bytecode compiler and sandboxed VM for a synchronous, strict 
 **Maturity:** Runnable has had one fuzzing pass (see `fuzz/`) and a set of adversarial tests. It is not battle-tested like Luau, which has faced years of attackers. Compile time and compiled bytecode are not charged against `Limits` (see below), so cap source size in the host, and keep `max_call_depth` modest because callbacks and imports use the native stack. For hostile third-party code, consider process-level isolation as well.
 
 ## Resource Budgets
-- **Per run:** every `eval`, `run` and `call` starts with a fresh step budget and a fresh deadline. Imported modules and callbacks share the budget of the run that loads or invokes them. After a run, `vm.steps` holds what it used. For a limit across several runs, add those up in the host and lower `vm.limits.max_steps` before the next one. The memory cap covers the whole VM.
+- **Per run:** every `eval`, `run` and `call` starts with a fresh step budget and a fresh deadline. Imported modules and callbacks share the budget of the run that loads or invokes them. After a run, `vm.steps` holds what it used. For a limit across several runs, add those up in the host and update limits with `vm.set_limits(...)` before the next one. The memory cap covers the whole VM.
 - **Steps:** one per instruction and one per element moved by `sort`. Native work adds one step per 256 bytes touched, counting an array element as 16 bytes and a property as 40: string methods, `length` and indexing of long strings, concatenation, `join`, `includes`, `slice`, spread, `flatMap` copying, array growth, `Object.*` and `JSON.*`. Operations under 256 bytes add nothing. Comparing two long strings is not charged separately, and `JSON.stringify` is charged for its output only after building it, though that output is capped.
 - **Timeouts:** cooperative. A run stops at the next check after the deadline, so it can overshoot by up to 1,024 steps or one native operation. Compilation is not timed. Time spent in a host call counts, but Runnable cannot interrupt the host: give slow host operations their own timeout. There is no separate cancellation call.
 - **Memory:** `vm.memory_used()` is a logical estimate of live strings, arrays, objects, closures, captured variables and retained handles. It excludes the value stack and frames, compiled bytecode, registered sources, module and host-function records, spare capacity the allocator keeps, collector scratch space, and temporary buffers inside built-ins. `join`, string conversion and `JSON.stringify` stop building once their output would pass the cap. Other built-ins may hold a temporary copy of their input, and `split` builds its list of parts before charging it. Process memory will therefore be higher than `memory_used()`.
@@ -102,7 +102,7 @@ Runnable supplies the mechanism and the host owns the policy.
 
 - Every `import` statement, including one for an already cached module, goes to `resolve` as an `Import` with `importer`, `specifier`, `attrs`, `from_root`, and `is_mounted`.
 - The answer is `Resolved.Capability(module)`, `Resolved.Script { id, source }`, or `Resolved.Deny(reason)`. Without `source`, the script registered under the specifier is used. For lazy loading under a built-in policy, return `req.strict().with_source(lookup(req.specifier))`; `req.permissive()` works the same way.
-- Instances are cached by the host-chosen `id`, so the same source can run as separate instances. The entry script's id defaults to `"main"` and is set with `vm.set_root(id)`.
+- Instances are cached by the host-chosen `id`, so the same source can run as separate instances. The entry script's id defaults to `"main"` and is set with `vm.set_root(id)` (which clears exports from the previous root).
 - Passing a function value to another module delegates that function, by design. `caller` then names the module invoking it.
 
 One host, with one table of grants that `resolve` writes and `call` can read. A child gets the intersection of its parent's grants and what the import asks for, and nothing when it asks for nothing:
@@ -183,7 +183,7 @@ runnable/                    the library (no entry point)
   value.blood                values and arena heap / GC
   host.blood                 the Host service, its request types, and built-in hosts
   vm.blood                   VM, built-ins, modules, limits
-  tests.blood                test suite (45 tests)
+  tests.blood                test suite (50 tests)
 cli/                         runnable: run one script from a file or stdin
 examples/order_created/      order.created hook demo with mounted host modules
 benches/                     external benchmark harness (order, loop, objects, closures)
