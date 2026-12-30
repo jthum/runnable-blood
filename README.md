@@ -391,3 +391,7 @@ For comparison, v0.3.0 before the cleanup had 4,379 library lines and 4,988 line
 - **Lexer:** scanning reads a byte view of the source (`let bytes: [u8] = lx.src`) instead of calling `s.byte(i)` each time, and string/template literal bodies are copied one run at a time up to the next quote, escape, newline, backtick, or `${`.
 - **Compiler:** arrow-function lookahead (`is_arrow_params`) scans the lexer in place and rewinds saved position/line/template-depth state, instead of cloning the lexer state (which copied the whole source text).
 - **VM:** built-in method arguments stay on the value stack while the method runs (`call_builtin` takes `arg_start`/`argc`), and array/string callbacks (`filter`, `map`, `flatMap`, `find`, `some`, `every`, `reduce`, `sort` comparators) are invoked through `invoke_callback`, which pushes closure arguments directly onto the stack. Both avoid allocating an argument `Vec` per call.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
