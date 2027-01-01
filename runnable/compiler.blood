@@ -26,7 +26,6 @@ priv struct LoopCtx {
     scope_depth: u32,
     continue_target: u64,
     is_for_in: bool,
-    recover_depth: u32,
     continue_jumps: Vec<u64>,
     break_jumps: Vec<u64>,
 }
@@ -39,7 +38,6 @@ priv struct FnState {
     captures: Vec<CaptureDesc>,
     loops: Vec<LoopCtx>,
     scope_depth: u32,
-    recover_depth: u32 = 0,
 }
 
 priv fn FnState.new(move name: str, arity: u16, self_bind: bool) -> FnState {
@@ -922,20 +920,7 @@ priv fn Compiler.parse_precedence(mut c: Compiler, min_prec: u8) fails { EsError
     c.nesting -= 1u32
 }
 
-// Parses a braced recovery block `{ stmts }` and returns true iff every path exits via return/fail.
-priv fn Compiler.parse_recovery_body(mut c: Compiler) -> bool fails { EsError } {
-    c.expect(TokKind.LBrace, "expected '{' for recovery block")?
-    c.begin_scope()
-    let exits = false
-    loop () {
-        if c.check(TokKind.RBrace) || c.check(TokKind.Eof) { break }
-        if c.parse_stmt()? { exits = true }
-        continue()
-    }
-    c.expect(TokKind.RBrace, "expected '}' after recovery block")?
-    c.end_scope()
-    exits
-}
+// A braced recovery block is an ordinary block; parse_block returns true iff every path exits via return/fail.
 
 // Full expression including lowest-precedence `else` recovery.
 priv fn Compiler.parse_expr(mut c: Compiler) fails { EsError } {
@@ -958,7 +943,7 @@ priv fn Compiler.parse_expr(mut c: Compiler) fails { EsError } {
         // Recovery target: VM pushed the error value onto the stack.
         if c.check(TokKind.LBrace) {
             c.emit_u8(OP_POP)
-            if !c.parse_recovery_body()? {
+            if !c.parse_block()? {
                 fail EsError.Syntax { msg: "recovery block must exit with return or fail", line: else_line }
             }
             c.emit_u8(OP_NULL)
@@ -969,7 +954,7 @@ priv fn Compiler.parse_expr(mut c: Compiler) fails { EsError } {
             c.expect(TokKind.RParen, "expected ')' after error binding")?
             c.begin_scope()
             let _ = c.declare_local(move err_name, false)?
-            let exits = c.parse_recovery_body()?
+            let exits = c.parse_block()?
             c.end_scope()
             if !exits {
                 fail EsError.Syntax { msg: "recovery block must exit with return or fail", line: else_line }
@@ -1115,12 +1100,10 @@ priv fn Compiler.parse_stmt_inner(mut c: Compiler) -> bool fails { EsError } {
         let exit_jump = c.emit_jump(OP_JUMP_IF_FALSE)
         c.emit_u8(OP_POP)
         let depth = c.fns[fi].scope_depth
-        let rdepth = c.fns[fi].recover_depth
         c.fns[fi].loops.push(LoopCtx {
             scope_depth: depth,
             continue_target: loop_start,
             is_for_in: false,
-            recover_depth: rdepth,
             continue_jumps: [],
             break_jumps: [],
         })
@@ -1164,12 +1147,10 @@ priv fn Compiler.parse_stmt_inner(mut c: Compiler) -> bool fails { EsError } {
         c.emit_u8(OP_GET_INDEX)
         let _ = c.declare_local(move var_name, false)?
 
-        let rdepth = c.fns[fi].recover_depth
         c.fns[fi].loops.push(LoopCtx {
             scope_depth: outer_depth,
             continue_target: 0u64,
             is_for_in: true,
-            recover_depth: rdepth,
             continue_jumps: [],
             break_jumps: [],
         })

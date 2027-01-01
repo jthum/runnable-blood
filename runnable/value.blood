@@ -565,7 +565,7 @@ pub fn Heap.join(h: Heap, id: u32, sep: str) -> str fails { EsError } {
     move buf.out
 }
 
-// ES string conversion, failing instead of overflowing on hostile nesting.
+// String conversion for join/stringify, failing instead of overflowing on hostile nesting.
 pub fn Value.stringify(v: Value, h: Heap) -> str fails { EsError } {
     if v is .Array(id) { h.join(id, ",")? } else { v.scalar_str(h) }
 }
