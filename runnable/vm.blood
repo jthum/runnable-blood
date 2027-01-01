@@ -1164,17 +1164,31 @@ priv fn Vm.call_builtin(
                 return ExecOut { val: vm.heap.alloc_str(move out_s)?, unwound: false }
             }
             if mid == MID_REPLACE {
-                let from = if argc > 0u64 { vm.stack[arg_start + 0].stringify(vm.heap)? } else { "" }
-                let to = if argc > 1u64 { vm.stack[arg_start + 1].stringify(vm.heap)? } else { "" }
-                let replaced: Option<str> = if vm.heap.strings.get_view(sid.to_u64()) is .Some(s) {
-                    let pos_opt: Option<u64> = try { .Some(s.find(from)?) } catch { std.NotFound => .None }
-                    if pos_opt is .Some(pos) {
-                        let res = s[0u64..pos].clone()
-                        res.push(to)
-                        res.push(s[(pos + from.len())..s.len()])
-                        .Some(move res)
+                let replaced: Option<str> = if argc >= 2u64 && vm.stack[arg_start + 0] is .Str(fid) && vm.stack[arg_start + 1] is .Str(tid) {
+                    if vm.heap.strings.get_view(sid.to_u64()) is .Some(s) {
+                        if vm.heap.strings.get_view(fid.to_u64()) is .Some(from) {
+                            let pos_opt: Option<u64> = try { .Some(s.find(from)?) } catch { std.NotFound => .None }
+                            if pos_opt is .Some(pos) {
+                                let res = s[0u64..pos].clone()
+                                if vm.heap.strings.get_view(tid.to_u64()) is .Some(to) { res.push(to) }
+                                res.push(s[(pos + from.len())..s.len()])
+                                .Some(move res)
+                            } else { .None }
+                        } else { .None }
                     } else { .None }
-                } else { .None }
+                } else {
+                    let from = if argc > 0u64 { vm.stack[arg_start + 0].stringify(vm.heap)? } else { "" }
+                    let to = if argc > 1u64 { vm.stack[arg_start + 1].stringify(vm.heap)? } else { "" }
+                    if vm.heap.strings.get_view(sid.to_u64()) is .Some(s) {
+                        let pos_opt: Option<u64> = try { .Some(s.find(from)?) } catch { std.NotFound => .None }
+                        if pos_opt is .Some(pos) {
+                            let res = s[0u64..pos].clone()
+                            res.push(to)
+                            res.push(s[(pos + from.len())..s.len()])
+                            .Some(move res)
+                        } else { .None }
+                    } else { .None }
+                }
                 if replaced is .Some(out_s) {
                     return ExecOut { val: vm.heap.alloc_str(move out_s)?, unwound: false }
                 }
@@ -1199,32 +1213,36 @@ priv fn Vm.call_builtin(
                     vm.heap.arr_push(out_id, recv)?
                     return ExecOut { val: out_arr, unwound: false }
                 }
-                // split allocates new heap strings in the loop, so we cannot hold a
-                // view into vm.heap.strings across vm.heap.alloc_str.
-                let s = vm.heap.get_str(sid)
+                // Re-borrow the receiver view per piece so alloc_str runs outside the
+                // borrow without cloning the full receiver string or buffering pieces.
                 let sep = vm.stack[arg_start].stringify(vm.heap)?
-                if sep.len() == 0u64 {
-                    let n = s.len()
+                let slen = vm.heap.str_len(sid)
+                let seplen = sep.len()
+                if seplen == 0u64 {
                     loop (i: u64 = 0) {
-                        if i >= n { break }
-                        let end = next_char(s, i)
-                        let sv = vm.heap.alloc_str(s[i..end].clone())?
+                        if i >= slen { break }
+                        let step: (str, u64) = if vm.heap.strings.get_view(sid.to_u64()) is .Some(s) {
+                            let end = next_char(s, i)
+                            (s[i..end].clone(), end)
+                        } else { ("", slen) }
+                        let sv = vm.heap.alloc_str(move step.0)?
                         vm.heap.arr_push(out_id, sv)?
-                        continue(end)
+                        continue(step.1)
                     }
                 } else {
-                    let slen = s.len()
-                    let seplen = sep.len()
                     loop (pos: u64 = 0) {
-                        let found: Option<u64> = try { .Some(s[pos..slen].find(sep)?) } catch { std.NotFound => .None }
-                        if found is .Some(off) {
-                            let sv = vm.heap.alloc_str(s[pos..(pos + off)].clone())?
-                            vm.heap.arr_push(out_id, sv)?
-                            continue(pos + off + seplen)
-                        }
-                        let sv = vm.heap.alloc_str(s[pos..slen].clone())?
+                        let step: (str, u64, bool) = if vm.heap.strings.get_view(sid.to_u64()) is .Some(s) {
+                            let found: Option<u64> = try { .Some(s[pos..slen].find(sep)?) } catch { std.NotFound => .None }
+                            if found is .Some(off) {
+                                (s[pos..(pos + off)].clone(), pos + off + seplen, false)
+                            } else {
+                                (s[pos..slen].clone(), slen, true)
+                            }
+                        } else { ("", slen, true) }
+                        let sv = vm.heap.alloc_str(move step.0)?
                         vm.heap.arr_push(out_id, sv)?
-                        break
+                        if step.2 { break }
+                        continue(step.1)
                     }
                 }
                 return ExecOut { val: out_arr, unwound: false }
