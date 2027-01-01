@@ -48,6 +48,21 @@ We implemented and measured **both** approaches on Blood `0.0.28` (`--release` f
 
 ---
 
+
+### 1.8 Footprint Diet (ES-Baggage Removal — Saved 52.0 KiB)
+After initial `lang-02` (`221,184 B` incremental), symbol profiling revealed ES-era leftovers and heavy `std` dependencies. Three surgical cuts reduced incremental size to **`167,936 B` (-29.3% vs Runnable 01)**:
+- **Stage A (-24.0 KiB):** Removed the 7 duplicate native array HOF loops (all closure callbacks run through `CallbackIter`), replaced full-Unicode `std.text.lower`/`upper` (which pulled in ~13 KiB of Unicode tables + `map_case_utf8`) with ASCII case folding, and replaced `std.text.split` (2.5 KiB) with a small slice loop.
+- **Stage B (-16.0 KiB):** Stripped ES-module `resolve_import`, `Instance`, `exports`, `scripts`, `add_script`, `set_root`, `ImportAttr`, `Resolved`, `Host.resolve`, and `OP_EXPORT` while Section 15 stays open. Kept minimal `import { sym } from "mod";` bound directly to `vm.mount(mod, syms)`. *(Test adjustments: removed `set_root` check in `hardening`; `probes` and `benches` return functions/values directly as completion values instead of `export`.)*
+- **Stage C (-12.0 KiB):** Removed ES `arr.sort` + `Vm.invoke_callback` (eliminating the last native `exec_loop` re-entry), `parse_canonical_index` (ES `arr["0"]` string-index coercion), `ArrayGlobal` (`Array.isArray`), `Object.values`/`Object.entries` (kept `Object.keys`), `concat_text`, `TextBuf.path` cycle-tracking vector, and replaced `str.find`/`str.contains` (which pulled in 3 KiB of `std` SIMD substring searchers) with a 15-line byte scan.
+
+**Remaining big areas requiring a design decision to shrink further:**
+1. **IEEE-754 float parsing & Ryu formatting (`~37 KiB`):** `std.num.parse_f64_bytes` + `std.push_f64_ryu` code (`10.6 KiB`) + lookup tables (`~26.8 KiB` in `qconst_val_*`). Shrinking this requires either integer-only numbers or accepting non-shortest/simpler float formatting.
+2. **Single-pass compiler (`~28.8 KiB`):** `parse_stmt_inner` (7.6 KiB), `parse_prefix` (6.0 KiB), `parse_precedence`/`parse_expr` (5.1 KiB). Splitting or simplifying syntax (e.g. dropping `for (x in xs)` or `match` or compound assignments) would trade language ergonomics for ~3–6 KiB.
+3. **Built-in JSON parser & serializer (`~8.5 KiB`):** Moving `JSON.parse`/`JSON.stringify` to a host capability would save ~8.5 KiB if not every host needs JSON built in.
+4. **Remaining `std.text` UTF-8 helpers & `Vm.call_builtin` (`~24 KiB`):** `slice`/`char_count` UTF-8 indexing, `Math`, and `Object.keys`.
+
+---
+
 ## 2. Checkpoint → Test Mapping
 
 Every check in *Runnable · 02 · Language foundations* (Sections 6, 11, and 14) plus host probes is mapped below to its automated unit test in `runnable/tests.blood` and conformance script in `conformance/*.rn`.
@@ -67,4 +82,4 @@ Every check in *Runnable · 02 · Language foundations* (Sections 6, 11, and 14)
 | Sec 14 | Expression-position `fail` (`?? fail`, `|| fail`), terminal runtime errors & limits never caught by `else` | `sec14: ...` & `hardening: ...` | `21_fail_in_expression_position.rn`, `22_terminal_runtime_error_not_caught.rn` |
 | Callbacks | Nested in-VM `CallbackIter` (`map`/`filter`/`sum`), `else` inside & outside callbacks | `callbacks: nested in-VM iteration and else recovery inside and outside callbacks` | `29_collection_all_methods.rn` |
 | Probes | Turin expired grant, delegated read-only DB, isolated journal; Runway route; CMS publication rule | `probes: Turin governed expiry, delegated read-only DB, isolated journal, Runway route, CMS rule` | — |
-| Hardening | Step/memory/time/nesting/call-depth limits, `set_limits`, `set_root`, `retain`/`release` handles, GC pressure | `hardening: limits, set_limits, set_root, handles, nesting depth, GC pressure` | — |
+| Hardening | Step/memory/time/nesting/call-depth limits, `set_limits`, `retain`/`release` handles, GC pressure | `hardening: limits, set_limits, set_root, handles, nesting depth, GC pressure` | — |

@@ -155,7 +155,8 @@ while (k < 1000) {
   b = t % 1000003;
   k += 1;
 }
-export let result = sum + primes + b;
+let result = sum + primes + b;
+result;
 "
 
 priv const OBJECTS_SRC: str = "let rows = [];
@@ -174,7 +175,8 @@ let labels = picked.map(this.label).join(\", \");
 let total = picked.reduce(fn(acc, r) => acc + r.price, 0);
 let byId = {};
 for (r in picked) { byId[\"id_$${r.id}\"] = r.label; }
-export let result = \"$${picked.length}|$${total}|$${labels.length}|$${Object.keys(byId).length}|$${JSON.stringify(picked[0])}\";
+let result = \"$${picked.length}|$${total}|$${labels.length}|$${Object.keys(byId).length}|$${JSON.stringify(picked[0])}\";
+result;
 "
 
 priv const CLOSURES_SRC: str = "fn fib(n) => n < 2 ? n : fib(n - 1) + fib(n - 2);
@@ -194,7 +196,8 @@ fn tree(depth) {
   let r = tree(depth - 1);
   return { v: l.v + r.v, l, r };
 }
-export let result = fib(18) + stepped + tree(9).v;
+let result = fib(18) + stepped + tree(9).v;
+result;
 "
 
 priv fn big_limits() -> runnable.Limits {
@@ -208,8 +211,8 @@ priv fn bench_script_cold(name: str, src: str, iters: u64) -> str needs { std.sy
     loop (i: u64 = 0) {
         if i >= iters { break }
         let vm = runnable.Vm.new(big_limits())
-        let _ = vm.eval(src)?
-        if i == 0u64 { checksum = vm.to_str(vm.get_export("result") ?? runnable.Value.Null) }
+        let v = vm.eval(src)?
+        if i == 0u64 { checksum = vm.to_str(v) }
         continue(i + 1u64)
     }
     let t1 = std.sys.Clock.now()
@@ -224,8 +227,8 @@ priv fn bench_script_warm(name: str, src: str, iters: u64) -> str needs { std.sy
     loop (i: u64 = 0) {
         if i >= iters { break }
         let vm = runnable.Vm.new(big_limits())
-        let _ = vm.run(prog)?
-        if i == 0u64 { checksum = vm.to_str(vm.get_export("result") ?? runnable.Value.Null) }
+        let v = vm.run(prog)?
+        if i == 0u64 { checksum = vm.to_str(v) }
         continue(i + 1u64)
     }
     let t1 = std.sys.Clock.now()
