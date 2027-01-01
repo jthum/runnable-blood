@@ -465,7 +465,7 @@ priv fn Compiler.emit_var_get(mut c: Compiler, name: str, line: u32) fails { EsE
         .Local { slot, .. } => c.emit_op_u16(OP_GET_LOCAL, slot),
         .Capture { slot } => c.emit_op_u16(OP_GET_CAPTURE, slot),
         .NotFound => {
-            if name == "JSON" || name == "Object" || name == "Array" || name == "Math" {
+            if name == "JSON" || name == "Object" || name == "Math" {
                 let cid = c.add_str_const(name.clone())
                 c.emit_op_u16(OP_GET_GLOBAL, cid)
             } else {

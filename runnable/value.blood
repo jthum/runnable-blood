@@ -70,7 +70,6 @@ pub enum Value {
     HostFn(u32),
     JsonGlobal,
     ObjectGlobal,
-    ArrayGlobal,
     MathGlobal,
 }
 
@@ -417,7 +416,7 @@ pub fn Heap.mark_sweep(mut h: Heap, move roots: Vec<Value>) {
 // Values that JSON cannot represent: functions and globals.
 pub fn Value.json_omitted(v: Value) -> bool {
     match v {
-        .Closure(_) | .HostFn(_) | .ObjectGlobal | .ArrayGlobal | .JsonGlobal | .MathGlobal => true,
+        .Closure(_) | .HostFn(_) | .ObjectGlobal | .JsonGlobal | .MathGlobal => true,
         _ => false,
     }
 }
@@ -449,7 +448,6 @@ pub fn Value.strict_eq(a: Value, b: Value, h: Heap) -> bool {
         .HostFn(x) => if b is .HostFn(y) { x == y } else { false },
         .JsonGlobal => b is .JsonGlobal,
         .ObjectGlobal => b is .ObjectGlobal,
-        .ArrayGlobal => b is .ArrayGlobal,
         .MathGlobal => b is .MathGlobal,
     }
 }
@@ -503,8 +501,6 @@ priv const MAX_TEXT_DEPTH: u64 = 64
 priv struct TextBuf {
     out: str,
     budget: u64,
-    root: u32 = 0,      // outermost array of a join
-    path: Vec<u32> = [], // nested arrays being joined inside 'root'
 }
 
 priv fn TextBuf.new(h: Heap) -> TextBuf {
@@ -525,13 +521,10 @@ priv fn TextBuf.visit(mut buf: TextBuf, depth: u64, what: str) fails { EsError }
     buf.budget -= 1u64
 }
 
-// Writes the items of an array like ES Array.prototype.join. A cyclic reference
-// contributes an empty string, as in ES.
-priv fn TextBuf.join(mut buf: TextBuf, h: Heap, id: u32, sep: str) fails { EsError } {
-    let depth = buf.path.len() + 1u64
+priv fn TextBuf.join(mut buf: TextBuf, h: Heap, id: u32, sep: str, depth: u64) fails { EsError } {
     let .Some(arr) = h.arrays.get_view(id.to_u64()) else { return }
     for i in 0..arr.items.len() {
-        buf.visit(depth, "toString")?
+        buf.visit(depth, "join")?
         if i > 0u64 {
             buf.check(h, sep.len())?
             buf.out.push(sep)
@@ -543,11 +536,7 @@ priv fn TextBuf.join(mut buf: TextBuf, h: Heap, id: u32, sep: str) fails { EsErr
                 buf.out.push(s)
             }
         } else if item is .Array(sub) {
-            if sub != buf.root && !buf.path.contains(sub) {
-                buf.path.push(sub)
-                buf.join(h, sub, ",")?
-                let _ = buf.path.pop() ?? 0u32
-            }
+            buf.join(h, sub, ",", depth + 1u64)?
         } else if !(item is .Null) {
             let s = item.scalar_str(h)
             buf.check(h, s.len())?
@@ -558,8 +547,7 @@ priv fn TextBuf.join(mut buf: TextBuf, h: Heap, id: u32, sep: str) fails { EsErr
 
 pub fn Heap.join(h: Heap, id: u32, sep: str) -> str fails { EsError } {
     let buf = TextBuf.new(h)
-    buf.root = id
-    buf.join(h, id, sep)?
+    buf.join(h, id, sep, 1u64)?
     move buf.out
 }
 
@@ -571,21 +559,6 @@ pub fn Value.stringify(v: Value, h: Heap) -> str fails { EsError } {
 // Infallible rendering for hosts and messages; "..." when an array cannot be rendered.
 pub fn Value.to_str(v: Value, h: Heap) -> str {
     if v is .Array(id) { h.join(id, ",") ?? "..." } else { v.scalar_str(h) }
-}
-
-// The text of 'a' followed by the text of 'b', without an intermediate copy of 'b'.
-pub fn concat_text(a: Value, b: Value, h: Heap) -> str fails { EsError } {
-    let out = if a is .Array(id) { h.join(id, ",")? } else { a.scalar_str(h) }
-    if b is .Str(sid) {
-        if h.strings.get_view(sid.to_u64()) is .Some(s) { out.push(s) }
-    } else if b is .Num(n) {
-        push_num(mut out, n)
-    } else if b is .Array(id) {
-        out.push(h.join(id, ",")?)
-    } else {
-        out.push(b.scalar_str(h))
-    }
-    out
 }
 
 priv fn Value.scalar_str(v: Value, h: Heap) -> str {
@@ -600,7 +573,6 @@ priv fn Value.scalar_str(v: Value, h: Heap) -> str {
         .HostFn(_) => "[HostFunction]",
         .JsonGlobal => "[object JSON]",
         .ObjectGlobal => "[Function: Object]",
-        .ArrayGlobal => "[Function: Array]",
         .MathGlobal => "[object Math]",
     }
 }

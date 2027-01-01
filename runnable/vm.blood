@@ -766,47 +766,6 @@ priv fn Vm.step_array_iter(mut vm: Vm, res: Value) needs { std.sys.Clock } fails
     vm.push(final_val)
 }
 
-priv fn Vm.invoke_callback(
-    mut vm: Vm,
-    callee: Value,
-    a0: Value,
-    a1: Value,
-    argc: u64,
-) -> ExecOut needs { std.sys.Clock, Host } fails { EsError } {
-    if callee is .Closure(cid) {
-        let depth = vm.frames.len()
-        vm.push(callee)
-        vm.push(a0)
-        if argc == 2u64 { vm.push(a1) }
-        vm.push_closure_frame(cid, argc)?
-        return vm.exec_loop(depth)?
-    }
-    if argc == 2u64 {
-        return vm.invoke_value(callee, [a0, a1])?
-    }
-    vm.invoke_value(callee, [a0])?
-}
-
-priv fn parse_canonical_index(s: str) -> Option<u64> {
-    let bytes: [u8] = s
-    let n = bytes.len()
-    if n == 0u64 || n > 10u64 { return .None }
-    if n == 1u64 {
-        let b = bytes[0]
-        if b >= '0' && b <= '9' { return .Some((b - '0').to_u64()) }
-        return .None
-    }
-    if bytes[0] < '1' || bytes[0] > '9' { return .None }
-    let acc: u64 = 0
-    for i in 0..n {
-        let b = bytes[i]
-        if b < '0' || b > '9' { return .None }
-        acc = acc * 10u64 + (b - '0').to_u64()
-    }
-    if acc > 4294967294u64 { return .None }
-    .Some(acc)
-}
-
 priv fn to_array_index(v: Value, h: Heap) -> Option<u64> {
     match v {
         .Num(n) => {
@@ -815,9 +774,6 @@ priv fn to_array_index(v: Value, h: Heap) -> Option<u64> {
             } else {
                 .None
             }
-        }
-        .Str(sid) => {
-            if h.strings.get_view(sid.to_u64()) is .Some(s) { parse_canonical_index(s) } else { .None }
         }
         _ => .None,
     }
@@ -890,7 +846,8 @@ priv fn Vm.concat_top(mut vm: Vm) needs { std.sys.Clock } fails { EsError } {
         vm.charge_work(size)?
         vm.make_room(size + 24u64)
     }
-    let text = concat_text(a, b, vm.heap)?
+    let text = a.stringify(vm.heap)?
+    text.push(b.stringify(vm.heap)?)
     if text.len() > size { vm.charge_work(text.len() - size)? }
     vm.truncate_stack(vm.stack.len() - 2u64)
     vm.push(vm.heap.alloc_str(move text)?)
@@ -956,57 +913,6 @@ priv fn Vm.call_builtin(
             if method == "filter" || method == "map" || method == "flatMap" || method == "find" || method == "some" || method == "every" || method == "reduce" {
                 fail vm.rt_err("array.$method requires a function callback")
             }
-            if method == "sort" {
-                let has_cmp = argc > 0u64 && !(vm.stack[arg_start + 0] is .Null)
-                let cmp = if has_cmp { vm.stack[arg_start + 0] } else { Value.Null }
-                let n = vm.heap.arr_len(aid)
-                // Stable bottom-up merge sort over two scratch arrays that stay on
-                // the stack. The receiver is only written once sorting succeeds.
-                let src_arr = vm.heap.alloc_array(vm.heap.arrays[aid.to_u64()].items.clone())?
-                vm.push(src_arr)
-                let dst_arr = vm.heap.alloc_array(vm.heap.arrays[aid.to_u64()].items.clone())?
-                vm.push(dst_arr)
-                let src = match src_arr { .Array(id) => id, _ => 0u32 }
-                let dst = match dst_arr { .Array(id) => id, _ => 0u32 }
-                let width: u64 = 1
-                while width < n {
-                    let lo: u64 = 0
-                    while lo < n {
-                        let mid = std.num.min(lo + width, n)
-                        let hi = std.num.min(mid + width, n)
-                        let l = lo
-                        let r = mid
-                        for k in lo..hi {
-                            vm.charge_step()?
-                            let take_right = if l >= mid { true } else if r >= hi { false } else {
-                                let a = vm.heap.arr_get(src, l)
-                                let b = vm.heap.arr_get(src, r)
-                                if has_cmp {
-                                    let out = vm.invoke_callback(cmp, a, b, 2u64)?
-                                    if out.unwound { return out }
-                                    if out.val is .Num(d) { d > 0.0 } else { false }
-                                } else {
-                                    std.text.cmp(a.stringify(vm.heap)?, b.stringify(vm.heap)?) is .Greater
-                                }
-                            }
-                            if take_right {
-                                vm.heap.arr_set(dst, k, vm.heap.arr_get(src, r))?
-                                r += 1u64
-                            } else {
-                                vm.heap.arr_set(dst, k, vm.heap.arr_get(src, l))?
-                                l += 1u64
-                            }
-                        }
-                        lo = hi
-                    }
-                    let t = src
-                    src = dst
-                    dst = t
-                    width *= 2u64
-                }
-                for i in 0..n { vm.heap.arr_set(aid, i, vm.heap.arr_get(src, i))? }
-                return ExecOut { val: recv, unwound: false }
-            }
             fail vm.rt_err("unknown array method '$method'")
         }
         .Str(sid) => {
@@ -1023,7 +929,7 @@ priv fn Vm.call_builtin(
             if method == "replace" {
                 let from = if argc > 0u64 { vm.stack[arg_start + 0].stringify(vm.heap)? } else { "" }
                 let to = if argc > 1u64 { vm.stack[arg_start + 1].stringify(vm.heap)? } else { "" }
-                let pos_opt: Option<u64> = try { .Some(s.find(from)?) } catch { std.NotFound => .None }
+                let pos_opt = find_substr(s, from)
                 let out_s = if pos_opt is .Some(pos) {
                     let res = s[0u64..pos].clone()
                     res.push(to)
@@ -1065,8 +971,7 @@ priv fn Vm.call_builtin(
                     let slen = s.len()
                     let seplen = sep.len()
                     loop (pos: u64 = 0) {
-                        let tail = s[pos..slen]
-                        let found: Option<u64> = try { .Some(tail.find(sep)?) } catch { std.NotFound => .None }
+                        let found = find_substr(s[pos..slen], sep)
                         if found is .Some(off) {
                             let sv = vm.heap.alloc_str(s[pos..(pos + off)].clone())?
                             vm.heap.arr_push(out_id, sv)?
@@ -1081,7 +986,7 @@ priv fn Vm.call_builtin(
             }
             if method == "includes" {
                 let sub = if argc > 0u64 { vm.stack[arg_start + 0].stringify(vm.heap)? } else { "" }
-                return ExecOut { val: Value.Bool(s.contains(sub)), unwound: false }
+                return ExecOut { val: Value.Bool(find_substr(s, sub).is_some()), unwound: false }
             }
             if method == "startsWith" {
                 let pre = if argc > 0u64 { vm.stack[arg_start + 0].stringify(vm.heap)? } else { "" }
@@ -1127,35 +1032,7 @@ priv fn Vm.call_builtin(
                 }
                 return ExecOut { val: out_arr, unwound: false }
             }
-            if method == "values" {
-                loop (i: u64 = 0) {
-                    if i >= n { break }
-                    let v = vm.heap.objects[oid].vals[i]
-                    vm.heap.arr_push(out_id, v)?
-                    continue(i + 1u64)
-                }
-                return ExecOut { val: out_arr, unwound: false }
-            }
-            if method == "entries" {
-                loop (i: u64 = 0) {
-                    if i >= n { break }
-                    let k = vm.heap.objects[oid].keys[i].clone()
-                    let v = vm.heap.objects[oid].vals[i]
-                    let kv = vm.heap.alloc_str(move k)?
-                    let pair = vm.heap.alloc_array([kv, v])?
-                    vm.heap.arr_push(out_id, pair)?
-                    continue(i + 1u64)
-                }
-                return ExecOut { val: out_arr, unwound: false }
-            }
             fail vm.rt_err("unknown Object method '$method'")
-        }
-        .ArrayGlobal => {
-            if method == "isArray" {
-                let is_arr = argc > 0u64 && (vm.stack[arg_start + 0] is .Array(_))
-                return ExecOut { val: Value.Bool(is_arr), unwound: false }
-            }
-            fail vm.rt_err("unknown Array method '$method'")
         }
         .MathGlobal => {
             if method == "floor" || method == "ceil" || method == "round" || method == "abs" {
@@ -1294,7 +1171,6 @@ priv fn Vm.exec_loop(
             let gname = vm.read_const_str(proto_id, cid)
             if gname == "JSON" { vm.push(Value.JsonGlobal) }
             else if gname == "Object" { vm.push(Value.ObjectGlobal) }
-            else if gname == "Array" { vm.push(Value.ArrayGlobal) }
             else if gname == "Math" { vm.push(Value.MathGlobal) }
             else { fail vm.rt_err("unknown global '$gname'") }
             continue()
@@ -1852,4 +1728,25 @@ priv fn ascii_case(s: str, upper: bool) -> str {
     }
     if start < n { out.push(s[start..n]) }
     out
+}
+
+priv fn find_substr(hay: str, needle: str) -> Option<u64> {
+    let hn = hay.len()
+    let nn = needle.len()
+    if nn == 0u64 { return .Some(0u64) }
+    if nn > hn { return .None }
+    let limit = hn - nn
+    let first = needle.byte(0u64)
+    loop (i: u64 = 0) {
+        if i > limit { break .None }
+        if hay.byte(i) == first {
+            let matched = loop (j: u64 = 1) {
+                if j >= nn { break true }
+                if hay.byte(i + j) != needle.byte(j) { break false }
+                continue(j + 1u64)
+            }
+            if matched { break .Some(i) }
+        }
+        continue(i + 1u64)
+    }
 }
