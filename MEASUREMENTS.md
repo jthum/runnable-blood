@@ -410,3 +410,81 @@ The 500/5 case improved most: `--release` compile went from 347,689 ns to 16,031
 - **Unit tests:** 16/16 suites passed.
 - **Conformance:** 1 suite, 34/34 cases passed.
 - **Fuzzer:** 10,000 cases, seed 1: 9,471 compiled (94.71%), 9,087 completed (90.87%), 0 crashes, 0 slow cases.
+
+
+---
+
+## 13. Memory for 10,000 requests with 100 host bindings (`mem-10k`, engine unchanged at `2d79cd7`)
+
+External harness: `/workspace/runnable-lang02/mem10k/`. Blood 0.0.28. Memory figures were identical for stripped `--release --opt z --lto full --strip-blame` and `--release`; times differ and are labelled.
+
+The handler is a CMS/Runway-style script: `import cms;`, a helper function, a closure capturing `site`, one `cms.log` call, and a response object. It is compiled with 100 declared host binding names. The 5-binding variant references `article`, `user`, `req`, `site` and `views`. The 50-binding variant also sums `b5` through `b49`.
+
+Each VM's binding values are created once on that VM: a request object with 10 string fields, a user object, an article object, `site`, 50 numbers, 30 strings, 15 native functions, and the `cms` namespace. Each request builds a fresh `Bindings` with all 100 names plus the `cms` dependency. The heavy variant adds 400 temporary objects with ~100-byte strings.
+
+Compiled program bytes (sum of `Proto.byte_size` plus import and binding name text):
+
+| Variant | Program bytes | Heavy program bytes | Referenced bindings |
+|---|---:|---:|---:|
+| 5 used | 1,013 | 1,309 | 5 |
+| 50 used | 1,303 | 1,615 | 50 |
+
+All checked outputs matched the expected JSON (`bad=0`).
+
+RSS is `RssAnon`. VmData is reported separately. VM-accounted bytes are `vm.memory_used()`.
+
+### 13.1 GC threshold
+
+Default `max_memory_bytes` is 1,048,576. Automatic collection runs only when accounted memory is at least `cap - cap/4` = **786,432 B (768 KiB)** and at least the post-collection `gc_at`. A heavy sequential probe peaked at 779,353 B between requests and collected about every 4 requests, consistent with that threshold. The threshold is a fraction of the cap, not a fixed 768 KiB if the cap changes.
+
+### 13.2 Sequential: one VM, same Program, 10,000 `run_with` calls
+
+| Used | Sample | VM-accounted B | RssAnon KB | VmData KB | GC cycles |
+|---|---|---:|---:|---:|---:|
+| 5 | start | 3,557 | 172 | 1,824 | 0 |
+| 5 | 500 | 509,073 | 828 | 2,428 | 0 |
+| 5 | 1,000 | 231,319 | 1,268 | 3,000 | 1 |
+| 5 | 5,000 | 352,399 | 1,288 | 3,140 | 6 |
+| 5 | 10,000 | 699,495 | 1,288 | 3,140 | 12 |
+| 5 | after explicit gc | 884 | 1,288 | 3,140 | 13 |
+| 50 | 10,000 | 698,878 | 1,436 | 3,140 | 12 |
+| 50 | after explicit gc | 884 | 1,436 | 3,140 | 13 |
+
+Peak VM-accounted memory was 786,269 B (5 used) and 786,708 B (50 used). About 1,009 B of VM-accounted garbage is left per normal request. RSS reaches a steady ~1.3–1.4 MB and does not fall after GC. Time per request, opt-z: 4,898 ns (5 used) and 18,007 ns (50 used). Release: 3,512 ns and 14,024 ns.
+
+### 13.3 Concurrent: 10,000 VMs, one request each, isolated processes
+
+| Case | RssAnon KB | VmData KB | Per-VM RSS B | Per-VM VmData B | VM-accounted per VM | After explicit gc, accounted per VM | After gc, RssAnon KB |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 10,000 idle VMs | 5,968 | 16,064 | 593 | 1,458 | 0 | — | — |
+| 5 used, one request | 81,056 | 85,892 | 8,282 from process start | — | 5,582 | 884 | 84,992 |
+| 50 used, one request | 99,132 | 103,900 | 10,134 from process start | — | 5,742 | 884 | 103,068 |
+| heavy, 5 used | 3,057,088 | 3,446,956 | ~312,434 above idle baseline | — | 198,490 | 884 | 2,670,164 |
+| heavy, 50 used | 3,074,132 | 3,463,992 | ~314,179 above idle baseline | — | 198,666 | 884 | 2,687,172 |
+
+10,000 concurrent normal VMs use about 81–99 MB RSS, inside the estimated 100–150 MB. The heavy request leaves about 193 KB of VM-accounted temporary data per VM (198,490 − 5,582), more than the ~50 KB sketch, and about 3.06 GB RSS for 10,000 VMs. No automatic GC ran (`gc_total=0`) because each VM stayed far below 768 KiB. Explicit `vm.gc()` drops accounted memory to 884 B per VM, but RSS falls only partly for the heavy case and not for the normal case, because the allocator keeps freed pages.
+
+Breakdown for one VM, 5 used, after one normal request:
+
+| Stage | VM-accounted B |
+|---|---:|
+| Empty VM | 0 |
+| After creating binding values on the VM | 3,557 |
+| After one request | 5,582 |
+| After explicit gc | 884 |
+| Compiled program bytes | 1,013 |
+
+The request adds 2,025 B, which includes the program clone (about 1,013 B) plus the response object, closures and temporaries. Stacks, frames, the VM struct, spare capacity and allocator overhead are not separately visible; together they are the gap between per-VM RSS (~8.3 KB) and VM-accounted memory (5,582 B), about 2.7 KB, of which an idle VM is about 0.6 KB RSS.
+
+Host-held binding values are not GC roots. After an explicit `vm.gc()` between requests, rerunning the same VM with the same host values failed with `cannot call method 'log' on this value`. Automatic GC during a request still sees those values on the stack, so they survive collections that happen while the request runs.
+
+### 13.4 Bindings host overhead
+
+| Measurement | opt-z | release |
+|---|---:|---:|
+| Build one 100-entry `Bindings` | 775 ns | 917 ns |
+| Clone the 100 name strings | 347 ns | 520 ns |
+| VmData per kept `Bindings` (10,000 kept) | 5,416 B | 5,416 B |
+| RSS per kept `Bindings` | 5,394 B | 5,394 B |
+
+Name text is 303 B. A `LD_PRELOAD` malloc counter attributed about 7 allocation calls per `Bindings` (69,974 extra calls for 10,000 bindings). The estimate of about 4 KB plus name strings is close; measured retained allocator cost is about 5.4 KB, outside the VM cap.

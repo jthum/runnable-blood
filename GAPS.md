@@ -65,3 +65,15 @@ Assessed without implementing host extensions yet:
 - **Fuzzer coverage:** The external fuzzer generates and mutates current Runnable 02 syntax, using a corpus seeded from the conformance scripts. It retains a smaller set of malformed, rejected-syntax, resource-limit, and deep-nesting cases. See `MEASUREMENTS.md` section 10 for results.
 - **Memory cap:** The VM memory cap covers VM-accounted memory only; see [`README.md`](README.md#memory-cap) for allocations outside it.
 - **Binary size:** The plain host incremental footprint remains **221,184 B (216 KiB)** (+0 B vs `pre-host-baseline`) relative to `min_host_without` (59,568 B); a host exercising `compile_with`, `Bindings`, `Vm.namespace`, `Vm.host_fn`, and `Vm.run_with` (`min_host_with_bindings`) is **233,472 B (228 KiB)** (+12 KiB). Historical/alternative `host-plain` figures remain in [`MEASUREMENTS.md`](MEASUREMENTS.md).
+
+
+## 6. Memory notes from the 10,000-request measurement
+
+Measured on `2d79cd7` with the external harness `/workspace/runnable-lang02/mem10k/`. Details are in `MEASUREMENTS.md` section 13.
+
+- One VM reused for 10,000 requests stays bounded: VM-accounted memory sawtooths up to about 768 KiB and RSS settles around 1.3–1.4 MB.
+- 10,000 concurrent VMs after one normal request use about 81 MB RSS (5 of 100 bindings used) to 99 MB RSS (50 used). VM-accounted memory is about 5.6–5.7 KB per VM.
+- If each concurrent VM builds about 193 KB of temporary data and is not collected, 10,000 VMs reach about 3.06 GB RSS. Explicit GC reduces accounted memory to 884 B per VM, but RSS stays high until the VMs are dropped.
+- Each fresh 100-entry `Bindings` costs about 5.4 KB of host allocator memory and about 0.8 µs to build, outside the VM cap.
+- Host-held binding values are not GC roots. An explicit `vm.gc()` between requests can collect them, after which reuse fails. Retain them, or recreate them, if the host collects between requests.
+- Each VM clones the compiled program on first `run_with`. For this handler the clone is about 1 KB accounted per VM.
