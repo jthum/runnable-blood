@@ -1,0 +1,68 @@
+namespace native_resources
+
+// Host-owned invocation guard: tracks every native resource handle created
+// before or during a script run, enforces host-side count & byte limits,
+// rolls back newly minted VM slots on failed registration, and revokes every
+// tracked resource on exit.
+// Every registered capability, including separately registered child views such as
+// response.headers, is revoked together. Exceeding a guard limit is an application-level
+// quota: it raises a recoverable AppFail that scripts can handle with else, unlike
+// terminal VM sandbox limits.
+pub struct ResourceGuard {
+    owned: Vec<runnable.HostValue> = [],
+    handles: Vec<runnable.Handle> = [],
+    max_resources: u64 = 16,
+    max_bytes: u64 = 1048576,
+    used_bytes: u64 = 0,
+}
+
+pub fn ResourceGuard.new(max_resources: u64, max_bytes: u64) -> ResourceGuard {
+    ResourceGuard { max_resources: max_resources, max_bytes: max_bytes }
+}
+
+// Allocate a VM native handle and register it in the guard with rollback on
+// failure (limit exceeded).
+pub fn ResourceGuard.register(
+    mut g: ResourceGuard,
+    mut vm: runnable.Vm,
+    kind: u16,
+    id: u64,
+    host_bytes: u64,
+) -> runnable.HostValue fails { runnable.EsError } {
+    // Check host-side resource & byte caps before exposing the handle.
+    let v = vm.native_val(kind, id)?
+    // Saturating add: quota arithmetic can never overflow and trap, however large host_bytes is.
+    let next_bytes = g.used_bytes.saturating_add(host_bytes)
+    if g.owned.len() >= g.max_resources || next_bytes > g.max_bytes {
+        // Roll back the VM native slot immediately so failed registration leaks nothing.
+        let _ = try vm.native_revoke(v)
+        fail runnable.EsError.AppFail { msg: "host resource limit exceeded" }
+    }
+    g.used_bytes = next_bytes
+    g.owned.push(v)
+    v
+}
+
+pub fn ResourceGuard.track_handle(mut g: ResourceGuard, h: runnable.Handle) {
+    g.handles.push(h)
+}
+
+pub fn ResourceGuard.live_count(g: ResourceGuard) -> u64 {
+    g.owned.len()
+}
+
+pub fn ResourceGuard.revoke_all(mut g: ResourceGuard, mut vm: runnable.Vm) {
+    let i = 0u64
+    while i < g.owned.len() {
+        let _ = try vm.native_revoke(g.owned[i])
+        i += 1u64
+    }
+    let j = 0u64
+    while j < g.handles.len() {
+        let _ = try vm.release(g.handles[j])
+        j += 1u64
+    }
+    g.owned.clear()
+    g.handles.clear()
+    g.used_bytes = 0u64
+}

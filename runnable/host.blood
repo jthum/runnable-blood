@@ -1,6 +1,6 @@
 namespace runnable
 
-// Minimal host interface while Section 15 (Host & Module model) remains open.
+// Host capability interface for mounted functions and opaque native resources.
 
 /// One call from a script into a mounted capability function.
 pub struct HostCall {
@@ -9,10 +9,39 @@ pub struct HostCall {
     pub args: Vec<HostValue>,
 }
 
-/// What a VM asks of its embedder. Provide a layer around code that runs scripts.
-pub service Host default Host.Strict {
-    fn call(_call: HostCall, mut _vm: Vm) -> HostValue fails { EsError } { HostValue.null() }
+/// Host-assigned identity for an opaque native resource.
+/// `kind` identifies the resource type; `id` identifies host-owned backing storage.
+@derive(Copy, std.Eq)
+pub struct NativeRef {
+    pub kind: u16,
+    pub id: u64,
 }
 
-/// Default host: mounted functions return null unless overridden by a host layer.
+/// One method call from a script on an opaque native resource.
+/// `recv` is the validated receiver value; a mutating/builder method can return `call.recv`
+/// directly for zero-allocation chaining.
+pub struct NativeCall {
+    pub recv: HostValue,
+    pub resource: NativeRef,
+    pub name: str,
+    pub args: Vec<HostValue>,
+}
+
+/// What a VM asks of its embedder. Provide a layer around code that runs scripts.
+/// Default implementations keep existing hosts source-compatible and fail with clear errors
+/// for unsupported native operations.
+pub service Host default Host.Strict {
+    fn call(_call: HostCall, mut _vm: Vm) -> HostValue fails { EsError } { HostValue.null() }
+    fn native_get(_resource: NativeRef, key: str, mut _vm: Vm) -> HostValue fails { EsError } {
+        fail EsError.Runtime { msg: "native resource does not support reading property '$key'", line: 0u32, func: "<native>", trace: [] }
+    }
+    fn native_set(_resource: NativeRef, key: str, _val: HostValue, mut _vm: Vm) fails { EsError } {
+        fail EsError.Runtime { msg: "native resource does not support writing property '$key'", line: 0u32, func: "<native>", trace: [] }
+    }
+    fn native_call(call: NativeCall, mut _vm: Vm) -> HostValue fails { EsError } {
+        fail EsError.Runtime { msg: "unknown native method '${call.name}'", line: 0u32, func: "<native>", trace: [] }
+    }
+}
+
+/// Default host: mounted functions return null and native operations fail cleanly.
 pub layer Host.Strict: Host {}

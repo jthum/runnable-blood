@@ -649,3 +649,36 @@ The machine was noisy (individual runs varied by up to 2x), so medians of raw sa
 - **Conformance:** **1 suite, 34/34 cases** passed.
 - **Fuzzer (normal):** **20,000/20,000 cases** (seed 1: 18,979 compiled, 18,232 completed, 0 slow).
 - **Fuzzer (`--gc-stress`):** **20,000/20,000 cases** (seed 1: 18,979 compiled, 18,232 completed, 0 slow).
+
+
+---
+
+## 8. Native Resources Benchmark & Size Delta (`native-resources` vs `30cf637`, Blood `0.0.30`)
+
+All size builds use identical flags (`--release --opt z --lto full --strip-blame`, stripped) on Blood `0.0.30` (`#b47e811c`). Incremental sizes are relative to `min_host_without` (`71,936 B`). Benchmarks run under `--release` outside the shipped binary (7 timed runs after 1 warmup).
+
+### Binary size & layout
+
+| Target | Stripped (before `30cf637`) | Stripped (after) | Stripped delta | Incremental vs `min_host_without` | `.text` (before) | `.text` (after) | `.text` delta |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `host_plain` | 272,640 B | **276,736 B** | **+4,096 B (+4.0 KiB)** | 204,800 B (200.0 KiB) | 258,844 B | **263,908 B** | **+5,064 B** |
+| `host_bind` | 284,928 B | **289,024 B** | **+4,096 B (+4.0 KiB)** | 217,088 B (212.0 KiB) | 272,796 B | **277,276 B** | **+4,480 B** |
+| `host_native` | — | **313,600 B** | **+24,576 B vs `host_bind`** | 241,664 B (236.0 KiB) | — | **298,548 B** | **+21,272 B vs `host_bind`** |
+
+- `Value`: **16 B** (unchanged) · `HostValue`: **24 B** (unchanged) · `NativeSlot`: **16 B** + 4 B `u32` generation (`NATIVE_SLOT_COST = 24 B` VM-accounted heap; **40 B** with active scope root entry vs **390 B** for a 3-method ordinary namespace object).
+
+### Runtime & fair 3-way chaining comparison (7 runs, min / median / max)
+
+| Workload | Before `30cf637` (min / med / max) | After `native-resources` (min / med / max) | Notes |
+|---|---:|---:|---|
+| `prop_rw_50k` (ordinary objects) | 10.82 / **11.43** / 11.76 ms | 10.88 / **11.02** / 11.24 ms | **0% overhead** (-3.6% within noise) |
+| `collections_2k` (array map/filter) | 1.69 / **1.77** / 2.53 ms | 1.67 / **1.79** / 2.21 ms | **~0% overhead** (+1.3% within noise) |
+| `host_call_10k` (`Host.call`) | 1.68 / **1.70** / 2.18 ms | 1.67 / **1.68** / 1.69 ms | **0% overhead** (-1.4% within noise) |
+| `native_get_10k` | — | 1.50 / **1.51** / 1.52 ms | ~151 ns/op |
+| `native_set_10k` | — | 1.42 / **1.42** / 1.43 ms | ~142 ns/op |
+| `native_call_10k` | — | 1.88 / **1.88** / 2.02 ms | ~188 ns/op |
+| `chain_native_5k` (`call.recv`) | — | 1.77 / **1.80** / 1.92 ms | **1.44× faster** than cached object; setup 40 B; 0 extra chain allocs; 0 GC |
+| `chain_obj_cached_5k` (cached object) | 2.48 / **2.66** / 3.26 ms | 2.55 / **2.59** / 3.37 ms | setup 390 B; 0 extra chain allocs; 0 GC |
+| `chain_obj_alloc_5k` (rebuilt object) | 4.60 / **6.59** / 9.12 ms | 4.40 / **4.50** / 8.66 ms | **2.50× slower** than native; +6.74 MB extra VM allocs; 1 GC cycle |
+
+All three chaining benchmarks assert identical final host state (`status == 201`, `headers == 5000`, `body_len == 2`). Both `chain_native_5k` and `chain_obj_cached_5k` incur the exact same `2,765,600 B` VM string-literal allocation across 35,000 chains and **0 B** of chaining-wrapper allocation.

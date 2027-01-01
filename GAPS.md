@@ -72,3 +72,14 @@ Assessed without implementing host extensions yet:
 - **Host-value rooting & deterministic cross-VM protection (resolved):** Mandatory `linear struct Scope` (`Vm.enter_scope` / `Vm.exit_scope`; wrong-owner/out-of-order closure poisons the VM, clears its scopes, and makes later public calls fail instead of trapping) plus automatic internal scopes in `namespace`, `run_with`, `eval_with`, and `Host.call` close all six collection windows and independently root values extracted via `obj_get`/`get`. Host-facing 24-byte `HostValue` carries deterministic 64-bit VM ownership while internal `Value` stays 16 B with 0% hot-path overhead; slots reaching `MAX_LIVE_GEN` (`0xFFFFFFFD`) are permanently retired instead of overflowing/trapping.
 - **Collection strategy for warm VM reuse:** Host-controlled `vm.gc_if_grown(65536)` collects conditionally once 64 KiB of new garbage accumulates above the surviving live working set (`live_after_gc`), keeping 500 warm VMs at 61 MiB RSS (10× below threshold-only 609 MiB) with 100% allocator RSS reuse and without penalizing tiny scripts.
 - **Immutable compiled-program sharing (deferred):** Each VM currently clones compiled bytecode/constants (~5.1 KiB RSS/VM at 1 KiB, ~31 KiB at 10 KiB, ~133 KiB at 50 KiB). Sharing via Blood's `std.sync.Shared<Program>` is feasible but would make `Vm` linear and complicate `exec_loop` proto dispatch; deferred until multi-VM scale (>100 VMs × >10 KiB programs) justifies it.
+
+
+## 7. Native Resources — Deferred & Unresolved Limitations (`native-resources`)
+
+- **Deferred to later milestones:**
+  - Script callbacks invoked from inside native methods (e.g. `stream.onChunk(fn(c) { ... })`; `in_host` non-reentry guard currently rejects re-entry).
+  - Suspension / async native calls.
+  - Native iteration (`for (x in res)` / `for (k, v in res)` currently fail cleanly on native values).
+- **Host-backed memory outside VM cap:** `Limits.max_memory_bytes` accounts for the VM-side native slot (`NATIVE_SLOT_COST = 24 B`), not host-allocated buffers (e.g. decoded image pixels). Hosts enforce their own resource count and byte limits (demonstrated in `examples/native_resources/guard.blood`).
+- **No GC finalizers:** Sweeping an unreachable native slot frees only the VM slot and does not call back into the host. Hosts must revoke and free request-scoped resources explicitly (e.g. via `defer` / invocation cleanup guard).
+- **No bound method extraction:** `let f = res.method` calls `native_get("method")`, which hosts should reject; scripts wrap in a function when passing a native method as a callback.

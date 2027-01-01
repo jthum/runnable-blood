@@ -153,17 +153,44 @@ Close nested scopes in LIFO order (the reverse order `defer` gives automatically
 - Execution stacks: `stack`, `frames`, `recover_handlers`, and `iters`.
 - Vec spare capacity.
 
+### Native resources
+
+Hosts can expose live, host-owned resources (images, HTTP request/response objects, live header views, etc.) without copying them into VM objects or teaching the VM about host types:
+
+- **Mint & inspect:** `vm.native_val(kind: u16, id: u64)` allocates a generation-tracked native slot (requires an active `Scope`). `vm.native_info(v)` returns `Option<NativeRef>` (`NativeRef { kind: u16, id: u64 }`) after validating VM ownership and liveness.
+- **Revoke deterministically:** `vm.native_revoke(v)` is idempotent, returns `true` if a live slot was revoked (and `false` if already revoked/collected/reused), bumps or retires the slot generation, and wins over retained `Handle`s, closures, aliases, and nested views.
+- **Host callbacks:** `service Host` adds three default-failing methods (`native_get`, `native_set`, `native_call`) so existing hosts that don't use native resources need no changes. `NativeCall` carries `{ recv, resource, name, args }` so chainable methods can return `call.recv` with zero VM allocations.
+- **Examples:**
+  - `examples/native_minimal/` — minimal single-match host with `images.open("cover")`, `image.quality = 85`, `image.resize(1200, 800)` returning `call.recv`, and `defer` revocation.
+  - `examples/native_resources/` — multi-module host routing by kind constants (`images.blood`, `http.blood`, `guard.blood`), live nested `response.headers` view, host-owned `ResourceGuard` tracking resources created before and inside host calls with rollback on failed registration.
+- **Retained handles:** `vm.get(h)` fails once the resource behind `h` has been revoked, while `vm.release(h)` still succeeds. Retaining a resource keeps its slot reachable; it never extends the resource's validity or authority, and a stale handle can never reach a replacement that reuses the slot.
+- **Nested views are separate capabilities:** a child view such as `response.headers` is its own registered native slot. Revoking the parent does **not** invalidate separately registered child slots, so a script that kept `response.headers` can still use it after the host revokes `response`. The host must revoke each child itself (or invalidate it on the host side, e.g. by checking the parent's state in the child's operations). `examples/native_resources` registers the headers view in the same `ResourceGuard` as `request` and `response`, so invocation cleanup revokes all of them. Caching the child through a retained `Handle` is fine, because `get` fails once that child is revoked.
+- **Native values passed to the host:** the VM rejects a revoked native value before dispatch when it is a direct argument to a host function or native method, or the value assigned by a native property/index write. The run ends with the terminal error `stale native resource`, and the host is not called. Hosts therefore receive only live native values in those positions and do not need to re-check them. A native value nested inside an array or object argument is not inspected; a host that pulls natives out of containers should validate them with `vm.native_info(v)`. A revoked native returned by the host is rejected as stale.
+- **Method extraction:** there is no bound-method value. Reading a known method name as a property calls `native_get`, and the host decides whether that name is a method; both examples reject `image.resize` with `cannot extract native method 'resize'; wrap it in fn(...) => ...`.
+- **Quotas:** host resource quotas (count and bytes in `ResourceGuard`) are application-level and raise recoverable `AppFail`, which a script can handle with `else`. VM sandbox limits (steps, memory, deadline, call depth) are terminal and cannot be caught. Quota byte arithmetic uses saturating addition, so it cannot overflow.
+
 ### Binary size
 
-Under Blood `0.0.30` (`--release --opt z --lto full --strip-blame`, stripped), the plain host with Runnable (`min_host_with_final`) is **272,640 B** (**200,704 B / 196 KiB** incremental over `min_host_without` 71,936 B). A host exercising `compile_with`, `Bindings`, `Vm.namespace`, `Vm.host_fn`, `Scope`, and `Vm.run_with` (`min_host_with_bindings`) is **284,928 B** (**212,992 B / 208 KiB** incremental over `min_host_without`). Historical `0.0.28` and `host-plain` measurements are retained in [`MEASUREMENTS.md`](MEASUREMENTS.md).
+Under Blood `0.0.30` (`--release --opt z --lto full --strip-blame`, stripped), incremental over `min_host_without` (71,936 B):
+
+- Plain host (`host_plain`): **276,736 B** (**204,800 B / 200.0 KiB** incremental; `+4,096 B` stripped / `+5,064 B` `.text` vs `30cf637`).
+- Bindings host (`host_bind`): **289,024 B** (**217,088 B / 212.0 KiB** incremental; `+4,096 B` stripped / `+4,480 B` `.text` vs `30cf637`).
+- Native resource host (`host_native`): **313,600 B** (**241,664 B / 236.0 KiB** incremental; `+24,576 B` stripped / `+21,272 B` `.text` vs `host_bind`).
+
+Full breakdowns and historical `0.0.28` figures are in [`MEASUREMENTS.md`](MEASUREMENTS.md).
 
 ## Building & running
 
 Requires **Blood `0.0.30`**. Run each command from the repository root.
 
 ```bash
-# Unit tests (21 suites)
+# Unit tests (24 runnable suites; 30 workspace suites including examples)
+blood test
 (cd runnable && blood test)
+
+# Native resource examples
+(cd examples/native_minimal && blood run)
+(cd examples/native_resources && blood run)
 
 # Conformance suite (34 .rn cases)
 (cd conformance_runner && blood build --release)

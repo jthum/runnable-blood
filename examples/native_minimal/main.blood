@@ -1,0 +1,196 @@
+namespace native_minimal
+
+priv const KIND_IMAGE: u16 = 1
+
+priv fn whole_in_range(n: f64, lo: f64, hi: f64) -> bool {
+    std.f64.is_finite(n) && n == std.f64.trunc(n) && n >= lo && n <= hi
+}
+
+priv struct Image {
+    width: u64,
+    height: u64,
+    quality: u64,
+}
+
+priv struct State {
+    images: Vec<Image> = [],
+    owned: Vec<runnable.HostValue> = [],
+}
+
+priv layer MinimalHost(st: Shared<Mutex<State>>): runnable.Host {
+    fn call(call: runnable.HostCall, mut vm: runnable.Vm) -> runnable.HostValue fails { runnable.EsError } {
+        if call.module == "images" && call.name == "open" {
+            if call.args.len() != 1u64 {
+                fail runnable.EsError.AppFail { msg: "images.open(name) requires 1 argument" }
+            }
+            let name = vm.as_str(call.args[0])?
+            let img = if name == "cover" {
+                Image { width: 2400u64, height: 1600u64, quality: 75u64 }
+            } else {
+                fail runnable.EsError.AppFail { msg: "image not found: $name" }
+            }
+            let id = st.with_mutex { s =>
+                let idx = s.images.len()
+                s.images.push(img)
+                idx
+            }
+            let v = vm.native_val(KIND_IMAGE, id)?
+            st.with_mutex { s => s.owned.push(v) }
+            return v
+        }
+        fail runnable.EsError.Runtime { msg: "unknown host call ${call.module}.${call.name}", line: 0u32, func: "<host>", trace: [] }
+    }
+
+    fn native_get(resource: runnable.NativeRef, key: str, mut _vm: runnable.Vm) -> runnable.HostValue fails { runnable.EsError } {
+        if resource.kind != KIND_IMAGE {
+            fail runnable.EsError.Runtime { msg: "unknown native resource kind", line: 0u32, func: "<native>", trace: [] }
+        }
+        let img = st.with_mutex { s => s.images[resource.id] }
+        match key {
+            "width" => runnable.HostValue.num(img.width.to_f64()),
+            "height" => runnable.HostValue.num(img.height.to_f64()),
+            "quality" => runnable.HostValue.num(img.quality.to_f64()),
+            // Known methods are detected here, in the host: reading one as a property
+            // is not method extraction, so say so instead of "unknown property".
+            "resize" => fail runnable.EsError.Runtime { msg: "cannot extract native method '$key'; wrap it in fn(...) => ...", line: 0u32, func: "<native>", trace: [] },
+            _ => fail runnable.EsError.Runtime { msg: "unknown image property '$key'", line: 0u32, func: "<native>", trace: [] },
+        }
+    }
+
+    fn native_set(resource: runnable.NativeRef, key: str, val: runnable.HostValue, mut _vm: runnable.Vm) fails { runnable.EsError } {
+        if resource.kind != KIND_IMAGE {
+            fail runnable.EsError.Runtime { msg: "unknown native resource kind", line: 0u32, func: "<native>", trace: [] }
+        }
+        if key == "quality" {
+            if val.as_num() is .Some(n) {
+                if !whole_in_range(n, 1.0, 100.0) {
+                    fail runnable.EsError.AppFail { msg: "quality must be a whole number between 1 and 100" }
+                }
+                st.with_mutex { s => s.images[resource.id].quality = n.to_u64() }
+                return
+            }
+            fail runnable.EsError.AppFail { msg: "quality must be a number" }
+        }
+        fail runnable.EsError.Runtime { msg: "image property '$key' is read-only", line: 0u32, func: "<native>", trace: [] }
+    }
+
+    fn native_call(call: runnable.NativeCall, mut _vm: runnable.Vm) -> runnable.HostValue fails { runnable.EsError } {
+        if call.resource.kind != KIND_IMAGE {
+            fail runnable.EsError.Runtime { msg: "unknown native resource kind", line: 0u32, func: "<native>", trace: [] }
+        }
+        if call.name == "resize" {
+            if call.args.len() < 2u64 {
+                fail runnable.EsError.AppFail { msg: "resize(width, height) requires 2 arguments" }
+            }
+            let (Some(w), Some(h)) = (call.args[0].as_num(), call.args[1].as_num()) else {
+                fail runnable.EsError.AppFail { msg: "resize dimensions must be numbers" }
+            }
+            // Whole, finite, positive pixel counts only; fractions are not truncated silently.
+            if !whole_in_range(w, 1.0, 1000000.0) || !whole_in_range(h, 1.0, 1000000.0) {
+                fail runnable.EsError.AppFail { msg: "resize dimensions must be whole numbers from 1 to 1000000" }
+            }
+            st.with_mutex { s =>
+                s.images[call.resource.id].width = w.to_u64()
+                s.images[call.resource.id].height = h.to_u64()
+            }
+            return call.recv
+        }
+        fail runnable.EsError.Runtime { msg: "unknown image method '${call.name}'", line: 0u32, func: "<native>", trace: [] }
+    }
+}
+
+priv fn image_script() -> str {
+    r#"
+        import images;
+
+        let image = images.open("cover");
+        image.quality = 85;
+        let scaled = image.resize(1200, 800);
+
+        return {
+            same: scaled == image,
+            width: image.width,
+            quality: image["quality"]
+        };
+    "#
+}
+
+priv fn run_example() -> str needs { std.sys.Clock } fails { runnable.EsError } {
+    let st = Shared.new_mutex(State {})
+    defer st.release_mutex()
+    provide { MinimalHost(st) } {
+        let vm = runnable.Vm.new(runnable.Limits.default())
+        let scope = vm.enter_scope()
+        defer vm.exit_scope(move scope)
+        defer {
+            let owned = st.with_mutex { s =>
+                let out = s.owned.clone()
+                s.owned.clear()
+                s.images.clear()
+                out
+            }
+            let i = 0u64
+            while i < owned.len() {
+                let _ = try vm.native_revoke(owned[i])
+                i += 1u64
+            }
+        }
+        let b = runnable.Bindings.new()
+        b.provide("images", vm.namespace("images", ["open"])?)
+        let result = vm.eval_with(image_script(), b)?
+        vm.to_json(result)?
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Clock } {
+    match try run_example() {
+        .Ok(json) => {
+            let _ = try std.sys.Stdio.write_out("$json\n")
+            0u8
+        }
+        .Err(e) => {
+            std.sys.Stdio.eprintln("error: ${e.message()}")
+            1u8
+        }
+    }
+}
+
+test "minimal single-match native resource host" {
+    provide { std.sys.Clock.Fixed } {
+        let json = run_example()?
+        assert json == r#"{"same":true,"width":1200,"quality":85}"#
+    }
+}
+
+test "minimal host: argument checks, numeric validation, method extraction diagnostic" {
+    provide { std.sys.Clock.Fixed } {
+        let st = Shared.new_mutex(State {})
+        defer st.release_mutex()
+        provide { MinimalHost(st) } {
+            let vm = runnable.Vm.new(runnable.Limits.default())
+            let scope = vm.enter_scope()
+            defer vm.exit_scope(move scope)
+            let b = runnable.Bindings.new()
+            b.provide("images", vm.namespace("images", ["open"])?)
+
+            // Missing argument is a recoverable error, not an out-of-bounds trap.
+            assert vm.to_str(vm.eval_with(r#"import images; images.open() else "no-arg";"#, b)?) == "no-arg"
+            assert vm.to_str(vm.eval_with(r#"import images; images.open("cover", 1) else "extra";"#, b)?) == "extra"
+
+            let img = vm.eval_with(r#"import images; images.open("cover");"#, b)?
+            b.inject("image", img)
+            // Reading a known method as a property gives the extraction diagnostic.
+            assert (match try vm.eval_with("let f = image.resize; f;", b) { .Err(e) => e.message(), .Ok(_) => "" }).contains("cannot extract native method 'resize'")
+            assert (match try vm.eval_with(r#"image["resize"];"#, b) { .Err(e) => e.message(), .Ok(_) => "" }).contains("cannot extract native method 'resize'")
+            assert vm.to_str(vm.eval_with("let f = fn(w, h) => image.resize(w, h); f(10, 20) == image && image.width == 10;", b)?) == "true"
+
+            // Numeric inputs must be finite, whole and in range before integer conversion.
+            assert vm.to_str(vm.eval_with(r#"image.resize(10.5, 20) else "frac";"#, b)?) == "frac"
+            assert vm.to_str(vm.eval_with(r#"(image.quality = 50.5) else "fracq";"#, b)?) == "fracq"
+            assert vm.to_str(vm.eval_with(r#"image.resize(0.0 / 0.0, 20) else "nan";"#, b)?) == "nan"
+            assert vm.to_str(vm.eval_with(r#"image.resize(1.0 / 0.0, 20) else "inf";"#, b)?) == "inf"
+            assert vm.to_str(vm.eval_with(r#"image.resize(1.0e30, 20) else "huge";"#, b)?) == "huge"
+            assert vm.to_str(vm.eval_with("image.width;", b)?) == "10"
+        }
+    }
+}

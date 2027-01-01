@@ -1588,3 +1588,734 @@ test "scope hardening: misuse poisons the VM without trapping, execution require
         }
     }
 }
+
+// ==================== NATIVE RESOURCE TESTS ====================
+
+priv const NAT_IMAGE: u16 = 1u16
+priv const NAT_REQ: u16 = 2u16
+priv const NAT_RES: u16 = 3u16
+priv const NAT_HEADERS: u16 = 4u16
+priv const NAT_READONLY: u16 = 5u16
+
+priv struct NatImg {
+    width: u64,
+    height: u64,
+    quality: u64,
+    alive: bool = true,
+}
+
+priv struct NatTestState {
+    imgs: Vec<NatImg>,
+    headers: Vec<(str, str)>,
+    req_id: str = "req-42",
+    res_status: u64 = 200,
+    headers_handle: Option<Handle> = .None,
+    host_ops_on_replacement: u64 = 0,
+    replacement_id: u64 = 999999,
+    key_evals: u64 = 0,
+    close_target: Option<HostValue> = .None,
+    try_reenter: bool = false,
+}
+
+priv layer NatTestHost(st: Shared<Mutex<NatTestState>>): Host {
+    fn call(call: HostCall, mut vm: Vm) -> HostValue fails { EsError } {
+        if call.module == "images" && call.name == "open" {
+            let id = st.with_mutex { s =>
+                let idx = s.imgs.len()
+                s.imgs.push(NatImg { width: 800u64, height: 600u64, quality: 75u64 })
+                idx
+            }
+            return vm.native_val(NAT_IMAGE, id)?
+        }
+        if call.module == "test" && call.name == "close_target" {
+            let tgt = st.with_mutex { s => s.close_target }
+            if tgt is .Some(v) {
+                let _ = vm.native_revoke(v)?
+            }
+            if call.args.len() > 0u64 { return call.args[0] }
+            return HostValue.num(50.0)
+        }
+        if call.module == "test" && call.name == "close_arg" {
+            // Revokes its own (live) argument.
+            if call.args.len() > 0u64 {
+                let _ = vm.native_revoke(call.args[0])?
+            }
+            return HostValue.null()
+        }
+        if call.module == "test" && call.name == "key_once" {
+            st.with_mutex { s => s.key_evals += 1u64 }
+            return vm.str_val("quality")?
+        }
+        if call.module == "test" && call.name == "check_arg" {
+            if call.args.len() > 0u64 {
+                let _ = vm.native_info(call.args[0])?
+            }
+            return HostValue.bool(true)
+        }
+        HostValue.null()
+    }
+
+    fn native_get(resource: NativeRef, key: str, mut vm: Vm) -> HostValue fails { EsError } {
+        if (st.with_mutex { s => s.try_reenter }) {
+            provide { std.sys.Clock.Fixed, Host.Strict } {
+                let _ = vm.eval("1;")?
+            }
+        }
+        if resource.id == (st.with_mutex { s => s.replacement_id }) {
+            st.with_mutex { s => s.host_ops_on_replacement += 1u64 }
+        }
+        if resource.kind == NAT_IMAGE {
+            let img = st.with_mutex { s => s.imgs[resource.id] }
+            return match key {
+                "width" => HostValue.num(img.width.to_f64()),
+                "height" => HostValue.num(img.height.to_f64()),
+                "quality" => HostValue.num(img.quality.to_f64()),
+                "resize" | "slice" => fail EsError.Runtime { msg: "cannot extract native method '$key'; wrap it in fn(...) => ...", line: 0u32, func: "<native>", trace: [] },
+                "fail_app" => fail EsError.AppFail { msg: "recoverable-get" },
+                _ => fail EsError.Runtime { msg: "unknown image property '$key'", line: 0u32, func: "<native>", trace: [] },
+            }
+        }
+        if resource.kind == NAT_REQ {
+            if key == "id" {
+                let rid = st.with_mutex { s => s.req_id.clone() }
+                return vm.str_val(move rid)?
+            }
+            fail EsError.Runtime { msg: "unknown request property '$key'", line: 0u32, func: "<native>", trace: [] }
+        }
+        if resource.kind == NAT_RES {
+            if key == "status" {
+                return HostValue.num(st.with_mutex { s => s.res_status.to_f64() })
+            }
+            if key == "headers" {
+                let cached = st.with_mutex { s => s.headers_handle }
+                if cached is .Some(h) { return vm.get(h)? }
+                let hv = vm.native_val(NAT_HEADERS, resource.id)?
+                let h = vm.retain(hv)?
+                st.with_mutex { s => s.headers_handle = .Some(h) }
+                return hv
+            }
+            fail EsError.Runtime { msg: "unknown response property '$key'", line: 0u32, func: "<native>", trace: [] }
+        }
+        if resource.kind == NAT_HEADERS {
+            let found = st.with_mutex { s =>
+                let res: Option<str> = .None
+                for i in 0..s.headers.len() {
+                    if s.headers[i].0 == key { res = .Some(s.headers[i].1.clone()) }
+                }
+                res
+            }
+            return match found {
+                .Some(v) => vm.str_val(move v)?,
+                .None => HostValue.null(),
+            }
+        }
+        if resource.kind == NAT_READONLY {
+            if key == "tag" { return vm.str_val("ro")? }
+            fail EsError.Runtime { msg: "unknown readonly property '$key'", line: 0u32, func: "<native>", trace: [] }
+        }
+        fail EsError.Runtime { msg: "unknown native kind", line: 0u32, func: "<native>", trace: [] }
+    }
+
+    fn native_set(resource: NativeRef, key: str, val: HostValue, mut vm: Vm) fails { EsError } {
+        if (st.with_mutex { s => s.try_reenter }) {
+            provide { std.sys.Clock.Fixed, Host.Strict } {
+                let _ = vm.eval("1;")?
+            }
+        }
+        if resource.id == (st.with_mutex { s => s.replacement_id }) {
+            st.with_mutex { s => s.host_ops_on_replacement += 1u64 }
+        }
+        if resource.kind == NAT_IMAGE {
+            if key == "quality" {
+                if val.as_num() is .Some(n) {
+                    if n < 1.0 || n > 100.0 {
+                        fail EsError.AppFail { msg: "quality must be 1..100" }
+                    }
+                    st.with_mutex { s => s.imgs[resource.id].quality = n.to_u64() }
+                    return
+                }
+                fail EsError.AppFail { msg: "quality must be a number" }
+            }
+            fail EsError.Runtime { msg: "image property '$key' is read-only", line: 0u32, func: "<native>", trace: [] }
+        }
+        if resource.kind == NAT_RES {
+            if key == "status" {
+                if val.as_num() is .Some(n) {
+                    st.with_mutex { s => s.res_status = n.to_u64() }
+                    return
+                }
+                fail EsError.AppFail { msg: "status must be a number" }
+            }
+            fail EsError.Runtime { msg: "response property '$key' is read-only", line: 0u32, func: "<native>", trace: [] }
+        }
+        if resource.kind == NAT_HEADERS {
+            let vstr = vm.as_str(val)?
+            st.with_mutex { s =>
+                let updated = false
+                for i in 0..s.headers.len() {
+                    if s.headers[i].0 == key {
+                        s.headers[i].1 = vstr.clone()
+                        updated = true
+                    }
+                }
+                if !updated { s.headers.push((key.clone(), move vstr)) }
+            }
+            return
+        }
+        fail EsError.Runtime { msg: "native resource does not support writing property '$key'", line: 0u32, func: "<native>", trace: [] }
+    }
+
+    fn native_call(call: NativeCall, mut vm: Vm) -> HostValue fails { EsError } {
+        if (st.with_mutex { s => s.try_reenter }) {
+            provide { std.sys.Clock.Fixed, Host.Strict } {
+                let _ = vm.eval("1;")?
+            }
+        }
+        if call.resource.id == (st.with_mutex { s => s.replacement_id }) {
+            st.with_mutex { s => s.host_ops_on_replacement += 1u64 }
+        }
+        if call.resource.kind == NAT_IMAGE {
+            if call.name == "resize" {
+                if call.args.len() < 2u64 { fail EsError.AppFail { msg: "resize expects (w, h)" } }
+                let w = match call.args[0].as_num() { .Some(n) => n.to_u64(), .None => fail EsError.AppFail { msg: "w must be number" } }
+                let h = match call.args[1].as_num() { .Some(n) => n.to_u64(), .None => fail EsError.AppFail { msg: "h must be number" } }
+                st.with_mutex { s =>
+                    s.imgs[call.resource.id].width = w
+                    s.imgs[call.resource.id].height = h
+                }
+                return call.recv
+            }
+            // Built-in name collision tests: slice, push, filter, trim
+            if call.name == "slice" || call.name == "push" || call.name == "filter" || call.name == "trim" {
+                return vm.str_val("native:${call.name}:${call.args.len()}")?
+            }
+            if call.name == "fail_app" {
+                fail EsError.AppFail { msg: "recoverable-call" }
+            }
+            if call.name == "check_other" {
+                if call.args.len() > 0u64 {
+                    let _ = vm.native_info(call.args[0])?
+                }
+                return HostValue.bool(true)
+            }
+            fail EsError.Runtime { msg: "unknown image method '${call.name}'", line: 0u32, func: "<native>", trace: [] }
+        }
+        fail EsError.Runtime { msg: "unknown native method '${call.name}'", line: 0u32, func: "<native>", trace: [] }
+    }
+}
+
+test "native resources: contract, operation rules, chaining, collisions, JSON, compound updates" {
+    let st = Shared.new_mutex(NatTestState { imgs: [], headers: [] })
+    defer st.release_mutex()
+    provide { std.sys.Clock.Fixed, NatTestHost(st) } {
+        let vm = Vm.new(Limits.default())
+        let s = vm.enter_scope()
+        defer vm.exit_scope(move s)
+
+        // 1. Brief's main script contract (images + top-level return)
+        let img_prog = compile_with(r#"
+            import images;
+            let image = images.open("cover");
+            image.quality = 85;
+            let scaled = image.resize(1200, 800);
+            return {
+                same: scaled == image,
+                width: image.width,
+                quality: image["quality"]
+            };
+        "#, [])?
+        let b1 = Bindings.new()
+        b1.provide("images", vm.namespace("images", ["open"])?)
+        let r1 = vm.run_with(img_prog, b1)?
+        assert vm.to_json(r1)? == r#"{"same":true,"width":1200,"quality":85}"#
+
+        // 2. Brief's second fixture: request/response with live nested headers view
+        let req_v = vm.native_val(NAT_REQ, 1u64)?
+        let res_v = vm.native_val(NAT_RES, 1u64)?
+        let http_prog = compile_with(r#"
+            response.status = 201;
+            response.headers["X-Request-ID"] = request.id;
+            let headers = response.headers;
+            let same_view = headers == response.headers;
+            let missing = headers["X-Missing"];
+            return {
+                id: headers["X-Request-ID"],
+                same_view: same_view,
+                missing: missing,
+                status: response.status
+            };
+        "#, ["request", "response"])?
+        let b2 = Bindings.new()
+        b2.inject("request", req_v)
+        b2.inject("response", res_v)
+        let r2 = vm.run_with(http_prog, b2)?
+        assert vm.to_json(r2)? == r#"{"id":"req-42","same_view":true,"missing":null,"status":201}"#
+        let hh = st.with_mutex { s => s.headers_handle }
+        if hh is .Some(h) { vm.release(h)?; st.with_mutex { s => s.headers_handle = .None } }
+
+        // 3. Operation rules: getter-only, unknown keys, denied writes, invalid indexes, built-in collisions
+        let ro = vm.native_val(NAT_READONLY, 7u64)?
+        let img = vm.native_val(NAT_IMAGE, 0u64)?
+        let img_dup_slot = vm.native_val(NAT_IMAGE, 0u64)? // distinct capability slot
+        let b3 = Bindings.new()
+        b3.inject("ro", ro)
+        b3.inject("img", img)
+        b3.inject("img2", img_dup_slot)
+        b3.inject("key_once", vm.host_fn("test", "key_once")?)
+
+        // Type & display & identity
+        assert vm.to_str(ro) == "<native>"
+        assert vm.to_str(vm.eval_with(r#"[type(ro), "${ro}", img == img, img == img2].join("|");"#, b3)?) == "native|<native>|true|false"
+
+        // Getter-only reads work, writes and method calls fail cleanly
+        assert vm.as_str(vm.eval_with("ro.tag;", b3)?)? == "ro"
+        assert failure(try vm.eval_with("ro.tag = 1;", b3)).contains("does not support writing")
+        assert failure(try vm.eval_with("ro.missing;", b3)).contains("unknown readonly property")
+        assert failure(try vm.eval_with("ro.foo();", b3)).contains("unknown native method")
+
+        // Denied write to read-only property on image (both dot and string index)
+        assert failure(try vm.eval_with("img.width = 10;", b3)).contains("read-only")
+        assert failure(try vm.eval_with(r#"img["width"] = 10;"#, b3)).contains("read-only")
+
+        // Non-string indexes rejected without implicit conversion (read and write)
+        assert failure(try vm.eval_with("img[0];", b3)).contains("index must be a string")
+        assert failure(try vm.eval_with("img[true];", b3)).contains("index must be a string")
+        assert failure(try vm.eval_with("img[null];", b3)).contains("index must be a string")
+        assert failure(try vm.eval_with("img[0] = 1;", b3)).contains("index must be a string")
+
+        // Built-in name collisions dispatch by original method name
+        assert vm.as_str(vm.eval_with("img.slice(1, 2);", b3)?)? == "native:slice:2"
+        assert vm.as_str(vm.eval_with("img.push(1);", b3)?)? == "native:push:1"
+        assert vm.as_str(vm.eval_with("img.filter(1);", b3)?)? == "native:filter:1"
+        assert vm.as_str(vm.eval_with("img.trim();", b3)?)? == "native:trim:0"
+
+        // Extracted method rejected with diagnostic; explicit closure wrapper works
+        assert failure(try vm.eval_with("let f = img.resize; f;", b3)).contains("cannot extract native method")
+        assert vm.to_str(vm.eval_with("let f = fn(w, h) => img.resize(w, h); f(640, 480) == img && img.width == 640;", b3)?) == "true"
+
+        // JSON rejects top-level, array-nested, and object-nested native values
+        assert failure(try vm.eval_with("JSON.stringify(img);", b3)).contains("cannot serialize native resource")
+        assert failure(try vm.eval_with("JSON.stringify([1, img]);", b3)).contains("cannot serialize native resource")
+        assert failure(try vm.eval_with("JSON.stringify({ a: { b: img } });", b3)).contains("cannot serialize native resource")
+        assert (match try vm.to_json(img) { .Err(e) => e.message(), .Ok(_) => "" }).contains("cannot serialize native resource")
+
+        // Compound updates preserve single receiver/key evaluation and get-then-set
+        st.with_mutex { s => s.key_evals = 0u64 }
+        assert vm.to_str(vm.eval_with("img.quality = 50; img.quality += 10; img[key_once()] += 5; img.quality;", b3)?) == "65"
+        assert st.with_mutex { s => s.key_evals } == 1u64
+
+        // Recoverable AppFail participates in else recovery; terminal errors do not
+        assert vm.to_str(vm.eval_with(r#"(img.fail_app else "caught-get") + "|" + (img.fail_app() else "caught-call") + "|" + ((img.quality = 999) else "caught-set");"#, b3)?) == "caught-get|caught-call|caught-set"
+        assert failure(try vm.eval_with("img.width = 1 else 0;", b3)).contains("read-only")
+
+        // Direct call and iteration on native fail cleanly without trap
+        assert failure(try vm.eval_with("img();", b3)).contains("non-function")
+        assert failure(try vm.eval_with("for (x in img) {}", b3)).contains("requires an array")
+        assert failure(try vm.eval_with("for (k, v in img) {}", b3)).contains("requires an array or object")
+
+        // Non-reentrant check blocks vm.eval from inside native_get/set/call
+        st.with_mutex { s => s.try_reenter = true }
+        assert failure(try vm.eval_with("img.width;", b3)).contains("from inside its own host call")
+        assert failure(try vm.eval_with("img.quality = 50;", b3)).contains("from inside its own host call")
+        assert failure(try vm.eval_with("img.resize(10, 10);", b3)).contains("from inside its own host call")
+        st.with_mutex { s => s.try_reenter = false }
+
+        // Clean run still works after terminal errors
+        assert vm.to_str(vm.eval("2 + 2;")?) == "4"
+
+        // native_info validates and returns NativeRef or .None
+        assert (vm.native_info(img)? is .Some(nr) && nr.kind == NAT_IMAGE && nr.id == 0u64)
+        assert (vm.native_info(HostValue.num(1.0))? is .None)
+    }
+}
+
+test "native resources: lifetime acceptance criteria (normal and GC stress)" {
+    let st = Shared.new_mutex(NatTestState { imgs: [], headers: [] })
+    defer st.release_mutex()
+    provide { std.sys.Clock.Fixed, NatTestHost(st) } {
+        for stress_pass in 0..2 {
+            let stress = stress_pass == 1u64
+
+            // 1. Mandatory scope on native_val: rejects before allocation
+            {
+                let vm = Vm.new(Limits.default())
+                if stress { vm.set_gc_stress(true) }
+                assert vm.memory_used() == 0u64
+                assert failure(try vm.native_val(NAT_IMAGE, 0u64)).contains("active scope")
+                assert vm.memory_used() == 0u64
+            }
+
+            // 2. Revocation wins over handles, closures, aliases, nested views; slot & host_id reuse cannot be touched
+            {
+                st.with_mutex { s =>
+                    s.imgs.clear()
+                    s.headers.clear()
+                    s.headers_handle = .None
+                    s.host_ops_on_replacement = 0u64
+                    s.replacement_id = 999999u64
+                    s.imgs.push(NatImg { width: 100u64, height: 100u64, quality: 50u64 })
+                }
+                let vm = Vm.new(Limits.default())
+                if stress { vm.set_gc_stress(true) }
+
+                let (h_img, h_cl, h_hdr_cl, old_img, old_hdr) = {
+                    let s = vm.enter_scope()
+                    defer vm.exit_scope(move s)
+                    let img = vm.native_val(NAT_IMAGE, 0u64)?
+                    let res = vm.native_val(NAT_RES, 0u64)?
+                    let b = Bindings.new()
+                    b.inject("img", img)
+                    b.inject("res", res)
+                    // Capture img in a closure and capture nested headers view in another closure
+                    let cl = vm.eval_with("let alias = img; fn f() { return alias.width; } f;", b)?
+                    let hdr_cl = vm.eval_with(r#"res.headers["X-A"] = "1"; let h = res.headers; fn f() { return h["X-A"]; } f;"#, b)?
+                    let hdr_h = st.with_mutex { stx => stx.headers_handle }
+                    let hdr_v = match hdr_h { .Some(h) => vm.get(h)?, .None => HostValue.null() }
+                    if hdr_h is .Some(h) {
+                        vm.release(h)?
+                        st.with_mutex { stx => stx.headers_handle = .None }
+                    }
+                    (vm.retain(img)?, vm.retain(cl)?, vm.retain(hdr_cl)?, img, hdr_v)
+                }
+
+                // Revoke old_img and old_hdr (invocation cleanup)
+                assert vm.native_revoke(old_img)?
+                assert !vm.native_revoke(old_img)? // idempotent second revoke!
+                assert vm.native_revoke(old_hdr)?
+
+                // Handle get fails after revocation, but handle release still succeeds!
+                {
+                    let s = vm.enter_scope()
+                    defer vm.exit_scope(move s)
+                    assert failure(try vm.get(h_img)).contains("stale")
+                }
+                vm.release(h_img)?
+
+                // Reuse BOTH slot 0 AND host_id 0 for a replacement resource
+                let repl = {
+                    let s = vm.enter_scope()
+                    defer vm.exit_scope(move s)
+                    st.with_mutex { stx =>
+                        stx.imgs[0u64] = NatImg { width: 999u64, height: 888u64, quality: 90u64 }
+                        stx.replacement_id = 0u64
+                        stx.host_ops_on_replacement = 0u64
+                    }
+                    let r = vm.native_val(NAT_IMAGE, 0u64)?
+                    // Force GC while old closure still holds dead gen 1 for slot 0!
+                    vm.gc()
+
+                    // Invoke old closure, old nested-view closure, old alias, old native_info, old native_revoke
+                    assert failure(try vm.call(vm.get(h_cl)?, [])).contains("stale")
+                    assert failure(try vm.call(vm.get(h_hdr_cl)?, [])).contains("stale")
+                    assert (match try vm.native_info(old_img) { .Err(e) => e.message(), .Ok(_) => "" }).contains("stale")
+                    assert !vm.native_revoke(old_img)? // MUST NOT revoke replacement!
+                    assert vm.to_str(old_img) == "<stale>"
+
+                    // Passing stale native as argument to host check_arg or live native method fails
+                    let ba = Bindings.new()
+                    ba.inject("check_arg", vm.host_fn("test", "check_arg")?)
+                    ba.inject("live", r)
+                    // Stale value cannot even enter Bindings via run_with (rejected by unwrap_host)
+                    let bad_b = Bindings.new()
+                    bad_b.inject("stale", old_img)
+                    assert failure(try vm.eval_with("stale;", bad_b)).contains("stale")
+
+                    // ZERO host operations ran against the replacement!
+                    assert st.with_mutex { stx => stx.host_ops_on_replacement } == 0u64
+
+                    // Replacement itself is completely intact and live
+                    assert vm.to_str(vm.eval_with("live.width;", ba)?) == "999"
+                    assert st.with_mutex { stx => stx.host_ops_on_replacement } == 1u64
+                    r
+                }
+
+                // GC ignores dead generation 1 in h_cl even when replacement r has left scope!
+                vm.gc()
+                {
+                    let s = vm.enter_scope()
+                    defer vm.exit_scope(move s)
+                    // Replacement was NOT kept alive by old_img's dead gen 1 in h_cl
+                    assert (try vm.native_info(repl)) is .Err(_)
+                }
+                vm.release(h_cl)?
+                vm.release(h_hdr_cl)?
+            }
+
+            // 3. Two-VM cross-VM protection (identical slot 0, gen 1)
+            {
+                let vm1 = Vm.new(Limits.default())
+                let vm2 = Vm.new(Limits.default())
+                if stress { vm1.set_gc_stress(true); vm2.set_gc_stress(true) }
+                let s1 = vm1.enter_scope()
+                defer vm1.exit_scope(move s1)
+                let s2 = vm2.enter_scope()
+                defer vm2.exit_scope(move s2)
+
+                let n1 = vm1.native_val(NAT_IMAGE, 0u64)?
+                let n2 = vm2.native_val(NAT_IMAGE, 0u64)?
+                assert (match try vm1.native_info(n2) { .Err(e) => e.message(), .Ok(_) => "" }).contains("does not belong to this VM")
+                assert (match try vm1.native_revoke(n2) { .Err(e) => e.message(), .Ok(_) => "" }).contains("does not belong to this VM")
+                assert vm1.to_str(n2) == "<stale>"
+                // n1 on vm1 is untouched
+                assert vm1.native_info(n1)? is .Some(_)
+            }
+
+            // 4. Close during argument / key / value evaluation: receiver rechecked after arg eval
+            {
+                let vm = Vm.new(Limits.default())
+                if stress { vm.set_gc_stress(true) }
+                let s = vm.enter_scope()
+                defer vm.exit_scope(move s)
+                let close_fn = vm.host_fn("test", "close_target")?
+
+                // Method call: img.resize(close_target(), 100)
+                let img_a = vm.native_val(NAT_IMAGE, 0u64)?
+                st.with_mutex { stx => stx.close_target = .Some(img_a) }
+                let ba = Bindings.new()
+                ba.inject("img", img_a)
+                ba.inject("close_target", close_fn)
+                assert failure(try vm.eval_with("img.resize(close_target(10), 100);", ba)).contains("stale native resource")
+
+                // Dot write: img.quality = close_target(50)
+                let img_b = vm.native_val(NAT_IMAGE, 0u64)?
+                st.with_mutex { stx => stx.close_target = .Some(img_b) }
+                let bb = Bindings.new()
+                bb.inject("img", img_b)
+                bb.inject("close_target", close_fn)
+                assert failure(try vm.eval_with("img.quality = close_target(50);", bb)).contains("stale native resource")
+
+                // Index read: img[close_target("width")]
+                let img_c = vm.native_val(NAT_IMAGE, 0u64)?
+                st.with_mutex { stx => stx.close_target = .Some(img_c) }
+                let bc = Bindings.new()
+                bc.inject("img", img_c)
+                bc.inject("close_target", close_fn)
+                assert failure(try vm.eval_with(r#"img[close_target("width")];"#, bc)).contains("stale native resource")
+
+                // Index write: img["quality"] = close_target(50)
+                let img_d = vm.native_val(NAT_IMAGE, 0u64)?
+                st.with_mutex { stx => stx.close_target = .Some(img_d) }
+                let bd = Bindings.new()
+                bd.inject("img", img_d)
+                bd.inject("close_target", close_fn)
+                assert failure(try vm.eval_with(r#"img["quality"] = close_target(50);"#, bd)).contains("stale native resource")
+                st.with_mutex { stx => stx.close_target = .None }
+            }
+
+            // 5. Long create/revoke loop with bounded live storage
+            {
+                let vm = Vm.new(Limits { max_steps: 100000, max_memory_bytes: 16384, max_call_depth: 16, max_duration_ms: 0 })
+                if stress { vm.set_gc_stress(true) }
+                for i in 0..2000 {
+                    let s = vm.enter_scope()
+                    defer vm.exit_scope(move s)
+                    let v = vm.native_val(NAT_READONLY, i)?
+                    assert vm.native_info(v)? is .Some(_)
+                    assert vm.native_revoke(v)?
+                }
+                assert vm.heap.natives.len() <= 2u64
+                assert vm.memory_used() == 0u64
+            }
+
+            // 6. Native slot generation exhaustion retires slot 0 without trap or reuse
+            {
+                let vm = Vm.new(Limits.default())
+                if stress { vm.set_gc_stress(true) }
+                let s = vm.enter_scope()
+                defer vm.exit_scope(move s)
+                let v = vm.native_val(NAT_READONLY, 1u64)?
+                let slot_idx: u32 = match v.raw {
+                    .Native(slot, _) => slot,
+                    _ => 0u32,
+                }
+                vm.heap.native_gens[slot_idx.to_u64()] = MAX_LIVE_GEN
+                v = HostValue { owner: vm.id, raw: Value.Native(slot_idx, MAX_LIVE_GEN) }
+                assert vm.native_info(v)? is .Some(_)
+                assert vm.native_revoke(v)?
+                assert vm.heap.native_gens[0u64] == RETIRED_GEN
+                let v2 = vm.native_val(NAT_READONLY, 2u64)?
+                assert match v2.raw { .Native(id, g) => id == 1u32 && g == 1u32, _ => false }
+            }
+
+            // 7. Cleanup on every exit path (normal, script error, step limit, partial setup rollback) + clean run after terminal error
+            {
+                let vm = Vm.new(Limits { max_steps: 500, max_memory_bytes: 65536, max_call_depth: 16, max_duration_ms: 0 })
+                if stress { vm.set_gc_stress(true) }
+                let cases = [
+                    ("img.width;", false, true),
+                    ("img.nope;", false, false),
+                    ("let i = 0; while (i < 10000) { i += 1; }", false, false),
+                    ("1;", true, false),
+                ]
+                for (code, fail_setup, expect_ok) in cases {
+                    let res: Result<str, EsError> = try {
+                        let s = vm.enter_scope()
+                        defer vm.exit_scope(move s)
+                        let owned: Vec<HostValue> = []
+                        defer {
+                            let idx = 0u64
+                            while idx < owned.len() {
+                                let _ = try vm.native_revoke(owned[idx])
+                                idx += 1u64
+                            }
+                        }
+                        let v1 = vm.native_val(NAT_IMAGE, 0u64)?
+                        owned.push(v1)
+                        if fail_setup {
+                            fail EsError.AppFail("setup failed mid-way")
+                        }
+                        let v2 = vm.native_val(NAT_READONLY, 1u64)?
+                        owned.push(v2)
+                        let b = Bindings.new()
+                        b.inject("img", v1)
+                        b.inject("ro", v2)
+                        let out = vm.eval_with(code, b)?
+                        vm.to_str(out)
+                    }
+                    if expect_ok {
+                        assert res is .Ok(_)
+                    } else {
+                        assert res is .Err(_)
+                    }
+                }
+                // After all 4 exit paths, zero native slots remain live and a clean run works
+                vm.gc()
+                assert vm.memory_used() == 0u64
+                let s_clean = vm.enter_scope()
+                defer vm.exit_scope(move s_clean)
+                assert vm.to_str(vm.eval("40 + 2;")?) == "42"
+            }
+        }
+    }
+}
+
+test "native resources: final review (handles, escaped child views, stale arguments)" {
+    let st = Shared.new_mutex(NatTestState { imgs: [], headers: [] })
+    defer st.release_mutex()
+    provide { std.sys.Clock.Fixed, NatTestHost(st) } {
+        for stress_pass in 0..2 {
+            let stress = stress_pass == 1u64
+            st.with_mutex { s =>
+                s.imgs.clear()
+                s.headers.clear()
+                s.headers_handle = .None
+                s.close_target = .None
+                s.imgs.push(NatImg { width: 800u64, height: 600u64, quality: 75u64 })
+                s.imgs.push(NatImg { width: 10u64, height: 10u64, quality: 10u64 })
+            }
+
+            // 1. Retained handles: get fails once the resource is revoked, release still works,
+            //    and retention never extends validity or lets a stale reference touch a replacement.
+            {
+                let vm = Vm.new(Limits.default())
+                if stress { vm.set_gc_stress(true) }
+                let (h, old) = {
+                    let s = vm.enter_scope()
+                    defer vm.exit_scope(move s)
+                    let img = vm.native_val(NAT_IMAGE, 0u64)?
+                    let h = vm.retain(img)?
+                    assert vm.native_info(vm.get(h)?)? is .Some(_)
+                    (h, img)
+                }
+                assert vm.native_revoke(old)?
+                {
+                    let s = vm.enter_scope()
+                    defer vm.exit_scope(move s)
+                    assert failure(try vm.get(h)).contains("stale")
+                    // Slot reused by a replacement: the retained handle still cannot reach it.
+                    let repl = vm.native_val(NAT_IMAGE, 1u64)?
+                    assert failure(try vm.get(h)).contains("stale")
+                    assert vm.native_info(repl)? is .Some(_)
+                    assert !vm.native_revoke(old)?
+                    assert vm.native_info(repl)? is .Some(_)
+                }
+                vm.release(h)?
+                assert (try vm.release(h)) is .Err(_)
+            }
+
+            // 2. Escaped child view: revoking the parent does NOT invalidate a separately
+            //    registered child slot. The host must revoke the child itself.
+            {
+                let vm = Vm.new(Limits.default())
+                if stress { vm.set_gc_stress(true) }
+                let s = vm.enter_scope()
+                defer vm.exit_scope(move s)
+                let res = vm.native_val(NAT_RES, 0u64)?
+                let b = Bindings.new()
+                b.inject("response", res)
+                // The script keeps the headers view after the host closes the response early.
+                let escaped = vm.eval_with(r#"response.headers["X-A"] = "1"; response.headers;"#, b)?
+                let hh = st.with_mutex { x => x.headers_handle }
+                assert hh is .Some(_)
+                assert vm.native_revoke(res)?
+                assert failure(try vm.eval_with("response.status;", b)).contains("stale")
+                // Child slot is distinct, so the escaped view is still live and usable.
+                assert vm.native_info(escaped)? is .Some(nr) && nr.kind == NAT_HEADERS
+                let hb = Bindings.new()
+                hb.inject("headers", escaped)
+                assert vm.as_str(vm.eval_with(r#"headers["X-A"];"#, hb)?)? == "1"
+                if hh is .Some(h) {
+                    // Cached through a handle: get still succeeds because the child is live.
+                    assert vm.native_info(vm.get(h)?)? is .Some(_)
+                }
+                // Correct host pattern: revoke every separately registered child as well.
+                assert vm.native_revoke(escaped)?
+                assert failure(try vm.eval_with(r#"headers["X-A"];"#, hb)).contains("stale")
+                if hh is .Some(h) {
+                    assert failure(try vm.get(h)).contains("stale")
+                    vm.release(h)?
+                    st.with_mutex { x => x.headers_handle = .None }
+                }
+            }
+
+            // 3. Stale native arguments and assigned values are rejected before host dispatch.
+            {
+                let vm = Vm.new(Limits.default())
+                if stress { vm.set_gc_stress(true) }
+                let s = vm.enter_scope()
+                defer vm.exit_scope(move s)
+                let live = vm.native_val(NAT_IMAGE, 0u64)?
+                let other = vm.native_val(NAT_IMAGE, 1u64)?
+                let res = vm.native_val(NAT_RES, 0u64)?
+                st.with_mutex { x => x.close_target = .Some(other) }
+                let b = Bindings.new()
+                b.inject("live", live)
+                b.inject("other", other)
+                b.inject("response", res)
+                b.inject("close_target", vm.host_fn("test", "close_target")?)
+                b.inject("check_arg", vm.host_fn("test", "check_arg")?)
+
+                // Live native arguments pass through.
+                assert vm.to_str(vm.eval_with("live.check_other(other);", b)?) == "true"
+                assert vm.to_str(vm.eval_with("check_arg(other);", b)?) == "true"
+
+                // Each case opens a fresh image inside the script, so no binding goes stale
+                // between runs; close_arg revokes its own argument.
+                b.inject("images_open", vm.host_fn("images", "open")?)
+                b.inject("close_arg", vm.host_fn("test", "close_arg")?)
+                let stale_native_call = r#"let saved = images_open("cover"); close_arg(saved); live.check_other(saved);"#
+                let stale_host_call = r#"let saved = images_open("cover"); close_arg(saved); check_arg(saved);"#
+                let stale_index_set = r#"let saved = images_open("cover"); close_arg(saved); response.headers["X-B"] = saved;"#
+                let stale_dot_set = r#"let saved = images_open("cover"); close_arg(saved); response.status = saved;"#
+                assert failure(try vm.eval_with(stale_native_call, b)).contains("stale native resource")
+                assert failure(try vm.eval_with(stale_host_call, b)).contains("stale native resource")
+                assert failure(try vm.eval_with(stale_index_set, b)).contains("stale native resource")
+                assert vm.to_str(vm.eval_with(r#"response.headers["X-B"];"#, b)?) == "null"
+                assert failure(try vm.eval_with(stale_dot_set, b)).contains("stale native resource")
+
+                // Live native arguments and assigned values still pass through.
+                assert vm.to_str(vm.eval_with(r#"check_arg(images_open("cover"));"#, b)?) == "true"
+
+                // Receiver revocation during argument evaluation still reports the stale receiver.
+                st.with_mutex { x => x.close_target = .Some(live) }
+                assert failure(try vm.eval_with("live.resize(close_target(1), 2);", b)).contains("stale native resource")
+                st.with_mutex { x => x.close_target = .None }
+                assert vm.to_str(vm.eval("1 + 1;")?) == "2"
+                if (st.with_mutex { x => x.headers_handle }) is .Some(h) {
+                    vm.release(h)?
+                    st.with_mutex { x => x.headers_handle = .None }
+                }
+            }
+        }
+    }
+}
