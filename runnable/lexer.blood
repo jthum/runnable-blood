@@ -246,7 +246,17 @@ priv fn Lexer.read_string(mut lx: Lexer, resuming: bool, start_line: u32) -> Tok
             lx.read_escape(mut out)?
             continue()
         }
-        out.push_byte(lx.bump())
+        let chunk_start = lx.pos
+        let _ = lx.bump()
+        loop () {
+            let nb = lx.peek()
+            if nb == 0u8 || nb == '\n' || nb == '"' || nb == '\\' || (nb == '$' && lx.peek_at(1u64) == '{') {
+                break
+            }
+            let _ = lx.bump()
+            continue()
+        }
+        out.push(lx.src[chunk_start..lx.pos])
         continue()
     }
 }
