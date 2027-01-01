@@ -506,3 +506,26 @@ test "string borrows: comparisons, sort, methods, property get/set, join, concat
         assert vm.to_str(vm.eval(r#"let p = JSON.parse("{\"k\":\"v\",\"n\":7}"); "${p.k}:${p.n}";"#)?) == "v:7"
     }
 }
+
+test "for (k, v in ...): object and array key-value iteration, order, closures, break/continue, errors" {
+    provide { std.sys.Clock.Fixed, Host.Strict } {
+        let vm = Vm.new(Limits.default())
+        // Object iteration preserves insertion order
+        assert vm.to_str(vm.eval(r#"let settings = { host: "a", port: 80, tls: true }; let out = []; for (k, v in settings) { out.push("${k}=${v}"); } out.join(",");"#)?) == "host=a,port=80,tls=true"
+        // Array iteration yields (index, item)
+        assert vm.to_str(vm.eval(r#"let xs = ["x", "y", "z"]; let out = []; for (i, x in xs) { out.push("${i}:${x}"); } out.join(",");"#)?) == "0:x,1:y,2:z"
+        // Empty collections
+        assert vm.to_str(vm.eval(r#"let n = 0; for (k, v in {}) { n += 1; } for (i, x in []) { n += 1; } n;"#)?) == "0"
+        // break and continue unwind both bindings cleanly
+        assert vm.to_str(vm.eval(r#"let o = { a: 1, b: 2, c: 3, d: 4 }; let out = []; for (k, v in o) { if (k == "b") { continue; } if (k == "d") { break; } out.push("${k}${v}"); } out.join(",");"#)?) == "a1,c3"
+        // Closure capture of (k, v) per iteration
+        assert vm.to_str(vm.eval(r#"let o = { p: 10, q: 20 }; let fns = []; for (k, v in o) { fns.push(fn () => "${k}:${v}"); } fns.map(fn (f) => f()).join(",");"#)?) == "p:10,q:20"
+        // Mutation during iteration (updating existing value / appending new key)
+        assert vm.to_str(vm.eval(r#"let o = { a: 1, b: 2 }; let out = []; for (k, v in o) { out.push("${k}=${v}"); if (k == "a") { o.b = 20; o.c = 30; } } out.join(",");"#)?) == "a=1,b=20,c=30"
+        // Unsupported values rejected; single-var for still requires array
+        assert failure(try vm.eval(r#"for (k, v in 42) {}"#)).contains("requires an array or object")
+        assert failure(try vm.eval(r#"for (k, v in null) {}"#)).contains("requires an array or object")
+        assert failure(try vm.eval(r#"for (k, v in "abc") {}"#)).contains("requires an array or object")
+        assert failure(try vm.eval(r#"for (x in { a: 1 }) {}"#)).contains("requires an array")
+    }
+}

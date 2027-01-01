@@ -1127,6 +1127,11 @@ priv fn Compiler.parse_stmt_inner(mut c: Compiler) -> bool fails { EsError } {
         c.expect(TokKind.LParen, "expected '(' after 'for'")?
         c.expect(TokKind.Ident, "expected loop variable name in 'for (item in items)'")?
         let var_name = c.prev.text.clone()
+        let has_kv = c.eat(TokKind.Comma)?
+        let val_name = if has_kv {
+            c.expect(TokKind.Ident, "expected value variable name after ',' in for loop")?
+            c.prev.text.clone()
+        } else { "" }
         c.expect(TokKind.KwIn, "expected 'in' in for loop")?
         c.begin_scope()
         c.parse_expr()?
@@ -1141,7 +1146,7 @@ priv fn Compiler.parse_stmt_inner(mut c: Compiler) -> bool fails { EsError } {
         let loop_start = c.fns[fi].chunk.code.len()
         c.emit_op_u16(OP_GET_LOCAL, idx_slot)
         c.emit_op_u16(OP_GET_LOCAL, iter_slot)
-        c.emit_u8(OP_ARRAY_LEN)
+        c.emit_u8(if has_kv { OP_ITER_LEN } else { OP_ARRAY_LEN })
         c.emit_u8(OP_LT)
         let exit_jump = c.emit_jump(OP_JUMP_IF_FALSE)
         c.emit_u8(OP_POP)
@@ -1149,8 +1154,14 @@ priv fn Compiler.parse_stmt_inner(mut c: Compiler) -> bool fails { EsError } {
         c.begin_scope()
         c.emit_op_u16(OP_GET_LOCAL, iter_slot)
         c.emit_op_u16(OP_GET_LOCAL, idx_slot)
-        c.emit_u8(OP_GET_INDEX)
-        let _ = c.declare_local(move var_name, false)?
+        if has_kv {
+            c.emit_u8(OP_ITER_ENTRY)
+            let _ = c.declare_local(move var_name, false)?
+            let _ = c.declare_local(move val_name, false)?
+        } else {
+            c.emit_u8(OP_GET_INDEX)
+            let _ = c.declare_local(move var_name, false)?
+        }
 
         c.fns[fi].loops.push(LoopCtx {
             scope_depth: outer_depth,

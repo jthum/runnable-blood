@@ -1797,6 +1797,42 @@ priv fn Vm.exec_loop(
             }
             continue()
         }
+        if op == OP_ITER_LEN {
+            let target = vm.pop()?
+            match target {
+                .Array(aid) => vm.push(Value.Num(vm.heap.arr_len(aid).to_f64())),
+                .Object(oid) => {
+                    let n = if vm.heap.objects.get_view(oid.to_u64()) is .Some(o) { o.keys.len() } else { 0u64 }
+                    vm.push(Value.Num(n.to_f64()))
+                }
+                _ => fail vm.rt_err("for (k, v in ...) requires an array or object"),
+            }
+            continue()
+        }
+        if op == OP_ITER_ENTRY {
+            let idx_v = vm.pop()?
+            let target = vm.pop()?
+            let idx = if idx_v is .Num(n) && n >= 0.0 { n.to_u64() } else { 0u64 }
+            match target {
+                .Array(aid) => {
+                    vm.push(Value.Num(idx.to_f64()))
+                    vm.push(vm.heap.arr_get(aid, idx))
+                }
+                .Object(oid) => {
+                    let k = if vm.heap.objects.get_view(oid.to_u64()) is .Some(o) {
+                        if idx < o.keys.len() { o.keys[idx].clone() } else { "" }
+                    } else { "" }
+                    let v = if vm.heap.objects.get_view(oid.to_u64()) is .Some(o) {
+                        if idx < o.vals.len() { o.vals[idx] } else { Value.Null }
+                    } else { Value.Null }
+                    let kv = vm.heap.alloc_str(move k)?
+                    vm.push(kv)
+                    vm.push(v)
+                }
+                _ => fail vm.rt_err("for (k, v in ...) requires an array or object"),
+            }
+            continue()
+        }
 
         // Closures & calls
         if op == OP_CLOSURE {
