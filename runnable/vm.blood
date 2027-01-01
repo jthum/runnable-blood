@@ -5,6 +5,14 @@ priv struct HostFnDesc {
     fn_name: str,
 }
 
+priv struct LoadedProgram {
+    cache_key: u64,
+    entry_pid: u32,
+    proto_ids: Vec<u32>,
+    bytes: u64,
+    live: bool,
+}
+
 @derive(Copy)
 priv struct Frame {
     closure_id: u32,
@@ -77,6 +85,7 @@ priv struct Retained {
 }
 
 priv const RETAIN_COST: u64 = 32
+priv const HOST_FN_BASE_COST: u64 = 48
 
 pub struct Vm {
     priv limits: Limits,
@@ -90,7 +99,12 @@ pub struct Vm {
     priv free_retained: Vec<u64>,
     priv mounted: Map<str, Vec<str>>,
     priv host_fns: Vec<HostFnDesc>,
+    priv host_fns_bytes: u64 = 0,
     priv protos: Vec<Proto>,
+    priv free_protos: Vec<u32>,
+    priv programs: Vec<LoadedProgram>,
+    priv free_programs: Vec<u32>,
+    priv last_run_slot: Option<u32> = .None,
     priv stack: Vec<Value>,
     priv frames: Vec<Frame>,
     priv recover_handlers: Vec<RecoverHandler>,
@@ -110,6 +124,9 @@ pub fn Vm.new(limits: Limits) -> Vm {
         mounted: Map.new(),
         host_fns: [],
         protos: [],
+        free_protos: [],
+        programs: [],
+        free_programs: [],
         stack: [],
         frames: [],
         recover_handlers: [],
@@ -187,7 +204,7 @@ priv fn Vm.check_value(vm: Vm, v: Value) fails { EsError } {
         .Str(id) => id.to_u64() < vm.heap.strings.len(),
         .Array(id) => id.to_u64() < vm.heap.arrays.len(),
         .Object(id) => id.to_u64() < vm.heap.objects.len(),
-        .Closure(id) => id.to_u64() < vm.heap.closures.len(),
+        .Closure(id) => id.to_u64() < vm.heap.closures.len() && vm.heap.closures[id.to_u64()].proto_id != DEAD_PROTO,
         .HostFn(id) => id.to_u64() < vm.host_fns.len(),
         _ => true,
     }
@@ -228,7 +245,48 @@ pub fn Vm.gc(mut vm: Vm) {
         roots.push(it.acc)
     }
     vm.heap.mark_sweep(move roots)
-    vm.heap.mem_bytes += (vm.retained.len() - vm.free_retained.len()) * RETAIN_COST
+    let pcount = vm.programs.len()
+    let prog_live: Vec<bool> = Vec.filled<bool>(pcount, false)
+    for i in 0..vm.frames.len() {
+        let pid = vm.frames[i].proto_id.to_u64()
+        if pid < vm.protos.len() {
+            let p = vm.protos[pid].prog_id.to_u64()
+            if p < pcount { prog_live[p] = true }
+        }
+    }
+    for i in 0..vm.heap.closures.len() {
+        let pid = vm.heap.closures[i].proto_id
+        if pid != DEAD_PROTO && pid.to_u64() < vm.protos.len() {
+            let p = vm.protos[pid.to_u64()].prog_id.to_u64()
+            if p < pcount { prog_live[p] = true }
+        }
+    }
+    vm.free_programs.clear()
+    let live_prog_bytes: u64 = 0
+    for i in 0..pcount {
+        if prog_live[i] && vm.programs[i].live {
+            live_prog_bytes += vm.programs[i].bytes
+        } else {
+            if vm.programs[i].live {
+                for j in 0..vm.programs[i].proto_ids.len() {
+                    let pid = vm.programs[i].proto_ids[j]
+                    vm.clear_proto_slot(pid)
+                }
+                vm.programs[i].proto_ids.clear()
+                vm.programs[i].bytes = 0u64
+                vm.programs[i].live = false
+                vm.programs[i].cache_key = 0u64
+                vm.programs[i].entry_pid = 0u32
+            }
+            vm.free_programs.push(i.to_u32())
+        }
+    }
+    if vm.last_run_slot is .Some(ls) {
+        if ls.to_u64() >= pcount || !prog_live[ls.to_u64()] {
+            vm.last_run_slot = .None
+        }
+    }
+    vm.heap.mem_bytes += live_prog_bytes + vm.host_fns_bytes + (vm.retained.len() - vm.free_retained.len()) * RETAIN_COST
     // Leave headroom above what survived, so a mostly live heap is not rescanned
     // at every safepoint.
     let live = vm.heap.mem_bytes
@@ -345,26 +403,121 @@ pub fn Vm.to_json(vm: Vm, v: Value) -> str fails { EsError } {
 
 // --- Internal Stack / Program Helpers ---
 
-priv fn Vm.append_program(mut vm: Vm, move prog: Program) -> u32 {
-    let base = vm.protos.len().to_u32()
-    let entry = base + prog.entry
-    for i in 0..prog.protos.len() {
-        prog.protos[i].proto_base = base
+priv fn protos_byte_size(protos: Vec<Proto>) -> u64 {
+    let total: u64 = 32u64
+    for i in 0..protos.len() {
+        total += protos[i].byte_size()
     }
-    vm.protos.append_move(move prog.protos)
-    entry
+    total
 }
 
-priv fn Vm.append_program_ref(mut vm: Vm, prog: Program) -> u32 {
-    let base = vm.protos.len().to_u32()
+priv fn Vm.clear_proto_slot(mut vm: Vm, pid: u32) {
+    let i = pid.to_u64()
+    if i < vm.protos.len() {
+        vm.protos[i].name = ""
+        vm.protos[i].chunk.code.clear()
+        vm.protos[i].chunk.consts.clear()
+        vm.protos[i].chunk.lines.clear()
+        vm.protos[i].captures.clear()
+        vm.free_protos.push(pid)
+    }
+}
+
+priv fn Vm.free_program(mut vm: Vm, slot_id: u32) {
+    let idx = slot_id.to_u64()
+    if idx >= vm.programs.len() || !vm.programs[idx].live { return }
+    let b = vm.programs[idx].bytes
+    if vm.heap.mem_bytes >= b { vm.heap.mem_bytes -= b } else { vm.heap.mem_bytes = 0u64 }
+    for j in 0..vm.programs[idx].proto_ids.len() {
+        vm.clear_proto_slot(vm.programs[idx].proto_ids[j])
+    }
+    vm.programs[idx].proto_ids.clear()
+    vm.programs[idx].bytes = 0u64
+    vm.programs[idx].live = false
+    vm.programs[idx].cache_key = 0u64
+    vm.programs[idx].entry_pid = 0u32
+    vm.free_programs.push(slot_id)
+    if vm.last_run_slot is .Some(ls) && ls == slot_id {
+        vm.last_run_slot = .None
+    }
+}
+
+priv fn Vm.alloc_program_slot(mut vm: Vm, cache_key: u64, entry: u32, move protos: Vec<Proto>) -> u32 fails { EsError } {
+    let bytes = protos_byte_size(protos)
+    vm.make_room(bytes)
+    vm.heap.charge(bytes)?
+    let slot = if vm.free_programs.len() > 0u64 {
+        vm.free_programs.pop() catch { std.NotFound => 0u32 }
+    } else {
+        let s = vm.programs.len().to_u32()
+        vm.programs.push(LoadedProgram { cache_key: 0u64, entry_pid: 0u32, proto_ids: [], bytes: 0u64, live: false })
+        s
+    }
+    let proto_ids: Vec<u32> = []
+    let n = protos.len()
+    // Move protos in reverse via pop() and reverse proto_ids, or swap via a dummy.
+    let rev_ids: Vec<u32> = []
+    loop () {
+        let p = protos.pop() catch { std.NotFound => break }
+        p.prog_id = slot
+        let pid = if vm.free_protos.len() > 0u64 {
+            let f = vm.free_protos.pop() catch { std.NotFound => 0u32 }
+            vm.protos.set(f.to_u64(), move p) catch { std.NotFound => () }
+            f
+        } else {
+            let f = vm.protos.len().to_u32()
+            vm.protos.push(move p)
+            f
+        }
+        rev_ids.push(pid)
+        continue()
+    }
+    loop (i: u64 = n) {
+        if i == 0u64 { break }
+        proto_ids.push(rev_ids[i - 1u64])
+        continue(i - 1u64)
+    }
+    let entry_pid = proto_ids[entry.to_u64()]
+    let lp = LoadedProgram { cache_key: cache_key, entry_pid: entry_pid, proto_ids: move proto_ids, bytes: bytes, live: true }
+    vm.programs.set(slot.to_u64(), move lp) catch { std.NotFound => () }
+    slot
+}
+
+priv fn Vm.find_loaded_program(vm: Vm, cache_key: u64) -> Option<u32> {
+    if vm.last_run_slot is .Some(ls) {
+        let i = ls.to_u64()
+        if i < vm.programs.len() && vm.programs[i].live && vm.programs[i].cache_key == cache_key {
+            return .Some(ls)
+        }
+    }
+    for i in 0..vm.programs.len() {
+        if vm.programs[i].live && vm.programs[i].cache_key == cache_key {
+            return .Some(i.to_u32())
+        }
+    }
+    .None
+}
+
+priv fn Vm.load_program_owned(mut vm: Vm, move prog: Program) -> u32 fails { EsError } {
+    vm.alloc_program_slot(0u64, prog.entry, move prog.protos)?
+}
+
+priv fn Vm.load_program_ref(mut vm: Vm, prog: Program) -> (u32, bool) fails { EsError } {
+    if vm.find_loaded_program(prog.id) is .Some(slot) {
+        return (slot, false)
+    }
+    if vm.last_run_slot is .Some(prev) {
+        vm.free_program(prev)
+    }
+    let cloned: Vec<Proto> = []
     let n = prog.protos.len()
     loop (i: u64 = 0) {
         if i >= n { break }
-        let p = prog.protos[i].clone_with_base(base)
-        vm.protos.push(move p)
+        cloned.push(prog.protos[i].clone_proto())
         continue(i + 1u64)
     }
-    base + prog.entry
+    let slot = vm.alloc_program_slot(prog.id, prog.entry, move cloned)?
+    (slot, true)
 }
 
 priv fn Vm.push(mut vm: Vm, v: Value) {
@@ -424,6 +577,23 @@ priv fn Vm.load_const(mut vm: Vm, proto_id: u32, cid: u16) -> Value fails { EsEr
     vm.heap.alloc_str(move s)?
 }
 
+// Interns a mounted host capability function by (module, name) so repeated imports
+// reuse one id instead of growing vm.host_fns without bound.
+priv fn Vm.intern_host_fn(mut vm: Vm, mod_name: str, move sym: str) -> u32 fails { EsError } {
+    for i in 0..vm.host_fns.len() {
+        if vm.host_fns[i].mod_name == mod_name && vm.host_fns[i].fn_name == sym {
+            return i.to_u32()
+        }
+    }
+    let cost = HOST_FN_BASE_COST + mod_name.len() + sym.len()
+    vm.make_room(cost)
+    vm.heap.charge(cost)?
+    vm.host_fns_bytes += cost
+    let hid = vm.host_fns.len().to_u32()
+    vm.host_fns.push(HostFnDesc { mod_name: mod_name.clone(), fn_name: move sym })
+    hid
+}
+
 // Binds mounted host capability functions for one import statement.
 priv fn Vm.bind_import(mut vm: Vm, proto_id: u32, at: u64) -> u64 fails { EsError } {
     let mod_name = vm.read_const_str(proto_id, vm.read_u16(proto_id, at))
@@ -437,8 +607,7 @@ priv fn Vm.bind_import(mut vm: Vm, proto_id: u32, at: u64) -> u64 fails { EsErro
         ip += 2u64
         let found = if vm.mounted.get_view_str(mod_name) is .Some(syms) { syms.contains(sym) } else { false }
         if !found { fail EsError.SymbolNotMounted { module: move mod_name, symbol: move sym } }
-        let hid = vm.host_fns.len().to_u32()
-        vm.host_fns.push(HostFnDesc { mod_name: mod_name.clone(), fn_name: move sym })
+        let hid = vm.intern_host_fn(mod_name, move sym)?
         vm.push(Value.HostFn(hid))
     }
     ip
@@ -1539,9 +1708,10 @@ priv fn Vm.exec_loop(
 
         // Closures & calls
         if op == OP_CLOSURE {
-            let local_pid = vm.read_u16(proto_id, ip + 1u64).to_u32()
+            let local_pid = vm.read_u16(proto_id, ip + 1u64).to_u64()
             vm.frames[fi].ip = ip + 3u64
-            let child_pid = vm.protos[proto_id.to_u64()].proto_base + local_pid
+            let prog_id = vm.protos[proto_id.to_u64()].prog_id.to_u64()
+            let child_pid = vm.programs[prog_id].proto_ids[local_pid]
             let cap_count = vm.protos[child_pid.to_u64()].captures.len()
             let caps: Vec<Value> = []
             let parent_cl = vm.frames[fi].closure_id
@@ -1752,25 +1922,48 @@ priv fn Vm.run_top(mut vm: Vm, callee: Value, move args: Vec<Value>) -> Value ne
     out.val
 }
 
-priv fn Vm.run_entry(mut vm: Vm, entry_pid: u32) -> Value needs { std.sys.Clock, Host } fails { EsError } {
-    let entry_cl = vm.heap.alloc_closure(entry_pid, [])?
-    vm.run_top(entry_cl, [])?
+priv fn Vm.run_entry(mut vm: Vm, slot_id: u32, cacheable: bool, freshly_loaded: bool) -> Value needs { std.sys.Clock, Host } fails { EsError } {
+    let entry_pid = vm.programs[slot_id.to_u64()].entry_pid
+    let entry_cl = match try vm.heap.alloc_closure(entry_pid, []) {
+        .Ok(c) => c,
+        .Err(e) => {
+            if freshly_loaded { vm.free_program(slot_id) }
+            fail e
+        }
+    }
+    let val = vm.run_top(entry_cl, [])?
+    let single_proto = vm.programs[slot_id.to_u64()].proto_ids.len() <= 1u64
+    let no_retained = vm.retained.len() == vm.free_retained.len()
+    let scalar_ret = !(val is .Closure(_) || val is .Array(_) || val is .Object(_))
+    let can_drop = single_proto || (no_retained && scalar_ret)
+    if cacheable {
+        if !can_drop {
+            if vm.last_run_slot is .Some(ls) && ls == slot_id {
+                vm.last_run_slot = .None
+            }
+        } else if freshly_loaded {
+            vm.last_run_slot = .Some(slot_id)
+        }
+    } else if can_drop {
+        vm.free_program(slot_id)
+    }
+    val
 }
 
 /// Compiles and runs a script.
 pub fn Vm.eval(mut vm: Vm, source: str) -> Value needs { std.sys.Clock, Host } fails { EsError } {
     vm.check_idle()?
     vm.steps = 0
-    let entry_pid = vm.append_program(compile(source)?)
-    vm.run_entry(entry_pid)?
+    let slot_id = vm.load_program_owned(compile(source)?)?
+    vm.run_entry(slot_id, false, true)?
 }
 
 /// Runs a program compiled ahead of time. The same Program can serve many VMs.
 pub fn Vm.run(mut vm: Vm, prog: Program) -> Value needs { std.sys.Clock, Host } fails { EsError } {
     vm.check_idle()?
     vm.steps = 0
-    let entry_pid = vm.append_program_ref(prog)
-    vm.run_entry(entry_pid)?
+    let loaded = vm.load_program_ref(prog)?
+    vm.run_entry(loaded.0, true, loaded.1)?
 }
 
 /// Calls a function value, such as an export or a callback a script registered.

@@ -374,7 +374,6 @@ priv fn Compiler.compile_fn(mut c: Compiler, move name: str, self_bind: bool) ->
         arity: finished.arity,
         chunk: move finished.chunk,
         captures: move finished.captures,
-        proto_base: 0u32,
     })
     c.emit_op_u16(OP_CLOSURE, pid)
     is_expr_body
@@ -395,7 +394,6 @@ priv fn Compiler.compile_implicit_callback(mut c: Compiler) fails { EsError } {
         arity: 1u16,
         chunk: move finished.chunk,
         captures: move finished.captures,
-        proto_base: 0u32,
     })
     c.emit_op_u16(OP_CLOSURE, pid)
 }
@@ -1275,7 +1273,6 @@ pub fn compile(source: str) -> Program fails { EsError } {
         arity: 0u16,
         chunk: move top.chunk,
         captures: [],
-        proto_base: 0u32,
     })
-    Program { protos: move c.protos, entry: entry }
+    Program { id: std.sync.next_unique_id(), protos: move c.protos, entry: entry }
 }

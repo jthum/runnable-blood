@@ -411,9 +411,75 @@ test "review: host-function callbacks for array methods, recovery, and string co
         assert failure(try lt_vm.eval("let a = \"${big}x\"; let b = \"${big}y\"; let i = 0; while (i < 50) { let e = a < b; i += 1; } i;")).contains("StepLimit")
         let in_vm = Vm.new(Limits { max_steps: 2000 })
         assert failure(try in_vm.eval("let a = \"${big}x\"; let xs = [\"${big}y\"]; let i = 0; while (i < 50) { let e = xs.includes(a); i += 1; } i;")).contains("StepLimit")
-        let so_vm = Vm.new(Limits { max_steps: 2000 })
+        let so_vm = Vm.new(Limits { max_steps: 2000, max_memory_bytes: 2097152 })
         assert failure(try so_vm.eval("let a = \"${big}x\"; [\"${big}y\", a, \"${big}z\", a].sort();")).contains("StepLimit")
         // Short strings and identical ids are unaffected
         assert vm.to_str(vm.eval(r#"let a = "abc"; [a == "abc", a != "abd", a < "abd", ["x", "abc"].includes(a)].join(",");"#)?) == "true,true,true,true"
+    }
+}
+
+test "vm memory: bounded eval/run/import growth, warm reuse, closure GC survival, and accounting" {
+    let c = Shared.new_mutex(Counter {})
+    defer c.release_mutex()
+    provide { std.sys.Clock.Fixed, ProbeHost(c) } {
+        let vm = Vm.new(Limits.default())
+        vm.mount("test", ["probe", "round"])
+
+        // 1. 2,000 evals (single-proto and multi-proto with inner fns) + repeated imports stay O(1)
+        for i in 0..1000 {
+            let v1 = vm.eval(r#"import { probe } from "test"; probe();"#)?
+            assert vm.to_str(v1) != ""
+            let v2 = vm.eval(r#"import { probe, round } from "test"; fn add1(x) => x + 1; add1(round(1.4));"#)?
+            assert vm.to_str(v2) == "2"
+        }
+        assert vm.host_fns.len() == 2u64
+        assert vm.programs.len() <= 2u64
+        assert vm.free_programs.len() == vm.programs.len()
+
+        // Host function deduplication: same (module, name) shares one id and compares equal
+        let h1 = vm.eval(r#"import { probe } from "test"; probe;"#)?
+        let h2 = vm.eval(r#"import { probe } from "test"; probe;"#)?
+        let h3 = vm.eval(r#"import { round } from "test"; round;"#)?
+        assert h1.strict_eq(h2, vm.heap)
+        assert !h1.strict_eq(h3, vm.heap)
+
+        // 2. Warm vm.run(prog) reuse: 2,000 runs of the same compiled Program keep 1 slot and bounded memory
+        let warm_prog = compile(r#"fn sq(x) => x * x; sq(7);"#)?
+        for _i in 0..2000 {
+            assert vm.to_str(vm.run(warm_prog)?) == "49"
+        }
+        assert vm.programs.len() <= 2u64
+        assert vm.protos.len() <= 4u64
+        assert vm.memory_used() <= vm.limits().max_memory_bytes
+        vm.gc()
+        assert vm.memory_used() < 4096u64
+
+        // 3. 500 distinct compiled Programs run via vm.run(prog) stay O(1) in slots and memory
+        for _i in 0..500 {
+            let p = compile(r#"fn f(x) => x + 1; f(41);"#)?
+            assert vm.to_str(vm.run(p)?) == "42"
+        }
+        assert vm.programs.len() <= 2u64
+        assert vm.protos.len() <= 4u64
+        vm.gc()
+        assert vm.memory_used() < 4096u64
+
+        // 4. Retained closure from an old program survives GC across many evals, then is reclaimed on release
+        let cl_v = vm.eval(r#"let k = 10; fn addk(x) => x + k; addk;"#)?
+        let cl_h = vm.retain(cl_v)?
+        for _i in 0..500 {
+            assert vm.to_str(vm.eval(r#"let a = [1, 2, 3]; a.sum();"#)?) == "6"
+        }
+        vm.gc()
+        assert vm.to_str(vm.call(vm.get(cl_h)?, [Value.Num(32.0)])?) == "42"
+        vm.release(cl_h)?
+        vm.gc()
+        assert vm.free_programs.len() == vm.programs.len()
+        assert vm.memory_used() == vm.host_fns_bytes
+
+        // 5. Program bytecode size is charged against max_memory_bytes
+        let tiny = Vm.new(Limits { max_memory_bytes: 512 })
+        let pad = repeat_str("x", 1024)
+        assert failure(try tiny.eval("\"${pad}\";")).contains("MemoryLimit")
     }
 }

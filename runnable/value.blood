@@ -128,6 +128,8 @@ priv fn ObjectObj.reindex(mut o: ObjectObj) {
     }
 }
 
+pub const DEAD_PROTO: u32 = 4294967295u32
+
 pub struct ClosureObj {
     pub proto_id: u32,
     pub captures: Vec<Value>,
@@ -404,6 +406,7 @@ pub fn Heap.mark_sweep(mut h: Heap, move roots: Vec<Value>) {
         if m_cl[i] {
             live_bytes += 32u64 + h.closures[i].captures.len() * 16u64
         } else {
+            h.closures[i].proto_id = DEAD_PROTO
             h.closures[i].captures.clear()
             h.free_closures.push(i.to_u32())
         }

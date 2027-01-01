@@ -198,15 +198,27 @@ pub struct Proto {
     pub arity: u16,
     pub chunk: Chunk,
     pub captures: Vec<CaptureDesc>,
-    pub proto_base: u32,
+    pub prog_id: u32 = 0,
 }
 
 pub struct Program {
+    pub id: u64,
     pub protos: Vec<Proto>,
     pub entry: u32,
 }
 
-pub fn Proto.clone_with_base(p: Proto, base: u32) -> Proto {
+pub fn Proto.byte_size(p: Proto) -> u64 {
+    let bytes: u64 = 64u64 + p.name.len() + p.chunk.code.len() + p.chunk.lines.len() * 8u64 + p.captures.len() * 4u64
+    for i in 0..p.chunk.consts.len() {
+        bytes += 16u64
+        if p.chunk.consts.get_view(i) is .Some(cv) {
+            if cv is .Str(s) { bytes += s.len() }
+        }
+    }
+    bytes
+}
+
+pub fn Proto.clone_proto(p: Proto) -> Proto {
     let code: Vec<u8> = []
     for i in 0..p.chunk.code.len() { code.push(p.chunk.code[i]) }
     let consts: Vec<ConstVal> = []
@@ -225,6 +237,5 @@ pub fn Proto.clone_with_base(p: Proto, base: u32) -> Proto {
         arity: p.arity,
         chunk: Chunk { code: move code, consts: move consts, lines: move lines },
         captures: move caps,
-        proto_base: base,
     }
 }
