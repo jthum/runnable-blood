@@ -1,4 +1,0 @@
-error
-RuntimeError at f (line 2): cannot access a lexical binding before initialization
-  at f (line 2)
-  at <script> (line 5)

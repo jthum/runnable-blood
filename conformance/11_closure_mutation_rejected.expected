@@ -1,0 +1,2 @@
+error
+SyntaxError (line 3): cannot assign to captured binding 'x'

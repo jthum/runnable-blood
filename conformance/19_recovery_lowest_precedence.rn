@@ -1,0 +1,4 @@
+// expect: recovered
+fn bad() { fail "no"; }
+let r = "prefix:" + bad() else "recovered";
+r;

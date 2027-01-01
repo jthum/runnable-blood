@@ -1,0 +1,9 @@
+// expect: caught:boom
+fn load() { fail "boom"; }
+fn run() {
+  let v = load() else (err) {
+    return "caught:" + err;
+  };
+  return v;
+}
+run();

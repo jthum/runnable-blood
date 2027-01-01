@@ -1,0 +1,2 @@
+// expect_error: undeclared identifier 'const'
+const x = 1;

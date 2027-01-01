@@ -1,0 +1,3 @@
+// expect: fallback
+fn load() { fail "missing"; }
+load() else "fallback";

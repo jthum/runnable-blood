@@ -1,0 +1,7 @@
+// expect: gold:20
+fn discount(tier) => match (tier) {
+  "gold" => 20,
+  "silver" => 10,
+  _ => 0,
+};
+"gold:${discount("gold")}";

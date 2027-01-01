@@ -1,0 +1,4 @@
+// expect: {"a":1,"b":"ok"}
+let s = JSON.stringify({ a: 1, b: "ok" });
+let o = JSON.parse(s);
+JSON.stringify(o);

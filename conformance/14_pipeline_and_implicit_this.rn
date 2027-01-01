@@ -1,0 +1,10 @@
+// expect: 20
+fn double(x) => x * 2;
+fn add(a, b) => a + b;
+[1, 2, 3, 4]
+  .filter(this % 2 == 0)
+  .map(this * 3)
+  .sum()
+  -> add(2)
+  -> double()
+  -> add(-20);

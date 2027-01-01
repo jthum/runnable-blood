@@ -1,0 +1,8 @@
+// expect: 3:true:true:10:6
+let xs = [1, 2, 3, 4];
+let found = xs.find(this > 2);
+let has = xs.some(this == 3);
+let all = xs.every(this > 0);
+let total = xs.reduce(fn (acc, x) => acc + x, 0);
+let flat = [[1, 2], [3]].flatMap(this).sum();
+"${found}:${has}:${all}:${total}:${flat}";

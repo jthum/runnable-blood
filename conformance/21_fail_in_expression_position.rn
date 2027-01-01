@@ -1,0 +1,9 @@
+// expect: handled:empty
+fn check(v) {
+  let x = v ?? fail "empty";
+  return x;
+}
+fn run() {
+  return check(null) else (e) { return "handled:" + e; };
+}
+run();

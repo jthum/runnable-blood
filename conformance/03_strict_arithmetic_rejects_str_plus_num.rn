@@ -1,0 +1,2 @@
+// expect_error: runtime error
+"a" + 1;

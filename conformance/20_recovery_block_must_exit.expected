@@ -1,0 +1,2 @@
+error
+SyntaxError (line 3): recovery block must exit with return or fail

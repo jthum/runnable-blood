@@ -1,1 +1,0 @@
-function f() { try { return 1 } catch (e) { return 2 } } f(); throw 'out'

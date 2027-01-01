@@ -1,0 +1,5 @@
+// expect: HELLO:true:a-b-c
+let s = "  hello  ".trim().toUpperCase();
+let ok = s.startsWith("HE") && s.endsWith("LO") && s.includes("ELL");
+let joined = "a,b,c".split(",").join("-");
+"${s}:${ok}:${joined}";

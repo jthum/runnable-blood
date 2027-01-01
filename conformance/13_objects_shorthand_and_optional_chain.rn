@@ -1,0 +1,6 @@
+// expect: ada:anon
+let name = "ada";
+let user = { name, profile: null };
+let a = user?.name ?? "x";
+let b = user?.profile?.nick ?? "anon";
+"${a}:${b}";

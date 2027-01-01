@@ -1,0 +1,6 @@
+// expect_error: recovery block must exit
+fn run() {
+  let x = 1 else { let y = 2; };
+  return x;
+}
+run();

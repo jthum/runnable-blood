@@ -1,0 +1,4 @@
+error
+RuntimeError at bad (line 2): '+' requires two numbers or two strings
+  at bad (line 2)
+  at <script> (line 3)

@@ -1,0 +1,3 @@
+error
+RuntimeError at <script> (line 2): comparison requires two numbers or two strings
+  at <script> (line 2)

@@ -1,0 +1,4 @@
+// expect_error: cannot assign to captured
+let x = 1;
+fn bump() { x += 1; }
+bump();

@@ -4,25 +4,340 @@ priv fn failure(r: Result<Value, EsError>) -> str {
     match r { .Err(e) => e.message(), .Ok(_) => "<ok>" }
 }
 
-test "stage1: core values, bindings, functions, closures, pipelines, match, loops, recovery" {
+priv fn repeat_str(s: str, n: u64) -> str {
+    let out = ""
+    for _i in 0..n { out.push(s) }
+    out
+}
+
+// ==================== SHARED TEST HOST LAYERS ====================
+
+priv struct Counter { n: u64 = 0 }
+
+priv layer ProbeHost(c: Shared<Mutex<Counter>>): Host {
+    fn resolve(req: Import) -> Resolved { req.permissive() }
+    fn call(call: HostCall, mut vm: Vm) -> Value fails { EsError } {
+        if call.name == "probe" {
+            let cur = c.with_mutex { s => s.n += 1u64; s.n }
+            return Value.Num(cur.to_f64())
+        }
+        if call.name == "round" {
+            let x = if call.args.len() > 0u64 { match call.args[0] { .Num(v) => v, _ => 0.0 } } else { 0.0 }
+            let d = if call.args.len() > 1u64 { match call.args[1] { .Num(v) => v, _ => 0.0 } } else { 0.0 }
+            let f = if d == 2.0 { 100.0 } else { 1.0 }
+            let _ = c.with_mutex { s => s.n += 1u64; s.n }
+            return Value.Num(std.f64.round(x * f) / f)
+        }
+        if call.name == "currency" {
+            let x = if call.args.len() > 0u64 { vm.to_str(call.args[0]) } else { "0" }
+            let code = if call.args.len() > 1u64 { vm.to_str(call.args[1]) } else { "" }
+            let _ = c.with_mutex { s => s.n += 1u64; s.n }
+            return vm.str_val("$code $x")?
+        }
+        if call.name == "app_fail_str" {
+            fail EsError.AppFail { msg: "host_missing" }
+        }
+        if call.name == "app_fail_obj" {
+            let o = vm.obj_new()?
+            let c_str = vm.str_val("NOT_FOUND")?
+            vm.obj_set(o, "code", c_str)?
+            fail vm.fail_app(o)
+        }
+        if call.name == "deny_op" {
+            fail EsError.ImportDenied { module: "sec", reason: "permission denied" }
+        }
+        if call.name == "gc_now" {
+            vm.gc()
+            return Value.Num(vm.memory_used().to_f64())
+        }
+        Value.Null
+    }
+}
+
+// ==================== SECTION 6: MINIMUM CONFORMANCE CHECKS ====================
+
+test "sec06: values, bindings, scope, semicolons, braces, equality, addition, absence, short-circuit" {
+    let cnt = Shared.new_mutex(Counter {})
+    defer cnt.release_mutex()
+    provide { std.sys.Clock.Fixed, ProbeHost(cnt) } {
+        let vm = Vm.new(Limits.default())
+        vm.mount("test", ["probe"])
+        // 6.1: dynamic reassignment
+        assert vm.to_str(vm.eval(r#"let a = 23; a = "ok"; a;"#)?) == "ok"
+        // 6.2: missing initializer
+        assert failure(try vm.eval(r#"let a;"#)).contains("initializer")
+        // 6.3: assignment to undeclared name
+        assert failure(try vm.eval(r#"a = 23;"#)).contains("undeclared")
+        // 6.4: use before declaration (no hoisting)
+        assert failure(try vm.eval(r#"let a = b; let b = 1;"#)).contains("undeclared")
+        // 6.5: same-scope redeclaration
+        assert failure(try vm.eval(r#"let a = 1; let a = 2;"#)).contains("redeclaration")
+        // 6.6: missing semicolon at EOF
+        assert failure(try vm.eval(r#"let a = 1"#)).contains("';'")
+        // 6.7: missing braces on if
+        assert failure(try vm.eval(r#"let x = 0; if (true) x = 1;"#)).contains("'{'")
+        // 6.8: strict equality across categories
+        assert vm.to_str(vm.eval(r#"42 == "42";"#)?) == "false"
+        assert failure(try vm.eval(r#"1 === 1;"#)).contains("no '==='")
+        // 6.9: mixed string + number addition fails
+        assert failure(try vm.eval(r#""42" + 1;"#)).contains("two numbers or two strings")
+        // 6.10: array/object reference identity
+        assert vm.to_str(vm.eval(r#"let a = []; let b = a; [a == b, a == []].join(",");"#)?) == "true,false"
+        // 6.11: missing property & out-of-bounds read yield null
+        assert vm.to_str(vm.eval(r#"let a = {}; let b = []; [a.missing == null, b[3] == null].join(",");"#)?) == "true,true"
+        // 6.12: short-circuit &&, ||, ?? skip RHS
+        let _ = vm.eval(r#"import { probe } from "test"; let r1 = false && probe(); let r2 = true || probe(); let r3 = 0 ?? probe(); [r1, r2, r3].join(",");"#)?
+        assert cnt.with_mutex { s => s.n } == 0u64
+    }
+}
+
+test "sec02-05: shadowing, references, spread, interpolation, truthiness table" {
     provide { std.sys.Clock.Fixed, Host.Strict } {
         let vm = Vm.new(Limits.default())
-        assert vm.to_str(vm.eval(r#"let a = 23; a = "ok"; a;"#)?) == "ok"
-        assert failure(try vm.eval(r#"let a;"#)).contains("initializer")
-        assert failure(try vm.eval(r#"let a = 1"#)).contains("';'")
-        assert failure(try vm.eval(r#"let x = 0; if (true) x = 1;"#)).contains("'{'")
-        assert vm.to_str(vm.eval(r#"42 == "42";"#)?) == "false"
-        assert failure(try vm.eval(r#""42" + 1;"#)).contains("two numbers or two strings")
-        assert vm.to_str(vm.eval(r#"let a = {}; let b = []; a.missing == null && b[3] == null;"#)?) == "true"
-        assert vm.to_str(vm.eval(r#"fn double(x) => x * 2; fn fact(n) => n <= 1 ? 1 : n * fact(n - 1); [double(5), fact(5)].join(",");"#)?) == "10,120"
-        assert vm.to_str(vm.eval(r#"let d = "one"; let r = fn() => d; d = "two"; r();"#)?) == "one"
-        assert failure(try vm.eval(r#"let d = 1; let w = fn() { d = 2; };"#)).contains("captured")
-        assert vm.to_str(vm.eval(r#"let orders = [{ paid: true, total: 100, tax: 10 }, { paid: false, total: 50, tax: 5 }, { paid: true, total: 40, tax: 4 }]; fn add1(x, y) => x + y; orders.filter(this.paid).map(this.total - this.tax).sum() -> add1(4);"#)?) == "130"
-        assert vm.to_str(vm.eval(r#"match (1) { "1" => "str", 1 => "num", _ => "other" };"#)?) == "num"
-        assert vm.to_str(vm.eval(r#"fn bad() { fail "boom"; } bad() else "fallback";"#)?) == "fallback"
-        assert vm.to_str(vm.eval(r#"fn bad() { fail "boom"; } fn wrap() { let v = bad() else (e) { return "got:${e}"; }; return v; } wrap();"#)?) == "got:boom"
+        // Section 2 glance example
+        let glance = vm.eval(r#"let article = { title: "  ", published: false, priority: 0 }; let title = article.title?.trim() || "Draft Post"; let published = article.published ?? true; let priority = article.priority ?? 10; let summary = "${title} has priority ${priority}."; "${summary}|${published}";"#)?
+        assert vm.to_str(glance) == "Draft Post has priority 0.|false"
+        // Section 3 block shadowing: inner initializer sees outer binding
+        assert vm.to_str(vm.eval(r#"let price = 100; let inner = 0; { let price = price - 10; price += 5; inner = price; } "${inner},${price}";"#)?) == "95,100"
+        assert failure(try vm.eval(r#"let missing = missing;"#)).contains("undeclared")
+        // Section 4 reference aliasing, shallow copy, and explicit null patch
+        let ref_res = vm.eval(r#"let article = { title: "Before", author: { name: "Ada" } }; let alias = article; alias.title = "After"; let copy = { ...article }; copy.title = "Draft"; copy.author.name = "Mira"; "${article.title},${article.author.name},${copy.title}";"#)?
+        assert vm.to_str(ref_res) == "After,Mira,Draft"
+        let patch_res = vm.eval(r#"let current = { title: "Draft", author: "Ada" }; let changes = { author: null }; let updated = { ...current, ...changes }; "${updated.title},${updated.author == null}";"#)?
+        assert vm.to_str(patch_res) == "Draft,true"
+        // Section 5 literal interpolation escape \${name} and truthiness table
+        assert vm.to_str(vm.eval(r#"let name = "Ada"; "\${name}=${name}";"#)?) == r#"${name}=Ada"#
+        let tbl = vm.eval(r#"let xs = [null, false, 0, "", " ", [], {}]; let or_r = xs.map(this || "D"); let nq_r = xs.map(this ?? "D"); [or_r[0], or_r[1], or_r[2], or_r[3], or_r[4], or_r[5].length, Object.keys(or_r[6]).length, nq_r[0], nq_r[1], nq_r[2], nq_r[3], nq_r[4]].join("|");"#)?
+        assert vm.to_str(tbl) == "D|D|D|D| |0|0|D|false|0|| "
+    }
+}
+
+// ==================== SECTION 11: FUNCTIONS, CLOSURES & COMPOSITION ====================
+
+test "sec11: functions, defaults, value-capture closures, GC survival, composition chain" {
+    let cnt = Shared.new_mutex(Counter {})
+    defer cnt.release_mutex()
+    provide { std.sys.Clock.Fixed, ProbeHost(cnt) } {
+        let vm = Vm.new(Limits.default())
+        vm.mount("test", ["probe", "round", "currency", "gc_now"])
+        // 11.1: block returning x*2 vs expression body => x*2
+        assert vm.to_str(vm.eval(r#"fn b(x) { return x * 2; } fn e(x) => x * 2; b(21) == e(21) && b(21) == 42;"#)?) == "true"
+        // 11.2: empty block returns null
+        assert vm.to_str(vm.eval(r#"fn empty() {} empty() == null;"#)?) == "true"
+        // 11.3: counting default with omitted, null, 0, false, empty string -> runs exactly twice
+        let def_r = vm.eval(r#"import { probe } from "test"; fn f(x = probe()) => x; [f(), f(null), f(0), f(false), f("")].join("|");"#)?
+        assert vm.to_str(def_r) == "1|2|0|false|"
+        assert cnt.with_mutex { s => s.n } == 2u64
+        // Left-to-right dependent defaults (section 8 window example)
+        assert vm.to_str(vm.eval(r#"fn window(start = 0, end = start + 10) => [start, end]; [window().join(","), window(5, null).join(","), window(5, 0).join(","), window(5, 8, 99).join(",")].join("|");"#)?) == "0,10|5,15|5,0|5,8"
+        // 11.4: excess arguments ignored
+        assert vm.to_str(vm.eval(r#"fn one(a) => a; one(7, 8, 9);"#)?) == "7"
+        // 11.5: reassign outer scalar after closure creation -> callback retains original value
+        assert vm.to_str(vm.eval(r#"let domain = "one.example"; let readDomain = fn() => domain; domain = "two.example"; readDomain();"#)?) == "one.example"
+        // 11.6: assign or compound-assign to captured binding -> compile error
+        assert failure(try vm.eval(r#"let domain = "a"; let f = fn() { domain = "b"; };"#)).contains("captured")
+        assert failure(try vm.eval(r#"let n = 1; let f = fn() { n += 1; };"#)).contains("captured")
+        // 11.7: modify captured collection, rebind outer local, force GC -> closure sees modified original
+        let c7 = vm.eval(r#"import { gc_now } from "test"; let box = { v: 1 }; let read = fn() => box.v; box.v = 42; box = { v: 999 }; gc_now(); read();"#)?
+        assert vm.to_str(c7) == "42"
+        // 11.8: two independent counters surviving GC between calls
+        let c8 = vm.eval(r#"import { gc_now } from "test"; fn counter() { let state = { count: 0 }; return fn() { state.count += 1; return state.count; }; } let next = counter(); let a = next(); gc_now(); let b = next(); let other = counter(); gc_now(); let c = other(); "${a},${b},${c}";"#)?
+        assert vm.to_str(c8) == "1,2,1"
+        // 11.9: revenue chain (implicit this + pipeline) vs explicit callbacks & nested calls
+        let _ = cnt.with_mutex { s => s.n = 0u64; 0u64 }
+        let r_chain = vm.eval(r#"import { round, currency } from "test"; let orders = [{ paid: true, total: 100.126, tax: 10 }, { paid: false, total: 50, tax: 5 }, { paid: true, total: 40.5, tax: 4 }]; orders.filter(this.paid).map(this.total - this.tax).sum() -> round(2) -> currency("INR");"#)?
+        let calls_chain = cnt.with_mutex { s => s.n }
+        let _ = cnt.with_mutex { s => s.n = 0u64; 0u64 }
+        let r_expl = vm.eval(r#"import { round, currency } from "test"; let orders = [{ paid: true, total: 100.126, tax: 10 }, { paid: false, total: 50, tax: 5 }, { paid: true, total: 40.5, tax: 4 }]; currency(round(orders.filter(fn(o) => o.paid).map(fn(o) => o.total - o.tax).sum(), 2), "INR");"#)?
+        let calls_expl = cnt.with_mutex { s => s.n }
+        assert vm.to_str(r_chain) == vm.to_str(r_expl)
+        assert calls_chain == calls_expl
+        assert calls_chain == 2u64
+    }
+}
+
+test "functions: direct self-recursion works, forward references and mutual recursion rejected, implicit this rules" {
+    provide { std.sys.Clock.Fixed, Host.Strict } {
+        let vm = Vm.new(Limits.default())
+        // Direct self-recursion (callee slot 0 binding)
+        assert vm.to_str(vm.eval(r#"fn fib(n) => n < 2 ? n : fib(n - 1) + fib(n - 2); fib(10);"#)?) == "55"
+        // No forward references / mutual recursion
+        assert failure(try vm.eval(r#"fn a() { return b(); } fn b() { return 1; }"#)).contains("undeclared")
+        // Implicit `this` rules: unary `!this`, nested `this.items.filter(this.paid)`, and `this` outside callback
+        assert vm.to_str(vm.eval(r#"let xs = [{ ok: true }, { ok: false }, { ok: false }]; xs.filter(!this.ok).length;"#)?) == "2"
+        assert vm.to_str(vm.eval(r#"let groups = [{ items: [{ ok: true, n: 2 }, { ok: false, n: 9 }] }, { items: [{ ok: true, n: 5 }] }]; groups.map(this.items.filter(this.ok).map(this.n).sum()).sum();"#)?) == "7"
+        assert failure(try vm.eval(r#"let x = this;"#)).contains("implicit callback")
+        // Pipeline single evaluation
+        assert vm.to_str(vm.eval(r#"let st = { calls: 0 }; fn src() { st.calls += 1; return 10; } fn add(a, b) => a + b; let r = src() -> add(5) -> add(1); "${r},${st.calls}";"#)?) == "16,1"
+    }
+}
+
+// ==================== SECTION 14: CONTROL FLOW & FAILURES ====================
+
+test "sec14: control flow, match, loops, failure propagation, all 3 recovery forms, terminal errors" {
+    let cnt = Shared.new_mutex(Counter {})
+    defer cnt.release_mutex()
+    provide { std.sys.Clock.Fixed, ProbeHost(cnt) } {
+        let vm = Vm.new(Limits.default())
+        vm.mount("test", ["probe", "app_fail_str", "app_fail_obj", "deny_op"])
+        // 14.1: braced vs unbraced if
+        assert vm.to_str(vm.eval(r#"fn f(x) { if (x) { return false; } return true; } f(true);"#)?) == "false"
+        assert failure(try vm.eval(r#"fn f(x) { if (x) return false; return true; }"#)).contains("'{'")
+        // 14.2: counting match subject + side effect in each arm -> 1 subject eval, 1 result eval
+        let m2 = vm.eval(r#"let st = { s: 0, a: 0, b: 0 }; fn subj() { st.s += 1; return "gold"; } fn hit(which) { if (which == 1) { st.a += 1; } else { st.b += 1; } return which; } let r = match (subj()) { "silver" => hit(1), "gold" => hit(2), _ => hit(1) }; "${r},${st.s},${st.a},${st.b}";"#)?
+        assert vm.to_str(m2) == "2,1,0,1"
+        // 14.3: match numeric 1 vs string "1" -> fallback runs; omitting _ is compile error
+        assert vm.to_str(vm.eval(r#"match (1) { "1" => "str", _ => "fallback" };"#)?) == "fallback"
+        assert failure(try vm.eval(r#"match (1) { 1 => "one" };"#)).contains("fallback")
+        // 14.4: continue skips item, break stops at later item
+        let lp = vm.eval(r#"let out = []; for (n in [1, 2, 3, 4, 5, 6]) { if (n == 2) { continue; } if (n == 5) { break; } out.push(n); } out.join(",");"#)?
+        assert vm.to_str(lp) == "1,3,4"
+        // 14.5: failing function through two intermediate functions -> nearest recovery runs once; uncaught reaches host
+        assert vm.to_str(vm.eval(r#"let st = { runs: 0 }; fn c() { fail "deep"; } fn b() { return c(); } fn a() { return b(); } fn mark() { st.runs += 1; return "ok"; } let r = a() else mark(); "${r},${st.runs}";"#)?) == "ok,1"
+        assert failure(try vm.eval(r#"fn c() { fail "deep"; } fn b() { return c(); } b();"#)).contains("deep")
+        // 14.6: successful false or null with counting fallback -> fallback never runs
+        let _ = cnt.with_mutex { s => s.n = 0u64; 0u64 }
+        let r6 = vm.eval(r#"import { probe } from "test"; fn retF() => false; fn retN() => null; let a = retF() else probe(); let b = retN() else probe(); "${a},${b == null}";"#)?
+        assert vm.to_str(r6) == "false,true"
+        assert cnt.with_mutex { s => s.n } == 0u64
+        // 14.7: false fallback reaches next statement; early false return skips next statement
+        let r7 = vm.eval(r#"fn bad() { fail "x"; } fn f1() { let reached = false; let v = bad() else false; reached = true; return "${v},${reached}"; } fn f2() { let reached = false; let v = bad() else { return false; }; reached = true; return "${v},${reached}"; } "${f1()}|${f2()}";"#)?
+        assert vm.to_str(r7) == "false,true|false"
+        // 14.8: recovery block fallthrough rejected at compile time
         assert failure(try vm.eval(r#"fn f() { let x = 1 else { let y = 2; }; return x; }"#)).contains("recovery block must exit")
-        assert vm.to_str(vm.eval(r#"fn f(x) => x || fail "empty"; f("") else "caught";"#)?) == "caught"
-        assert failure(try vm.eval(r#"("42" + 1) else "nope";"#)).contains("two numbers or two strings")
+        assert failure(try vm.eval(r#"fn f() { let x = 1 else (e) { if (e) { return 1; } }; return x; }"#)).contains("recovery block must exit")
+        // Error binding + host recoverable AppFail (string & structured object)
+        assert vm.to_str(vm.eval(r#"import { app_fail_str, app_fail_obj } from "test"; fn f1() { let x = app_fail_str() else (e) { return "str:${e}"; }; return x; } fn f2() { let x = app_fail_obj() else (e) { return "obj:${e.code}"; }; return x; } "${f1()}|${f2()}";"#)?) == "str:host_missing|obj:NOT_FOUND"
+        // Expression-position `|| fail` and `?? fail`
+        assert vm.to_str(vm.eval(r#"fn need(x) => x ?? fail "null_arg"; fn truthy(x) => x || fail "falsy_arg"; [need(0), need(null) else "N", truthy("") else "F"].join(",");"#)?) == "0,N,F"
+        // 14.9: runtime error, denied capability, and step budget inside recovery expression bypass else and reach host; host can start clean run after
+        assert failure(try vm.eval(r#"("42" + 1) else "swallowed";"#)).contains("two numbers or two strings")
+        assert failure(try vm.eval(r#"import { deny_op } from "test"; deny_op() else "swallowed";"#)).contains("permission denied")
+        let lim_vm = Vm.new(Limits { max_steps: 200 })
+        assert failure(try lim_vm.eval(r#"(fn() { while (true) {} })() else "swallowed";"#)).starts_with("StepLimitError")
+        // Host can start a clean run after a terminal error
+        assert lim_vm.to_str(lim_vm.eval(r#"1 + 2;"#)?) == "3"
+    }
+}
+
+// ==================== TURIN / RUNWAY / CMS HOST PROBES ====================
+
+priv struct GrantState {
+    active: bool = true,
+    reads: u64 = 0,
+}
+
+priv layer TurinHost(gs: Shared<Mutex<GrantState>>): Host {
+    fn resolve(req: Import) -> Resolved { req.permissive() }
+    fn call(call: HostCall, mut vm: Vm) -> Value fails { EsError } {
+        if call.module == "grant" && call.name == "use_grant" {
+            let ok = gs.with_mutex { s => s.active }
+            if !ok { fail EsError.ImportDenied { module: "grant", reason: "grant expired" } }
+            return vm.str_val("granted")?
+        }
+        if call.module == "db" && call.name == "read" {
+            let n = gs.with_mutex { s => s.reads += 1u64; s.reads }
+            return vm.str_val("row:$n")?
+        }
+        if call.module == "db" && call.name == "write" {
+            fail EsError.ImportDenied { module: "db", reason: "delegated peer has read-only db access" }
+        }
+        Value.Null
+    }
+}
+
+priv fn mk_ctx(mut v: Vm, entry: str) -> Value fails { EsError } {
+    let o = v.obj_new()?
+    let j = v.arr_new()?
+    let e = v.str_val(entry.clone())?
+    v.obj_set(o, "journal", j)?
+    v.obj_set(o, "entry", e)?
+    o
+}
+
+test "probes: Turin governed expiry, delegated read-only DB, isolated journal, Runway route, CMS rule" {
+    let gs = Shared.new_mutex(GrantState {})
+    defer gs.release_mutex()
+    provide { std.sys.Clock.Fixed, TurinHost(gs) } {
+        // Turin Probe 1: Governed peer review — grant expires even when captured in a closure
+        let vm1 = Vm.new(Limits.default())
+        vm1.mount("grant", ["use_grant"])
+        let _ = vm1.eval(r#"import { use_grant } from "grant"; export let review = fn() => use_grant() else "bypassed";"#)?
+        let rev = vm1.retain(vm1.get_export("review") ?? Value.Null)?
+        assert vm1.to_str(vm1.call(vm1.get(rev)?, [])?) == "granted"
+        let _ = gs.with_mutex { s => s.active = false; false }
+        assert failure(try vm1.call(vm1.get(rev)?, [])).contains("grant expired")
+        vm1.release(rev)?
+
+        // Turin Probe 2: Delegated peer capabilities — aliases/closures read OK, write is terminal and uncatchable
+        let vm2 = Vm.new(Limits.default())
+        vm2.mount("db", ["read", "write"])
+        let r2 = vm2.eval(r#"import { read } from "db"; let alias = read; let f = fn() => alias("k"); [read("a"), alias("b"), f()].join(",");"#)?
+        assert vm2.to_str(r2) == "row:1,row:2,row:3"
+        assert failure(try vm2.eval(r#"import { write } from "db"; let w = write; (fn() => w("k", "v"))() else "ignored";"#)).contains("read-only")
+
+        // Turin Probe 3: Durable journal — one compiled Program serves two isolated contexts with zero leakage
+        let prog = compile(r#"export fn handle(ctx) { ctx.journal.push(ctx.entry); return ctx.journal.join(","); }"#)?
+        let ctxA = Vm.new(Limits.default())
+        let ctxB = Vm.new(Limits.default())
+        let _ = ctxA.run(prog)?
+        let _ = ctxB.run(prog)?
+        let oa = mk_ctx(mut ctxA, "A1")?
+        let ob = mk_ctx(mut ctxB, "B1")?
+        assert ctxA.to_str(ctxA.call(ctxA.get_export("handle") ?? Value.Null, [oa])?) == "A1"
+        assert ctxB.to_str(ctxB.call(ctxB.get_export("handle") ?? Value.Null, [ob])?) == "B1"
+    }
+
+    // Runway route + CMS publication rule probes (pure script + host contract)
+    provide { std.sys.Clock.Fixed, Host.Strict } {
+        let vm = Vm.new(Limits.default())
+        let runway_out = vm.eval(r#"fn route(req) { let name = req.params?.name?.trim() || fail "missing_name"; return { status: 200, body: "Hello, ${name}" }; } let ok = route({ params: { name: "Ada" } }) else ({ status: 400 }); let bad = route({ params: { name: "  " } }) else ({ status: 400, body: "bad" }); "${ok.status}:${ok.body}|${bad.status}:${bad.body}";"#)?
+        assert vm.to_str(runway_out) == "200:Hello, Ada|400:bad"
+        let cms_out = vm.eval(r#"fn validate(article) { if (!article.title?.trim()) { fail { code: "TITLE_REQUIRED", message: "Title is required" }; } if (!article.author) { fail "Author is required"; } return true; } fn publish(article) { let ok = validate(article) else (err) { return err.code ?? err; }; let badge = match (article.state) { "draft" => "preview", "published" => "live", _ => "archived" }; return "${ok}:${badge}"; } [publish({ title: "Hi", author: "Ada", state: "published" }), publish({ title: "  ", author: "Ada", state: "draft" }), publish({ title: "Hi", author: null, state: "draft" })].join("|");"#)?
+        assert vm.to_str(cms_out) == "true:live|TITLE_REQUIRED|Author is required"
+    }
+}
+
+// ==================== LIMITS, HANDLES, MEMORY & HARDENING ====================
+
+test "hardening: limits, set_limits, set_root, handles, nesting depth, GC pressure" {
+    provide { std.sys.Clock.Fixed, Host.Strict } {
+        // set_limits synchronizes heap cap
+        let vm = Vm.new(Limits { max_memory_bytes: 65536 })
+        let low = vm.limits()
+        low.max_memory_bytes = 8192
+        vm.set_limits(low)
+        assert failure(try vm.str_val(repeat_str("a", 12000))).starts_with("MemoryLimitError")
+        let high = vm.limits()
+        high.max_memory_bytes = 65536
+        vm.set_limits(high)
+        assert vm.str_val(repeat_str("a", 12000))? is .Str(_)
+
+        // set_root clears previous exports
+        vm.set_root("rootA")
+        let _ = vm.eval(r#"export let a = 1;"#)?
+        assert vm.get_export("a").is_some()
+        vm.set_root("rootB")
+        assert vm.get_export("a").is_none()
+
+        // Preflight syntax failure resets vm.steps and abandon reclaims memory
+        let _ = vm.eval(r#"let i = 0; while (i < 30) { i += 1; }"#)?
+        assert vm.steps > 0u64
+        let _ = try vm.eval(r#"let =;"#)
+        assert vm.steps == 0u64
+
+        // Nesting depth limit
+        let deep = repeat_str("(", 400).concat("1").concat(repeat_str(")", 400)).concat(";")
+        assert failure(try vm.eval(deep)).contains("maximum nesting depth")
+
+        // Retained handles survive GC and release cleanly
+        let vm2 = Vm.new(Limits { max_memory_bytes: 32768 })
+        let s = vm2.str_val("keep_me")?
+        let h = vm2.retain(s)?
+        let _ = vm2.eval(r#"let i = 0; while (i < 200) { let o = { a: "junk" }; i += 1; }"#)?
+        vm2.gc()
+        assert vm2.to_str(vm2.get(h)?) == "keep_me"
+        vm2.release(h)?
+        assert failure(try vm2.get(h)).contains("released")
     }
 }

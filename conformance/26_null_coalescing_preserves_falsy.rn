@@ -1,0 +1,6 @@
+// expect: 0:false::ok
+let a = 0 ?? 9;
+let b = false ?? true;
+let c = "" ?? "x";
+let d = null ?? "ok";
+"${a}:${b}:${c}:${d}";

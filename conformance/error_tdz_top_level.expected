@@ -1,3 +1,0 @@
-error
-RuntimeError at <script> (line 1): cannot access a lexical binding before initialization
-  at <script> (line 1)
