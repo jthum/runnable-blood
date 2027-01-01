@@ -262,6 +262,8 @@ Measured with `/workspace/runnable-lang02/mem_probe/` on `[s1, s2, s3].sort()` w
 
 ### 9.5 Test & Verification Counts (Section 10)
 
+The fuzz results in this subsection are historical, recorded at the `pre-host-baseline` tag. See section 10 for the updated fuzzer.
+
 Verified for the pre-host baseline with Blood `0.0.28`:
 
 - **Unit tests (`cd runnable && blood test`):** **14 unit test suites**, 14/14 passed. The suites contain **172 `assert` statements**. Individual unit cases are not reported separately by the test runner.
@@ -270,3 +272,25 @@ Verified for the pre-host baseline with Blood `0.0.28`:
 - **Additional fuzz run with a temporary corpus of the 34 separated conformance scripts:** **10,000 generated cases**, of which 347 compiled and 234 completed; 0 crashes and 0 slow cases.
 
 The stripped `--release --opt z --lto full --strip-blame` size after the error-message changes (`db8a93b`) remains 280,752 B.
+
+## 10. Current-Syntax Fuzzer
+
+The external fuzzer in `fuzz/` is separate from the shipped engine and deterministic for a given seed and corpus. `fuzz/corpus.txt` contains all 34 conformance scripts and one additional Unicode and capability-import script, separated by lines containing `////`. Valid bindings use `let`; `const` is covered as rejected syntax.
+
+Commands, run from the repository root with Blood `0.0.28`:
+
+```sh
+(cd fuzz && blood build --release)
+./fuzz/runnable_fuzz 10000 1 fuzz/corpus.txt
+./fuzz/runnable_fuzz 50000 1 fuzz/corpus.txt
+./fuzz/runnable_fuzz replay 1 fuzz/corpus.txt
+```
+
+| Cases (first seed 1) | Before: compiled | Before: completed | After: compiled | After: completed |
+|---|---:|---:|---:|---:|
+| 10,000 | 3 (0.03%) | 2 (0.02%) | 9,496 (94.96%) | 9,091 (90.91%) |
+| 50,000 | 10 (0.02%) | 5 (0.01%) | 47,595 (95.19%) | 45,602 (91.20%) |
+
+Both updated runs finished with no crashes, invariant failures, or slow cases. The fuzzer checks retained results across GC and reuses each VM after running a case. Dedicated checks verify that step, memory, and call-depth limits raise the expected terminal errors and that the VM remains usable afterward.
+
+The stripped `--release --opt z --lto full --strip-blame` build of `min_host_with_final` remains 280,752 B.

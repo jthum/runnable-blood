@@ -60,6 +60,6 @@ Assessed without implementing host extensions yet:
 
 ## 5. Testing and Size Notes
 
-- **Fuzzer coverage:** The default fuzzer has limited coverage of valid Runnable 02 programs. Its generated programs still use syntax from Runnable 01, and `fuzz/corpus.txt` does not contain the `////` separator lines expected by the fuzzer, so the whole file is treated as one input.
+- **Fuzzer coverage:** The external fuzzer generates and mutates current Runnable 02 syntax, using a corpus seeded from the conformance scripts. It retains a smaller set of malformed, rejected-syntax, resource-limit, and deep-nesting cases. See `MEASUREMENTS.md` section 10 for results.
 - **Memory cap:** The VM memory cap covers VM-accounted memory only; see [`README.md`](README.md#memory-cap) for allocations outside it.
 - **Binary size:** The official incremental footprint is **221,184 B (216 KiB)** relative to `min_host_without` (59,568 B). Historical/alternative `host-plain` figures remain in [`MEASUREMENTS.md`](MEASUREMENTS.md).

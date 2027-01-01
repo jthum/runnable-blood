@@ -123,4 +123,5 @@ Requires **Blood `0.0.28`**. Run each command from the repository root.
 # Fuzzer
 (cd fuzz && blood build --release)
 ./fuzz/runnable_fuzz 10000 1 fuzz/corpus.txt
+./fuzz/runnable_fuzz replay 1 fuzz/corpus.txt
 ```
