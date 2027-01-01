@@ -40,6 +40,7 @@ Existing Runway site scripts were **not** modified. When migrating Runway to Run
 7. `undefined` checks → `null` / `?.` / `??`
 8. Reorder any hoisted helper functions so they are declared before use.
 9. Replace ES-style `import { x } from "mod";` with top-level static imports (`import mod;` or `import mod/x;` / `import integrations/mail as m;`) before any other statement; pass per-request values (`req`, `user`, `env`) as read-only automatic host bindings via `compile_with(src, env_names)` + `Bindings` + `Vm.run_with`.
+10. Declare unique host binding names to `compile_with`. For per-invocation values and dependencies, the last value supplied under the same name wins.
 
 
 ---
@@ -63,4 +64,4 @@ Assessed without implementing host extensions yet:
 
 - **Fuzzer coverage:** The external fuzzer generates and mutates current Runnable 02 syntax, using a corpus seeded from the conformance scripts. It retains a smaller set of malformed, rejected-syntax, resource-limit, and deep-nesting cases. See `MEASUREMENTS.md` section 10 for results.
 - **Memory cap:** The VM memory cap covers VM-accounted memory only; see [`README.md`](README.md#memory-cap) for allocations outside it.
-- **Binary size:** The plain host incremental footprint remains **221,184 B (216 KiB)** (+0 B vs `pre-host-baseline`) relative to `min_host_without` (59,568 B); a host exercising `compile_with`, `Bindings`, `Vm.namespace`, `Vm.host_fn`, and `Vm.run_with` (`min_host_with_bindings`) is **229,376 B (224 KiB)** (+8 KiB). Historical/alternative `host-plain` figures remain in [`MEASUREMENTS.md`](MEASUREMENTS.md).
+- **Binary size:** The plain host incremental footprint remains **221,184 B (216 KiB)** (+0 B vs `pre-host-baseline`) relative to `min_host_without` (59,568 B); a host exercising `compile_with`, `Bindings`, `Vm.namespace`, `Vm.host_fn`, and `Vm.run_with` (`min_host_with_bindings`) is **233,472 B (228 KiB)** (+12 KiB). Historical/alternative `host-plain` figures remain in [`MEASUREMENTS.md`](MEASUREMENTS.md).

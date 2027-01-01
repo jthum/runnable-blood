@@ -201,9 +201,15 @@ priv fn Compiler.unwind_to_depth(mut c: Compiler, target_depth: u32) {
     }
 }
 
+// env_names is sorted once at the start of compilation.
 priv fn Compiler.env_has(c: Compiler, name: str) -> bool {
-    for i in 0..c.env_names.len() {
-        if c.env_names[i] == name { return true }
+    let lo: u64 = 0
+    let hi = c.env_names.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let nm = c.env_names[mid]
+        if nm == name { return true }
+        if nm < name { lo = mid + 1u64 } else { hi = mid }
     }
     false
 }
@@ -1301,18 +1307,28 @@ pub fn compile(source: str) -> Program fails { EsError } {
 /// Only host bindings actually referenced by the script (including inside nested functions)
 /// are recorded in Program.bindings and allocated entry parameter slots.
 pub fn compile_with(source: str, env_names: Vec<str>) -> Program fails { EsError } {
+    compile_env(source, env_names, false)?
+}
+
+// allow_duplicates is used only by eval_with, whose environment comes from per-invocation
+// values; run-time duplicates resolve to the last value.
+priv fn compile_env(source: str, env_names: Vec<str>, allow_duplicates: bool) -> Program fails { EsError } {
     let decl_names: Vec<str> = []
     for i in 0..env_names.len() {
         let nm = env_names[i]
         if nm.len() == 0u64 {
             fail EsError.InvalidEnv { msg: "host binding name cannot be empty" }
         }
-        for j in 0..decl_names.len() {
-            if decl_names[j] == nm {
+        decl_names.push(nm.clone())
+    }
+    decl_names.sort()
+    if !allow_duplicates {
+        for i in 1..decl_names.len() {
+            if decl_names[i] == decl_names[i - 1u64] {
+                let nm = decl_names[i]
                 fail EsError.InvalidEnv { msg: "duplicate host binding name '$nm'" }
             }
         }
-        decl_names.push(nm.clone())
     }
     let lx = Lexer.new(source.clone())
     let first = lx.next()?

@@ -368,3 +368,45 @@ At `500/5`, sparse warm execution is **407 ns** (`--release`) / **685 ns** (`--o
 - **Fuzzer (updated for new `import ...;` syntax & host bindings, seed 1):**
   - 10,000 cases: **9,471 compiled (94.71%)**, **9,087 completed (90.87%)**, 0 crashes, 0 slow cases.
   - 50,000 cases: **47,477 compiled (94.95%)**, **45,597 completed (91.19%)**, 0 crashes, 0 slow cases.
+
+---
+
+## 12. Binding Validation Follow-up (`fec254a` → sorted compile-time validation)
+
+Values are medians of 5 interleaved before/after runs of the same external harness, `/workspace/runnable-lang02/bindings_bench/`, in nanoseconds per iteration. Each cell shows **before → after**. "Warm sparse" supplies only `prog.bindings`; "warm full" supplies every declared name. Section 11 retains the original measurements.
+
+### 12.1 Binary Size (Stripped)
+
+| Artifact | Flags | Before | After | Delta | vs `min_host_without` (59,568 B) | vs `host-plain` (75,952 B) |
+|---|---|---:|---:|---:|---:|---:|
+| `min_host_with_final` | `--release --opt z --lto full --strip-blame` | 280,752 B | 280,752 B | +0 B | 221,184 B (216 KiB) | 204,800 B (200 KiB) |
+| `min_host_with_bindings` | `--release --opt z --lto full --strip-blame` | 288,944 B | 293,040 B | +4,096 B | 233,472 B (228 KiB) | 217,088 B (212 KiB) |
+| `min_host_with_final` | `--release` | 526,664 B | 526,664 B | +0 B | — | — |
+| `min_host_with_bindings` | `--release` | 543,048 B | 551,240 B | +8,192 B | — | — |
+
+An experimental compile-time alternative using `std.Set` measured **280,752 B** for `min_host_with_final` and **293,040 B** for `min_host_with_bindings` under the size-optimized flags, identical to sorting. In three `--release` runs, compiling 500/5 took a median of 14,090 ns with sorting and 15,094 ns with the set; compiling 5/3 took 1,114 ns and 1,991 ns respectively. Sorting was kept.
+
+### 12.2 Sparse and Full Binding Scenarios
+
+| Build | Available/used | Compile | Cold | Warm sparse | Warm full |
+|---|---|---:|---:|---:|---:|
+| release | 0/0 | 398 → 354 | 730 → 613 | 116 → 108 | 88 → 88 |
+| release | 5/3 | 1125 → 1156 | 1741 → 1821 | 243 → 218 | 273 → 325 |
+| release | 20/3 | 1634 → 2006 | 2269 → 2815 | 237 → 209 | 781 → 396 |
+| release | 100/3 | 16929 → 5301 | 19415 → 5867 | 258 → 206 | 15704 → 1289 |
+| release | 100/50 | 36352 → 19548 | 51326 → 27483 | 10622 → 6033 | 27547 → 10789 |
+| release | 500/5 | 347689 → 16031 | 313281 → 15534 | 405 → 390 | 309032 → 5919 |
+| opt-z | 0/0 | 559 → 521 | 983 → 1061 | 173 → 178 | 145 → 144 |
+| opt-z | 5/3 | 1891 → 1975 | 2806 → 3001 | 400 → 391 | 574 → 424 |
+| opt-z | 20/3 | 3408 → 2791 | 4240 → 3974 | 604 → 469 | 1691 → 870 |
+| opt-z | 100/3 | 24825 → 6925 | 26065 → 8219 | 655 → 397 | 22872 → 2279 |
+| opt-z | 100/50 | 58997 → 29691 | 83490 → 39020 | 18211 → 9004 | 39830 → 14029 |
+| opt-z | 500/5 | 508544 → 19246 | 507916 → 22047 | 855 → 746 | 450882 → 9653 |
+
+The 500/5 case improved most: `--release` compile went from 347,689 ns to 16,031 ns, and warm full execution from 309,032 ns to 5,919 ns. Some small environments compile slightly slower because of sorting overhead. Runtime lookup is linear in the supplied entries for each required name; it does not build an index.
+
+### 12.3 Verification
+
+- **Unit tests:** 16/16 suites passed.
+- **Conformance:** 1 suite, 34/34 cases passed.
+- **Fuzzer:** 10,000 cases, seed 1: 9,471 compiled (94.71%), 9,087 completed (90.87%), 0 crashes, 0 slow cases.

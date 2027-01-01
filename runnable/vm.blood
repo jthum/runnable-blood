@@ -2039,41 +2039,21 @@ priv fn Vm.run_top(mut vm: Vm, callee: Value, move args: Vec<Value>) -> Value ne
     out.val
 }
 
+// Last injected value wins. Searches newest to oldest and stops at the first match.
+priv fn find_binding(entries: Vec<(str, Value)>, name: str) -> Option<Value> {
+    loop (i: u64 = entries.len()) {
+        if i == 0u64 { break .None }
+        let k = i - 1u64
+        if entries[k].0 == name { break .Some(entries[k].1) }
+        continue(k)
+    }
+}
+
 priv fn Vm.resolve_entry_args(vm: Vm, prog: Program, bindings: Bindings) -> Vec<Value> fails { EsError } {
-    // Validate no duplicate names or dependencies in the provided Bindings.
-    for i in 0..bindings.values.len() {
-        let nm = bindings.values[i].0
-        if nm.len() == 0u64 {
-            fail EsError.InvalidEnv { msg: "host binding name cannot be empty" }
-        }
-        for j in 0..i {
-            if bindings.values[j].0 == nm {
-                fail EsError.InvalidEnv { msg: "duplicate host binding value for '$nm'" }
-            }
-        }
-    }
-    for i in 0..bindings.deps.len() {
-        let dp = bindings.deps[i].0
-        if dp.len() == 0u64 {
-            fail EsError.InvalidEnv { msg: "dependency name cannot be empty" }
-        }
-        for j in 0..i {
-            if bindings.deps[j].0 == dp {
-                fail EsError.InvalidEnv { msg: "duplicate dependency value for '$dp'" }
-            }
-        }
-    }
     let args: Vec<Value> = []
     for i in 0..prog.imports.len() {
         let dep = prog.imports[i].dependency
-        let found: Option<Value> = .None
-        for j in 0..bindings.deps.len() {
-            if bindings.deps[j].0 == dep {
-                found = .Some(bindings.deps[j].1)
-                break
-            }
-        }
-        let .Some(v) = found else {
+        let .Some(v) = find_binding(bindings.deps, dep) else {
             fail EsError.DependencyDenied { dependency: dep.clone() }
         }
         vm.check_value(v)?
@@ -2081,14 +2061,7 @@ priv fn Vm.resolve_entry_args(vm: Vm, prog: Program, bindings: Bindings) -> Vec<
     }
     for i in 0..prog.bindings.len() {
         let name = prog.bindings[i]
-        let found: Option<Value> = .None
-        for j in 0..bindings.values.len() {
-            if bindings.values[j].0 == name {
-                found = .Some(bindings.values[j].1)
-                break
-            }
-        }
-        let .Some(v) = found else {
+        let .Some(v) = find_binding(bindings.values, name) else {
             fail EsError.MissingBinding { name: name.clone() }
         }
         vm.check_value(v)?
@@ -2146,7 +2119,7 @@ pub fn Vm.eval_with(mut vm: Vm, source: str, bindings: Bindings) -> Value needs 
     for i in 0..bindings.values.len() {
         env_names.push(bindings.values[i].0.clone())
     }
-    let prog = compile_with(source, env_names)?
+    let prog = compile_env(source, env_names, true)?
     let args = vm.resolve_entry_args(prog, bindings)?
     let slot_id = vm.load_program_owned(move prog)?
     vm.run_entry(slot_id, false, true, move args)?

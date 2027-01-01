@@ -764,21 +764,47 @@ test "host bindings negative: malformed imports, conflicts, read-only, invalid e
         // Undeclared binding rejected
         assert compile_failure(try compile_with(r#"unknown_var;"#, ["user"])).contains("undeclared")
 
-        // Invalid environment layouts (empty/duplicate env_names, duplicate Bindings, cross-VM value)
+        // Invalid environment declarations and cross-VM values
         assert compile_failure(try compile_with(r#"1;"#, [""])).contains("EnvError")
         assert compile_failure(try compile_with(r#"1;"#, ["a", "a"])).contains("EnvError")
         let p_ok = compile_with(r#"a;"#, ["a"])?
+
+        // Duplicate run-time values and dependencies: the last one wins
         let b_dup = Bindings.new()
         b_dup.inject("a", Value.Num(1.0))
+        b_dup.inject("unused", Value.Null)
         b_dup.inject("a", Value.Num(2.0))
-        assert failure(try vm.run_with(p_ok, b_dup)).contains("EnvError")
+        b_dup.inject("unused", Value.Null)
+        assert vm.to_str(vm.run_with(p_ok, b_dup)?) == "2"
+        let b_eval_dup = Bindings.new()
+        b_eval_dup.inject("a", Value.Num(1.0))
+        b_eval_dup.inject("a", Value.Num(3.0))
+        assert vm.to_str(vm.eval_with("a;", b_eval_dup)?) == "3"
+
+        let p_dep = compile(r#"import m as first, m as second; [first, second].join(",");"#)?
         let b_dup_dep = Bindings.new()
-        b_dup_dep.inject("a", Value.Num(1.0))
-        b_dup_dep.provide("m", Value.Null)
-        b_dup_dep.provide("m", Value.Null)
-        assert failure(try vm.run_with(p_ok, b_dup_dep)).contains("EnvError")
+        b_dup_dep.provide("m", Value.Num(1.0))
+        b_dup_dep.provide("m", Value.Num(2.0))
+        assert vm.to_str(vm.run_with(p_dep, b_dup_dep)?) == "2,2"
+
+        // Large unsorted environment: duplicates anywhere are rejected at compile time
+        let large_names: Vec<str> = []
+        let large_values = Bindings.new()
+        for i in 0..500 {
+            let k = 499 - i
+            large_names.push("n$k")
+            large_values.inject("n$k", Value.Num(k.to_f64()))
+        }
+        let p_large = compile_with(r#"let f = fn() => n250; [n0, f(), n499].join(",");"#, large_names)?
+        assert p_large.bindings.len() == 3u64
+        assert vm.to_str(vm.run_with(p_large, large_values)?) == "0,250,499"
+        assert compile_failure(try compile_with("let n250 = 1;", large_names)).contains("conflicts with host binding")
+        assert compile_failure(try compile_with("n500;", large_names)).contains("undeclared")
+        large_names.push("n250")
+        assert compile_failure(try compile_with("1;", large_names)).contains("duplicate host binding name")
 
         let other_vm = Vm.new(Limits.default())
+        for i in 0..100 { let _ = other_vm.str_val("padding$i")?; }
         let foreign_str = other_vm.str_val("foreign")?
         let b_foreign = Bindings.new()
         b_foreign.inject("a", foreign_str)

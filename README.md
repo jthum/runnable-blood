@@ -88,6 +88,7 @@ Strings are stored as UTF-8. String `length`, indexing, and `slice()` count Unic
     ```
     The local name defaults to the last path segment (`mail`, `slack`), or the alias after contextual `as` (`charge`). Hosts satisfy requested dependencies per invocation via `Bindings.provide(dep, value)`.
   - Both automatic host bindings and explicit imports are **read-only** (enforced at compile time; object property mutation and inner block shadowing remain allowed), **sparse** (only referenced automatic host bindings are required at runtime, inspectable via `prog.bindings` and `prog.imports`), and captured by **snapshot** in closures.
+  - Duplicate names declared to `compile_with` are compile errors. At run time, if the host calls `Bindings.inject` more than once for the same name, or `Bindings.provide` more than once for the same dependency, the **last** value wins. `eval_with` follows the same run-time rule.
   - Host namespaces are ordinary Runnable objects holding native function values (`vm.namespace("mail", ["send"])`, `vm.host_fn("mail", "send")`), so `mail.send(m)` and `let send = mail.send; send(m)` both work naturally.
 
 ## Architecture
@@ -107,7 +108,7 @@ Strings are stored as UTF-8. String `length`, indexing, and `slice()` count Unic
 
 ### Binary size
 
-The stripped size-optimized plain host with Runnable (`min_host_with_final`) is **280,752 B** (**221,184 B / 216 KiB** incremental over `min_host_without` 59,568 B; **+0 B** vs `pre-host-baseline`). A host exercising `compile_with`, `Bindings`, `Vm.namespace`, `Vm.host_fn`, and `Vm.run_with` (`min_host_with_bindings`) is **288,944 B** (**229,376 B / 224 KiB** incremental over `min_host_without`; **+8,192 B / +8 KiB** vs `pre-host-baseline`). Historical/alternative `host-plain` measurements are retained in [`MEASUREMENTS.md`](MEASUREMENTS.md).
+The stripped size-optimized plain host with Runnable (`min_host_with_final`) is **280,752 B** (**221,184 B / 216 KiB** incremental over `min_host_without` 59,568 B; **+0 B** vs `pre-host-baseline`). A host exercising `compile_with`, `Bindings`, `Vm.namespace`, `Vm.host_fn`, and `Vm.run_with` (`min_host_with_bindings`) is **293,040 B** (**233,472 B / 228 KiB** incremental over `min_host_without`; **+12,288 B / +12 KiB** vs `pre-host-baseline`). Historical/alternative `host-plain` measurements are retained in [`MEASUREMENTS.md`](MEASUREMENTS.md).
 
 ## Building & running
 
