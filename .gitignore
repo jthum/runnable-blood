@@ -9,3 +9,8 @@
 *.dylib
 .blood-cache/
 .DS_Store
+/benches/runnable_benches
+/cli/runnable_cli
+/conformance_runner/runnable_conformance
+/fuzz/runnable_fuzz
+/examples/order_created/order_created
