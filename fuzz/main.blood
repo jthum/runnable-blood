@@ -1,11 +1,11 @@
 namespace runnable_fuzz
 
-// External fuzzer for runnable. Feeds mutated corpus programs, generated programs,
-// random tokens, deep nesting, and oversized inputs through compile + run.
-// Any crash aborts the process; slow cases are reported as hangs.
+// External fuzzer for Runnable 02. Feeds generated programs, mutated corpus
+// programs, invalid inputs, deep nesting, and resource-limit cases through
+// compile + run. Any crash or violated invariant aborts the process.
 //
-//   runnable-fuzz [CASES] [FIRST_SEED] [CORPUS]
-//   runnable-fuzz replay SEED [CORPUS]      print one case and run it
+//   runnable_fuzz [CASES] [FIRST_SEED] [CORPUS]
+//   runnable_fuzz replay SEED [CORPUS]
 
 @derive(Copy)
 priv struct Rng { s: u64 }
@@ -30,24 +30,28 @@ priv fn Rng.one(mut r: Rng, choices: str) -> str {
     r.pick(choices.split("|"))
 }
 
+
 priv struct Pool {
     corpus: Vec<str>,
-    tokens: Vec<str>,
-    atoms: Vec<str>,
-    methods: Vec<str>,
-    ops: Vec<str>,
-    nests: Vec<str>,
+    negative: Vec<str>,
 }
 
-priv fn Pool.new(move corpus: Vec<str>) -> Pool {
-    Pool {
-        corpus: move corpus,
-        tokens: "let fn return if else match while for in fail import from export as with true false null this break continue x y f o a 1 0 2.5 \"s\" \"é\" \"$${ } => -> ( ) [ ] { } , . ... : ; ? ?. ?? = += -= *= /= == != < <= > >= + - * / % ! && || \\ \" /* // _".split(" "),
-        atoms: "x y a o s f 0 1 -1 3 2.5 9007199254740993 100000000000000000000 (1/0) (0/0) (-1/0) 18446744073709551616 1152921504606846976 'ab' '' 'é😀' '{\"k\":[1,2.5e3,null]}' '[1,{\"k\":2.5e3},null]' '{\"k\":\"a\"}' true null undefined JSON Math x 1 2 a s".split(" "),
-        methods: "filter map flatMap find reduce some every includes slice sort join push trim split replace toLowerCase toUpperCase startsWith endsWith keys values entries isArray parse stringify floor min m g".split(" "),
-        ops: "+ - * / % == != < <= > >= && || ??".split(" "),
-        nests: "(@)|[@]|([...@])|({k: @})|!(@)|(fn(b) => @)|(fn(){ return @; })|Math.max(@)|(true ? @ : 0)|x[@]|(x = @)|\"$${@}\"|{@}|if (true) { @ }|while (x) { @ }|for (q in [1]) { @ }|(@ else 1)|(1 + (@))".split("|"),
+priv fn Pool.new(entries: Vec<str>) -> Pool {
+    let corpus: Vec<str> = []
+    let negative: Vec<str> = []
+    for i in 0..entries.len() {
+        let e = entries[i].trim()
+        if e.len() == 0u64 { continue }
+        if e.starts_with("// expect_error:") {
+            negative.push(e)
+        } else {
+            corpus.push(e)
+        }
     }
+    if corpus.len() == 0u64 {
+        corpus.push("let corpus_value = [3, 1, 2]; corpus_value.sort();")
+    }
+    Pool { corpus: move corpus, negative: move negative }
 }
 
 priv fn rep(s: str, n: u64) -> str {
@@ -56,146 +60,560 @@ priv fn rep(s: str, n: u64) -> str {
     out
 }
 
-priv fn gen_expr(mut r: Rng, p: Pool, depth: u64) -> str {
-    if depth == 0u64 { return r.pick(p.atoms) }
-    let d = depth - 1u64
-    let k = r.below(15u64)
-    let e1 = gen_expr(mut r, p, d)
-    let e2 = if k < 12u64 { gen_expr(mut r, p, d) } else { "" }
+priv fn edge(mut r: Rng) -> str {
+    r.pick(["(0 / 0)",
+        "(1 / 0)",
+        "(-1 / 0)",
+        "(-0)",
+        "0",
+        "1e308",
+        "(-1e308)",
+        "5e-324",
+        "1e309",
+        "9007199254740993",
+        "18446744073709551616",
+        "(-2.5)",
+        "0.1"])
+}
+
+priv fn json_lit(mut r: Rng) -> str {
+    r.pick(["\"{\\\"a\\\":[1,2],\\\"b\\\":\\\"é😀\\\"}\"",
+        "\"[null,true,false,-0,1e308]\"",
+        "\"\\\"日本語\\\"\"",
+        "\"[]\"",
+        "\"null\""])
+}
+
+priv fn interp(mut r: Rng) -> str {
+    let n = num(mut r, 1u64)
+    let t = text(mut r, 1u64)
+    let d = "$"
+    let literal = "\\${d}{literal}\""
+    let left = "\"${d}{"
+    let right = "}"
+    "${left}${n}${right}:é😀:${d}{${t}${right}${literal}"
+}
+
+priv fn num(mut r: Rng, depth: u64) -> str {
+    if depth == 0u64 || r.below(4u64) == 0u64 {
+        return r.pick(["x",
+        "1",
+        "0",
+        "2",
+        "3",
+        "(-1)",
+        "2.5",
+        "a.length",
+        "o.first"])
+    }
+    let a1 = num(mut r, depth - 1u64)
+    let a2 = num(mut r, depth - 1u64)
+    let k = r.below(8u64)
     match k {
-        0u64 | 1u64 => "($e1 ${r.pick(p.ops)} $e2)",
-        3u64 => "${r.one("JSON|Object|Array|Math|o|a")}.${r.pick(p.methods)}($e1)",
-        2u64 => "s.${r.pick(p.methods)}($e1, $e2)",
-        4u64 => "a.${r.pick(p.methods)}(fn(z) => $e1, $e2)",
-        5u64 => "[$e1, ...a, $e2]",
-        6u64 => "({k: $e1, m: $e2, ...o})",
-        7u64 => "($e1)[$e2]",
-        8u64 => "($e1 ? $e2 : ${r.pick(p.atoms)})",
-        9u64 => "\"$${$e1}-$${$e2}\"",
-        10u64 => "(fn(z) => $e1)($e2)",
-        11u64 => "($e1)?.[ $e2 ]",
-        12u64 => "f($e1)",
-        13u64 => "${r.one("!|-|+")}($e1)",
-        _ => r.pick(p.atoms),
+        0u64 => "(${a1} + ${a2}) % 19",
+        1u64 => "(${a1} - ${a2})",
+        2u64 => "(${a1} * ${a2}) % 17",
+        3u64 => "Math.abs(${a1})",
+        4u64 => "(${a1} -> double_num()) % 11",
+        5u64 => "Math.max(${a1}, ${a2})",
+        6u64 => "match (${a1} % 2) { 0 => ${a2}, _ => 1 }",
+        _ => "s.length",
     }
 }
 
-priv fn gen_stmt(mut r: Rng, p: Pool, depth: u64, mut id: u64) -> str {
-    id += 1u64
-    let me = id
-    let e1 = gen_expr(mut r, p, 2u64)
-    let k = r.below(if depth == 0u64 { 9u64 } else { 17u64 })
-    let d = if depth == 0u64 { 0u64 } else { depth - 1u64 }
-    let b = if k >= 9u64 { gen_block(mut r, p, d, mut id) } else { "" }
-    match k {
-        0u64 => "x = $e1;",
-        1u64 => "x ${r.one("+=|-=|*=|/=")} $e1;",
-        2u64 => "a[${r.pick(p.atoms)}] = $e1;",
-        3u64 => "a.push($e1); a.push(o);",
-        4u64 => "o[$e1] = f; o.m = fn(z) => $e1;",
-        5u64 => "if ($e1) { fail o; }",
-        6u64 => "y = a.sort(); y = a.reduce(fn(i, j) => [i, j], 0); y = [send, o.m].map(send);",
-        7u64 => "keep = $e1;",
-        8u64 => "x = $e1; f = fn() => x;",
-        9u64 => "if ($e1) { $b } else { y = $e1; }",
-        10u64 => "while (n < 8) { n += 1; let w$me = $e1; f = fn() => w$me; $b if (w$me) { break; } }",
-        11u64 => "for (q$me in a) { n += 1; f = fn() => q$me; if (n > 30) { break; } $b if (q$me) { continue; } }",
-        12u64 | 13u64 => "y = (fn() { let w$me = $e1; f = fn() => w$me; $b return w$me; })() else 0;",
-        14u64 => "fn g$me(z = $e1) { $b if (z) { return z; } return y; } keep = g$me(1);",
-        15u64 => "let d$me = match ($e1) { 0 => 1, \"a\" => 2, _ => 3 }; y = d$me;",
-        _ => "for (q$me in [1, 2]) { if (q$me) { x = $e1; } }",
+priv fn text(mut r: Rng, depth: u64) -> str {
+    if depth == 0u64 || r.below(4u64) == 0u64 {
+        return r.pick(["s",
+        "\"é😀\"",
+        "\"日本語\"",
+        "\"\"",
+        "\"αβγ\"",
+        "words[0]"])
+    }
+    let a1 = text(mut r, depth - 1u64)
+    let a2 = text(mut r, depth - 1u64)
+    let k = r.below(7u64)
+    let combined = match k {
+        0u64 => "(${a1} + ${a2})",
+        1u64 => "${a1}.toUpperCase()",
+        2u64 => "${a1}.toLowerCase()",
+        3u64 => "${a1}.slice(0, 8)",
+        4u64 => "(${a1} -> encode_json())",
+        5u64 => "${a1}.replace(\"é\", \"日本\")",
+        _ => "${a1}.split(\"\").join(\"-\")",
+    }
+    "${combined}.slice(0, 16)"
+}
+
+priv fn gen_stmt(mut r: Rng, depth: u64) -> str {
+    if depth > 0u64 && r.below(8u64) == 0u64 {
+        let inner = gen_stmt(mut r, depth - 1u64)
+        let k = r.below(4u64)
+        match k {
+            0u64 => "if (x >= 0) {\n${inner}\n} else {\nx = 1;\n}",
+            1u64 => "{\n${inner}\n}",
+            2u64 => "for (fz_item in [1, 2]) {\n${inner}\n}",
+            _ => "for (fz_key, fz_val in { a: 1, b: 2 }) {\n${inner}\n}",
+        }
+    } else {
+        gen_leaf(mut r)
     }
 }
 
-priv fn gen_block(mut r: Rng, p: Pool, depth: u64, mut id: u64) -> str {
-    let out = ""
-    let count = 1u64 + r.below(3u64)
+priv fn gen_leaf(mut r: Rng) -> str {
+    let k = r.below(35u64)
+    if (k == 0u64) {
+        let v0 = num(mut r, 2u64)
+        return "{\nlet local = ${v0}; { let local = local + 1; x = local; } x = local % 7;\n}"
+    }
+    else if (k == 1u64) {
+        return "{\nfn step(n, inc = 2) { return n + inc; } x = (x -> step(1) -> step()) % 11;\n}"
+    }
+    else if (k == 2u64) {
+        let v0 = r.below(9u64)
+        return "{\nfn rec(n) { if (n <= 0) { return 1; } return n + rec(n - 1); } results.push(rec(${v0}));\n}"
+    }
+    else if (k == 3u64) {
+        return "{\nlet saved = x; let get = fn () => saved + 1; x = (x + 2) % 9; results.push(get());\n}"
+    }
+    else if (k == 4u64) {
+        return "{\nlet inc = fn (v) => v * 2; x = (x -> inc() -> double_num()) % 13;\n}"
+    }
+    else if (k == 5u64) {
+        return "{\nresults.push(a.filter(!this || this > 0).filter(this >= 0).map(this * 2).sort()); results.push(a.map(-this).sort());\n}"
+    }
+    else if (k == 6u64) {
+        let v0 = num(mut r, 1u64)
+        return "{\nx = match (x % 3) { 0 => ${v0}, 1 => 4, 2 => -2, _ => 1 };\n}"
+    }
+    else if (k == 7u64) {
+        let v0 = text(mut r, 1u64)
+        return "{\ns = match (words[0]) { \"é\" => ${v0}, \"日本語\" => \"日本\", _ => s.toUpperCase() };\n}"
+    }
+    else if (k == 8u64) {
+        return "{\nfn risky(v) { if (v > 2) { fail { code: \"large\" }; } return v; } x = risky(x) else 1;\n}"
+    }
+    else if (k == 9u64) {
+        return "{\nfn failer(v) { if (v == 0) { fail \"zero\"; } return v; }\nfn recover(v) { let z = failer(v) else (err) { return \"caught:\" + err; }; return z; }\nfn wrapper() { let z = failer(x) else { return 0; }; return z; }\nresults.push(recover(0)); results.push(recover(x)); results.push(wrapper());\n}"
+    }
+    else if (k == 10u64) {
+        return "{\nfor (item in a.slice(0, 5)) { if (item == 1) { continue; } if (item > 100) { break; } x += item; } x = x % 17;\n}"
+    }
+    else if (k == 11u64) {
+        return "{\nlet keys = []; for (k, v in o) { if (k == \"skip\") { continue; } keys.push(k); x += v; } x = x % 17; results.push(keys);\n}"
+    }
+    else if (k == 12u64) {
+        return "{\nfor (i, item in a.slice()) { if (i > 4) { break; } o[\"k\" + JSON.stringify(i)] = item; let f = fn () => i; results.push(f()); }\n}"
+    }
+    else if (k == 13u64) {
+        return "{\nlet w = 0; let fs = []; while (w < 3) { let captured = w; fs.push(fn () => captured); w += 1; } results.push(fs.map(fn (f) => f()).sum());\n}"
+    }
+    else if (k == 14u64) {
+        let v0 = num(mut r, 1u64)
+        return "{\nlet sorted = a.sort(); results.push(sorted == a.sort()); a = [${v0}, 2, 1, 3]; results.push(a.sort());\n}"
+    }
+    else if (k == 15u64) {
+        return "{\nlet items = [{ id: 1, p: 2, name: \"é\" }, { id: 2, p: 1, name: \"a\" }, { id: 3, p: 2, name: \"é\" }]; results.push(items.sortBy(this.p).map(this.id)); results.push(items.sortBy(-this.p)); results.push(items.sortBy(this.name));\n}"
+    }
+    else if (k == 16u64) {
+        let v0 = text(mut r, 2u64)
+        return "{\nwords = [${v0}, \"é\", \"日本\", \"abc\"].sort(); s = words[0];\n}"
+    }
+    else if (k == 17u64) {
+        return "{\nresults.push([type(null), type(x), type(s), type(a), type(o), type(true), type(emit), type(type)]);\n}"
+    }
+    else if (k == 18u64) {
+        return "{\nlet data = { x, s, a, nested: [null, true, false], ...o }; let encoded = JSON.stringify(data); let decoded = JSON.parse(encoded); results.push(type(decoded)); results.push(decoded.x);\n}"
+    }
+    else if (k == 19u64) {
+        let v0 = json_lit(mut r)
+        return "{\nlet decoded = JSON.parse(${v0}); results.push(type(decoded)); results.push(JSON.stringify(decoded));\n}"
+    }
+    else if (k == 20u64) {
+        return "{\nfn parse_bad() { if (true) { fail \"bad json\"; } return JSON.parse(\"{}\"); } results.push(type(fn () => parse_bad())); results.push(parse_bad() else null);\n}"
+    }
+    else if (k == 21u64) {
+        let v0 = text(mut r, 2u64)
+        return "{\nlet t = ${v0}; results.push([t.length, t.toLowerCase(), t.toUpperCase(), t.slice(1), t.slice(-2), t.split(\"\")]); s = t.slice(0, 12);\n}"
+    }
+    else if (k == 22u64) {
+        return "{\nlet t = \"  αβγ—δεζ😀—héllo  \".trim(); results.push([t.includes(\"日本語\"), t.startsWith(\"α\"), t.endsWith(\"héllo\"), t.split(\"—\").join(\"/\"), t.replace(\"😀\", \"é\")]);\n}"
+    }
+    else if (k == 23u64) {
+        let v0 = text(mut r, 1u64)
+        let v1 = interp(mut r)
+        return "{\nlet t = ${v0}; results.push(t[0]); results.push(t[100]); s = ${v1};\n}"
+    }
+    else if (k == 24u64) {
+        let v0 = edge(mut r)
+        return "{\nlet edge = ${v0}; results.push([edge, edge == edge, type(edge), JSON.stringify([edge]), Math.abs(edge), Math.floor(edge)]);\n}"
+    }
+    else if (k == 25u64) {
+        let v0 = edge(mut r)
+        return "{\nlet edge = ${v0}; results.push(s.slice(edge)); results.push(a.slice(edge, 2)); results.push(edge + 1); results.push(edge % 3);\n}"
+    }
+    else if (k == 26u64) {
+        let v0 = edge(mut r)
+        return "{\nlet edge = ${v0}; results.push([edge, edge].length); results.push([0, -0, 1e308, -1e308].sort()); if (edge != edge) { results.push(\"NaN\"); } else { let sorted = [edge, 1].sort(); results.push(sorted.length); }\n}"
+    }
+    else if (k == 27u64) {
+        let v0 = num(mut r, 1u64)
+        return "{\nresults.push(emit(${v0})); results.push([1, 2] -> emit());\n}"
+    }
+    else if (k == 28u64) {
+        return "{\nresults.push(a.map(emit)); results.push(deny(x) else \"host failure\");\n}"
+    }
+    else if (k == 29u64) {
+        return "{\nfn host_recover() { let v = deny(s) else (err) { return err; }; return v; } results.push(host_recover());\n}"
+    }
+    else if (k == 30u64) {
+        let v0 = num(mut r, 1u64)
+        return "{\na.push(${v0}); a = a.slice(-6); results.push(a.reduce(fn (acc, v) => acc + v, 0));\n}"
+    }
+    else if (k == 31u64) {
+        return "{\nresults.push([[1, 2], [3]].flatMap(this)); results.push(a.find(this > 2)); results.push(a.some(this == x)); results.push(a.every(this != 0)); results.push(a.includes(x));\n}"
+    }
+    else if (k == 32u64) {
+        return "{\no.first = (o.first + 1) % 5; let missing = null; results.push(missing?.name ?? \"absent\"); results.push(o?.first ?? 0); results.push(a[9] ?? -1); results.push(Object.keys(o));\n}"
+    }
+    else if (k == 33u64) {
+        return "{\nlet cycle = { value: x }; cycle.self = cycle; results.push(type(cycle)); let nested = { a: [1, [2, [3]]] }; results.push(JSON.stringify(nested));\n}"
+    }
+    else {
+        return "{\nif (x > 3) { x -= 1; } else if (x == 0) { x = 2; } else { x += 0.5; } results.push([x && true, false || x, null ?? s]);\n}"
+    }
+    ""
+}
+
+
+priv fn generated_body(mut r: Rng, count: u64) -> str {
+    let out = "let x = 3;\nlet s = \"café—日本語😀\";\nlet a = [3, 1, 2];\nlet words = [\"é\", \"日本\", \"abc\"];\nlet o = { first: 1, second: 2 };\nlet results = [];\nfn encode_json(v) => JSON.stringify(v);\nfn double_num(v) => v * 2;\n"
     for _i in 0..count {
-        let s = gen_stmt(mut r, p, depth, mut id)
-        out.push("$s\n")
+        out.push(gen_stmt(mut r, 1u64))
+        out.push("\n")
     }
+    out.push("return results;\n")
     out
 }
 
-priv fn gen_program(mut r: Rng, p: Pool) -> str {
-    let id: u64 = 0
-    let out = "import { send } from \"mail\"\nimport { run, get } from \"mod\" with { k: \"1\" }\n"
-    out.push("let x = 1; let y = 'y'; let n = 0; let keep; let z = 2; const a = [3, 1, 2]; const o = { k: 1, m: (z) => z }; let s = 'héllo,wörld'; let f = (z) => z;\n")
-    if r.below(2u64) == 0u64 { out.push("f = send;\n") }
-    if r.below(2u64) == 0u64 { out.push("s = run(o);\nexport { s as first }\n") }
-    // Exported steps run independently, so one runtime error does not end the case.
-    for k in 0..6 {
-        let body = gen_block(mut r, p, 2u64, mut id)
-        out.push("export function step$k() { $body; return [x, f(), keep] }\n")
+priv fn wrap_fn(name: str, body: str) -> str {
+    "fn ${name}() {\n${body}\n}\n"
+}
+
+priv fn gen_program(mut r: Rng) -> str {
+    let count = 3u64 + r.below(6u64)
+    let body = generated_body(mut r, count)
+    "import { send as emit, reject as deny } from \"mail\";\n${wrap_fn("fz_main", body)}fz_main();\n"
+}
+
+priv fn alnum(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+priv fn digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+// Change complete numeric literals or simple string literals, preserving syntax.
+priv fn mutate_literals(mut r: Rng, src: str) -> str {
+    let starts: Vec<u64> = []
+    let ends: Vec<u64> = []
+    let kinds: Vec<u64> = []
+    let bytes: [u8] = src
+    let i: u64 = 0
+    let comment = false
+    let safe_skip = false
+    while i < src.len() {
+        let b = bytes[i]
+        if i == 0u64 || bytes[i - 1u64] == 10u8 {
+            let line_end = i
+            while line_end < src.len() && bytes[line_end] != 10u8 { line_end += 1u64 }
+            let line = src[i..line_end]
+            safe_skip = line.contains("JSON.parse(") || line.contains("$${") || line.starts_with("import ")
+        }
+        if comment {
+            if b == 10u8 { comment = false }
+            i += 1u64
+            continue
+        }
+        if b == '/' && i + 1u64 < src.len() && bytes[i + 1u64] == '/' {
+            comment = true
+            i += 2u64
+            continue
+        }
+        if b == '"' {
+            let start = i
+            i += 1u64
+            let simple = true
+            while i < src.len() && bytes[i] != '"' {
+                if bytes[i] == 92u8 {
+                    simple = false
+                    i += 1u64
+                } else if bytes[i] == '$' {
+                    simple = false
+                }
+                i += 1u64
+            }
+            if i < src.len() {
+                i += 1u64
+                if simple && src[start..i] != "\"mail\"" && !safe_skip {
+                    starts.push(start)
+                    ends.push(i)
+                    kinds.push(1u64)
+                }
+            }
+            continue
+        }
+        if digit(b) {
+            let start = i
+            i += 1u64
+            while i < src.len() {
+                let ch = bytes[i]
+                if digit(ch) || ch == '.' || ch == 'e' || ch == 'E' {
+                    i += 1u64
+                } else if (ch == '+' || ch == '-') && (bytes[i - 1u64] == 'e' || bytes[i - 1u64] == 'E') {
+                    i += 1u64
+                } else {
+                    break
+                }
+            }
+            if !safe_skip && (start == 0u64 || !alnum(bytes[start - 1u64])) {
+                starts.push(start)
+                ends.push(i)
+                kinds.push(0u64)
+            }
+            continue
+        }
+        if alnum(b) {
+            while i < src.len() && alnum(bytes[i]) { i += 1u64 }
+            continue
+        }
+        i += 1u64
     }
-    out.push(gen_block(mut r, p, 1u64, mut id))
-    out.push("export const res = [x, y, keep];\n[x, y, a, keep]\n")
-    out
+    if starts.len() == 0u64 { return src.clone() }
+    let at = r.below(starts.len())
+    let replacement = if kinds[at] == 0u64 {
+        r.pick(["0",
+        "1",
+        "2",
+        "3",
+        "4",
+        "5",
+        "7",
+        "10",
+        "2.5"])
+    } else {
+        r.pick(["\"café\"",
+        "\"日本語😀\"",
+        "\"a,b,c\"",
+        "\"ÉCOLE\"",
+        "\"α—β\"",
+        "\"\""])
+    }
+    "${src[0u64..starts[at]]}${replacement}${src[ends[at]..src.len()]}"
 }
 
 priv fn mutate(mut r: Rng, p: Pool) -> str {
-    let src = if r.below(3u64) == 0u64 { gen_program(mut r, p) } else { r.pick(p.corpus) }
+    let from_generated = r.below(4u64) == 0u64
+    let src = if from_generated {
+        let g = gen_program(mut r)
+        let prefix = "import { send as emit, reject as deny } from \"mail\";\n"
+        g[prefix.len()..g.len()].clone()
+    } else {
+        r.pick(p.corpus)
+    }
     let rounds = 1u64 + r.below(3u64)
     for _i in 0..rounds {
-        let at = src.floor_char_boundary(r.below(src.len()))
-        let end = src.floor_char_boundary(at + r.below(24u64))
-        let next = src[..at].clone()
-        let k = r.below(6u64)
-        if k == 0u64 { next.push(src[end..]) }
-        else if k <= 2u64 { next.push(" ${r.pick(p.tokens)} "); next.push(src[at..]) }
-        else if k == 3u64 { next.push(src[at..end]); next.push(src[at..]) }
-        else if k == 4u64 {
-            let other = r.pick(p.corpus)
-            next.push(other[other.floor_char_boundary(r.below(other.len()))..])
-        } else { next.push("  ${r.pick(p.atoms)} "); next.push(src[end..]) }
-        src = move next
+        src = mutate_literals(mut r, src)
     }
-    src
-}
-
-priv fn soup(mut r: Rng, p: Pool) -> str {
-    let out = "let x, y, f, o, a;\n"
-    let count = r.below(60u64)
-    for _i in 0..count {
-        out.push(r.pick(p.tokens))
-        if r.below(4u64) != 0u64 { out.push(" ") }
+    let extra = generated_body(mut r, 1u64 + r.below(2u64))
+    let wrapped = wrap_fn("fz_extra", extra)
+    let out = "import { send as emit, reject as deny } from \"mail\";\n"
+    if r.below(3u64) == 0u64 && !src.contains("import {") {
+        out.push(wrap_fn("fz_corpus", "${src}\nreturn null;\n"))
+        out.push("fz_corpus();\n")
+    } else {
+        out.push(src)
+        out.push("\n")
     }
+    out.push(wrapped)
+    out.push("fz_extra();\n")
     out
 }
 
-priv fn nested(mut r: Rng, p: Pool) -> str {
-    let shape = r.pick(p.nests).split("@")
-    let depth = 1u64 + r.below(if r.below(2u64) == 0u64 { 300u64 } else { 3000u64 })
-    let close = shape[shape.len() - 1u64].clone()
-    "let x = 1;\n".concat(rep(shape[0], depth)).concat("1").concat(rep(close, if r.below(5u64) == 0u64 { 0u64 } else { depth }))
+priv fn raw_mutate(mut r: Rng, p: Pool) -> str {
+    let src = if r.below(2u64) == 0u64 { gen_program(mut r) } else { r.pick(p.corpus) }
+    let at = src.floor_char_boundary(r.below(src.len()))
+    let end = src.floor_char_boundary(if at + 16u64 < src.len() { at + 16u64 } else { src.len() })
+    let k = r.below(3u64)
+    if k == 0u64 {
+        "${src[0u64..at]}${src[end..src.len()]}"
+    } else if k == 1u64 {
+        let token = r.pick(["const",
+        "let",
+        "fn",
+        "{",
+        "}",
+        "(",
+        ")",
+        "\"",
+        "\"é😀\"",
+        "\"\\uZZZZ\"",
+        "$${",
+        "->",
+        "else",
+        "fail",
+        "?"])
+        "${src[0u64..at]}${token}${src[end..src.len()]}"
+    } else {
+        src[0u64..at].clone()
+    }
 }
 
-priv fn numbered(pattern: str, n: u64) -> str {
+priv fn soup(mut r: Rng) -> str {
+    let tokens: Vec<str> = ["let",
+        "const",
+        "fn",
+        "return",
+        "if",
+        "else",
+        "match",
+        "while",
+        "for",
+        "in",
+        "fail",
+        "import",
+        "from",
+        "as",
+        "true",
+        "false",
+        "null",
+        "this",
+        "break",
+        "continue",
+        "x",
+        "0",
+        "1.5",
+        "\"é😀\"",
+        "(",
+        ")",
+        "[",
+        "]",
+        "{",
+        "}",
+        ";",
+        ",",
+        "=>",
+        "->",
+        "+",
+        "=="]
     let out = ""
-    for i in 0..n { out.push(pattern.replace("#", "$i")) }
+    let count = r.below(40u64)
+    for _i in 0..count {
+        out.push(r.pick(tokens))
+        out.push(" ")
+    }
     out
+}
+
+priv fn invalid(mut r: Rng, p: Pool) -> str {
+    if p.negative.len() > 0u64 && r.below(2u64) == 0u64 {
+        return r.pick(p.negative)
+    }
+    r.pick(["const c = 1;",
+        "let x = 1; { const c = x; }",
+        "let x = 1; fn change() { x = 2; } change();",
+        "{ import { send } from \"mail\"; }",
+        "import { missing } from \"mail\";",
+        "import { send } from \"unmounted\";",
+        "for (x in { a: 1 }) {}",
+        "for (k, v in 42) {}",
+        "[1, \"2\"].sort();",
+        "[0 / 0].sort();",
+        "[{ p: null }].sortBy(this.p);",
+        "JSON.parse(\"{\");",
+        "fn failer() { fail \"done\"; } failer();",
+        "export let x = 1;"])
+}
+
+
+priv fn nested(mut r: Rng) -> str {
+    let opens: Vec<str> = ["(",
+        "[",
+        "({k: ",
+        "!(",
+        "(1 + ",
+        "(fn () => ",
+        "match (1) { _ => ",
+        "(0 else ",
+        "if (true) { ",
+        "for (fz_k, fz_v in {a: 1}) { ",
+        "(fn (fz_p) => "]
+    let closes: Vec<str> = [")",
+        "]",
+        "})",
+        ")",
+        ")",
+        ")",
+        "}",
+        ")",
+        " }",
+        " }",
+        " )(1)"]
+    let shape = r.below(opens.len())
+    let choice = r.below(20u64)
+    let depth = if choice < 15u64 { 1u64 + r.below(24u64) }
+        else if choice < 18u64 { 25u64 + r.below(100u64) }
+        else if choice == 18u64 { 200u64 + r.below(100u64) }
+        else { 300u64 + r.below(2700u64) }
+    if shape == 8u64 || shape == 9u64 {
+        return "${rep(opens[shape], depth)}let fz_value = 1;${rep(closes[shape], depth)}\n1;\n"
+    }
+    let close_depth = if choice == 19u64 && r.below(3u64) == 0u64 { depth - 1u64 } else { depth }
+    "${rep(opens[shape], depth)}1${rep(closes[shape], close_depth)};"
+}
+
+priv fn limit_source(kind: u64) -> str {
+    match kind {
+        0u64 => "let fz_n = 0; for (fz_k, fz_v in { a: 1 }) { while (true) { fz_n += fz_v; } }",
+        1u64 => "let fz_s = \"é😀abcdefghij\"; while (true) { fz_s = fz_s + fz_s; }",
+        _ => "fn fz_rec(n) { return fz_rec(n + 1); } [1, 2].map(fn (v) => fz_rec(v));",
+    }
+}
+
+priv fn limit_case(mut r: Rng) -> str {
+    let kind = r.below(3u64)
+    if r.below(2u64) == 0u64 { return limit_source(kind) }
+    let n = 50u64 + r.below(150u64)
+    match kind {
+
+        0u64 => "let fz_a = []; let fz_i = 0; while (fz_i < ${n}) { fz_a.push(${n} - fz_i); fz_i += 1; } fz_a.sort();",
+        1u64 => " let fz_text = \"é😀abcdefghij\"; let fz_i = 0; while (fz_i < 5) { fz_text = fz_text + fz_text; fz_i += 1; } fz_text.length;",
+        _ => "fn fz_sum(n) { if (n == 0) { return 0; } return 1 + fz_sum(n - 1); } fz_sum(10);",
+    }
 }
 
 priv fn huge(mut r: Rng) -> str {
-    let k = r.below(15u64)
-    let n = 1000u64 + r.below(5000u64)
-    let interp = "$".concat("{1}x")
+    let n = 100u64 + r.below(400u64)
+    let k = r.below(5u64)
     match k {
-        0u64 => "'${rep("ab", n * 20u64)}'.length",
-        1u64 => rep("9", n),
-        2u64 => "[${rep("1,", n)}]",
-        3u64 => "({${numbered("k#:#,", n)}})",
-        4u64 => "const o = {}; o${rep("?.a", n / 4u64)}",
-        5u64 => "0${rep("+1", n)}",
-        6u64 => "`${rep(interp, n)}`",
-        7u64 => "const g = (${numbered("p#,", 300u64)}) => 1; g(${rep("1,", 250u64)})",
-        8u64 => "${numbered("let v# = #;", n)} const g = () => 0${numbered("+v#", n)}; g()",
-        9u64 => "const [${numbered("d# = #,", n / 10u64)}] = []",
-        10u64 => "const a = []; let i = 0; while (i < $n) { a.push($n - i); i += 1 } a.sort()",
-        11u64 => "let a = ['0123456789']; let i = 0; while (i < 50) { a = [a, a]; i += 1 } ${r.one("''+a|JSON.stringify(a)|a.join(a)|({})[a]|throw a")}",
-        12u64 => "let s = 'x'; while (true) s = s + s",
-        13u64 => "function f() { [1].map(x => f()) } f()",
-        _ => "import { ${numbered("s#,", n / 10u64)} send } from 'mail' with { ${numbered("a#: 'v',", 200u64)} }",
+        0u64 => "\"${rep("é😀", n)}\".length;",
+        1u64 => "[${rep("1,", n)}].sort();",
+        2u64 => {
+            let out = "({"
+            for i in 0..n {
+                out.push("k${i}: ${i},")
+            }
+            "${out}});"
+        }
+        3u64 => "${rep("9", n)};",
+        _ => {
+            let out = "let fz_total = 0;\n"
+            for i in 0..n {
+                out.push("let fz_v${i} = 1; fz_total += fz_v${i};\n")
+            }
+            "${out}fz_total;"
+        }
     }
 }
 
@@ -203,21 +621,25 @@ priv fn make_case(seed: u64, p: Pool) -> str {
     let r = Rng { s: (seed % 1000000007u64) * 2654435761u64 + 88172645463325252u64 }
     let _ = r.below(1u64)
     let k = r.below(100u64)
-    if k < 40u64 { gen_program(mut r, p) }
-    else if k < 78u64 { mutate(mut r, p) }
-    else if k < 90u64 { soup(mut r, p) }
-    else if k < 99u64 { nested(mut r, p) }
+    if k < 50u64 { gen_program(mut r) }
+    else if k < 84u64 { mutate(mut r, p) }
+    else if k < 90u64 { nested(mut r) }
+    else if k < 93u64 { limit_case(mut r) }
+    else if k < 96u64 { invalid(mut r, p) }
+    else if k < 98u64 { raw_mutate(mut r, p) }
+    else if k < 99u64 { soup(mut r) }
     else { huge(mut r) }
 }
 
-priv layer FuzzHost(move seed: u64, corpus: Vec<str>): runnable.Host {
+priv layer FuzzHost(seed: u64): runnable.Host {
     let calls: std.cell.Cell<u64> = std.cell.Cell.new(0u64)
     fn call(call: runnable.HostCall, mut vm: runnable.Vm) -> runnable.Value fails { runnable.EsError } {
         let n = calls.get() + 1u64
         calls.set(n)
-        // GC stress at host transitions, plus the occasional host failure.
         if n <= 20u64 && (seed + n) % 3u64 == 0u64 { vm.gc() }
-        if n == 40u64 && seed % 5u64 == 0u64 { fail runnable.EsError.AppFail { msg: "host gave up" } }
+        if call.name == "reject" {
+            fail runnable.EsError.AppFail { msg: "host rejected input" }
+        }
         let arr = vm.arr_new()?
         let who = vm.str_val(call.module.clone())?
         vm.arr_push(arr, who)?
@@ -231,19 +653,80 @@ priv fn broken() {
     assert false
 }
 
-// Returns 0 when compilation failed, 1 when the run failed, 2 when it succeeded.
-priv fn run_case(seed: u64, src: str, p: Pool) -> u64 needs { std.sys.Clock } {
+priv fn new_vm(limits: runnable.Limits) -> runnable.Vm {
+    let vm = runnable.Vm.new(limits)
+    vm.mount("mail", ["send", "reject"])
+    vm
+}
+
+priv fn normal_limits() -> runnable.Limits {
+    runnable.Limits { max_steps: 20000, max_memory_bytes: 1048576, max_call_depth: 64, max_duration_ms: 1000 }
+}
+
+priv fn check_reuse(mut vm: runnable.Vm, seed: u64) needs { std.sys.Clock } {
+    vm.gc()
+    vm.set_limits(normal_limits())
+    let result = provide { FuzzHost(seed) } {
+        try vm.eval("let fz_fresh = [3, 1, 2]; let fz_out = []; for (k, v in fz_fresh.sort()) { fz_out.push(v); } fz_out.join(\",\");")
+    }
+    match result {
+        .Ok(v) => { if vm.to_str(v) != "1,2,3" { broken() } }
+        .Err(_) => broken()
+    }
+}
+
+// Each limit must terminate with its own error, even inside a recovery expression.
+priv fn check_limit(seed: u64, kind: u64) needs { std.sys.Clock } {
+    let vm = new_vm(runnable.Limits { max_steps: 500, max_memory_bytes: 16384, max_call_depth: 8, max_duration_ms: 1000 })
+    let src = "fn fz_limit() { ${limit_source(kind)} } fz_limit() else null;"
+    let result = provide { FuzzHost(seed) } { try vm.eval(src) }
+    match result {
+        .Ok(_) => broken()
+        .Err(e) => {
+            let msg = e.message()
+            let expected = match kind {
+                0u64 => "StepLimitError:",
+                1u64 => "MemoryLimitError:",
+                _ => "CallDepthLimitError:",
+            }
+            if !msg.starts_with(expected) { broken() }
+        }
+    }
+    if vm.memory_used() > 16384u64 { broken() }
+    check_reuse(mut vm, seed)
+}
+
+// Returns 0 when compilation failed, 1 when the run failed, 2 when it succeeded,
+// and 3 when execution timed out.
+priv fn run_case(seed: u64, src: str) -> u64 needs { std.sys.Clock } {
+    let limits = normal_limits()
+    let vm = new_vm(limits)
+    // Exercise limits periodically on a separate VM, without changing case statistics.
+    if seed % 50u64 == 0u64 {
+        check_limit(seed, 0u64)
+        check_limit(seed, 1u64)
+        check_limit(seed, 2u64)
+    }
     let prog = match try runnable.compile(src) {
         .Ok(prog) => move prog,
-        .Err(_) => return 0u64,
-    }
-    let vm = runnable.Vm.new(runnable.Limits { max_steps: 20000, max_memory_bytes: if seed % 2u64 == 0u64 { 16384u64 } else { 262144u64 }, max_call_depth: 64, max_duration_ms: 1000 })
-    vm.mount("mail", ["send"])
-    vm.mount("hooks", ["on"])
-    let outcome = provide { FuzzHost(seed, p.corpus) } { try vm.run(prog) }
-    match outcome {
         .Err(e) => {
             let _ = e.message()
+            let failed = provide { FuzzHost(seed) } { try vm.eval(src) }
+            if failed.is_ok() { broken() }
+            check_reuse(mut vm, seed)
+            return 0u64
+        }
+    }
+    let outcome = provide { FuzzHost(seed) } { try vm.run(prog) }
+    if vm.memory_used() > limits.max_memory_bytes { broken() }
+    let timed_out = match outcome {
+        .Err(e) => e.message().starts_with("TimeoutError:")
+        .Ok(_) => false
+    }
+    let status = match outcome {
+        .Err(e) => {
+            let _ = e.message()
+            if timed_out { 3u64 } else { 1u64 }
         }
         .Ok(val) => {
             let before = vm.to_str(val)
@@ -256,14 +739,24 @@ priv fn run_case(seed: u64, src: str, p: Pool) -> u64 needs { std.sys.Clock } {
                 let _ = try vm.release(h)
                 if (try vm.get(h)).is_ok() { broken() }
             }
+            2u64
         }
     }
-    vm.gc()
-    if outcome.is_ok() { 2u64 } else { 1u64 }
+    check_reuse(mut vm, seed)
+    status
 }
 
 priv fn arg_num(args: Vec<str>, i: u64, fallback: u64) -> u64 {
     if i < args.len() { std.num.parse_u64(args[i]) ?? fallback } else { fallback }
+}
+
+priv fn percent(n: u64, total: u64) -> str {
+    if total == 0u64 { return "0.00" }
+    let bp = n * 10000u64 / total
+    let whole = bp / 100u64
+    let frac = bp % 100u64
+    let pad = if frac < 10u64 { "0" } else { "" }
+    "${whole}.${pad}${frac}"
 }
 
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, runnable.Host } fails { std.sys.IoError, std.Malformed } {
@@ -274,8 +767,9 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Cloc
     let first = arg_num(args, 1u64, 1u64)
     if replay {
         let src = make_case(first, pool)
-        std.sys.Stdio.write_out("$src\n")?
-        std.sys.Stdio.write_out("// outcome ${run_case(first, src, pool)}\n")?
+        std.sys.Stdio.write_out("${src}\n")?
+        let outcome = run_case(first, src)
+        std.sys.Stdio.write_out("// outcome ${outcome}\n")?
         return 0u8
     }
     let cases = arg_num(args, 0u64, 20000u64)
@@ -283,22 +777,25 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Cloc
     let compiled: u64 = 0
     let ran: u64 = 0
     let hangs: u64 = 0
-    // Deepest import chain followed by the deepest parse, on every run.
-    let _ = run_case(0u64, "import { a } from 'chain'", pool)
+    for kind in 0..3 {
+        check_limit(first, kind)
+    }
     for seed in first..(first + cases) {
-        if seed % 1000u64 == 0u64 { std.sys.Stdio.write_out("seed $seed\n")? }
+        if seed % 1000u64 == 0u64 { std.sys.Stdio.write_out("seed ${seed}\n")? }
         let src = make_case(seed, pool)
         let t0 = std.sys.Clock.now()
-        let outcome = run_case(seed, src, pool)
+        let outcome = run_case(seed, src)
         let ms = (std.sys.Clock.now() - t0) / 1000000u64
         if outcome > 0u64 { compiled += 1u64 }
         if outcome == 2u64 { ran += 1u64 }
-        if ms > 3000u64 {
+        if ms > 3000u64 || outcome == 3u64 {
             hangs += 1u64
-            std.sys.Stdio.write_out("slow: seed $seed took $ms ms\n")?
+            std.sys.Stdio.write_out("slow: seed ${seed} took ${ms} ms\n")?
         }
     }
     let secs = (std.sys.Clock.now() - started) / 1000000000u64
-    std.sys.Stdio.write_out("cases=$cases compiled=$compiled completed=$ran slow=$hangs seconds=$secs\n")?
+    let cpct = percent(compiled, cases)
+    let rpct = percent(ran, cases)
+    std.sys.Stdio.write_out("cases=${cases} compiled=${compiled} (${cpct}%) completed=${ran} (${rpct}%) slow=${hangs} seconds=${secs}\n")?
     if hangs > 0u64 { 1u8 } else { 0u8 }
 }

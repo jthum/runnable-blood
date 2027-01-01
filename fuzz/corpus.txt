@@ -1,28 +1,215 @@
-let x = 1 + 2 * 3;
-let s = "hello ${x}";
+// expect: true
+let n = 42;
+let f = 3.5;
+let b = true;
+let s = "hello";
+let z = null;
+n == 42 && f == 3.5 && b && !false && s == "hello" && z == null && !(0 == false) && !(1 == "1") && !("" == false);
+////
+// expect: Ada:42:$x:hi
+let name = "Ada";
+let age = 42;
+let raw = "  hi  ".trim();
+"${name}:${age}:\$x:${raw}";
+////
+// expect_error: runtime error
+"a" + 1;
+////
+// expect_error: runtime error
+"2" < 10;
+////
+// expect: 15
+let x = 10;
+let y = 5;
+{
+  let x = 100;
+  y += 0;
+}
+x + y;
+////
+// expect_error: undeclared identifier 'const'
+const x = 1;
+////
+// expect_error: undefined variable
+foo();
+fn foo() => 1;
+////
+// expect: 120
+fn fact(n) {
+  if (n <= 1) { return 1; }
+  return n * fact(n - 1);
+}
+fact(5);
+////
+// expect_error: undefined variable
+fn a(n) { if (n == 0) { return 0; } return b(n - 1); }
+fn b(n) { if (n == 0) { return 1; } return a(n - 1); }
+a(2);
+////
+// expect: 30
+let fns = [];
+let i = 0;
+while (i < 3) {
+  let v = i * 10;
+  fns.push(fn () => v);
+  i += 1;
+}
+fns[0]() + fns[1]() + fns[2]();
+////
+// expect_error: cannot assign to captured
+let x = 1;
+fn bump() { x += 1; }
+bump();
+////
+// expect: 12
+let xs = [1, 2, 3, 4, 5, 6];
+xs.filter(this % 2 == 0).map(this).sum();
+////
+// expect: ada:anon
+let name = "ada";
+let user = { name, profile: null };
+let a = user?.name ?? "x";
+let b = user?.profile?.nick ?? "anon";
+"${a}:${b}";
+////
+// expect: 20
+fn double(x) => x * 2;
 fn add(a, b) => a + b;
-add(10, 20);
-fn fact(n) { if (n <= 1) { return 1; } return n * fact(n - 1); }
-fact(6);
-[1, 2, 3, 4].filter(this > 1).map(this * 2).sum();
-[1, 2, 3].reduce(fn (a, b) => a + b, 0);
-[[1, 2], [3]].flatMap(this).join(",");
-let u = { name: "Ada", scores: [10, 20] };
-u?.scores?[1] ?? 0;
-let r = match (u.name) { "Ada" => 1, "Bob" => 2, _ => 0 };
-fn risky(n) { if (n < 0) { fail "neg"; } return n * 2; }
-risky(-1) else 0;
-fn wrap() { let v = risky(-1) else (e) { return "err:" + e; }; return v; }
-wrap();
-fn check(v) { return v ?? fail "missing"; }
-check(null) else "fallback";
-let total = 0;
-for (n in [1, 2, 3, 4, 5]) { if (n == 3) { continue; } if (n == 5) { break; } total += n; }
-total;
-let i = 0; while (i < 5) { i += 1; } i;
-fn inc(x) => x + 1;
-10 -> inc() -> add(5);
-let a = 1; let f = fn (y) => a + y; a = 99; f(2);
-JSON.parse(JSON.stringify({ ok: true, items: [1, null, "x"] }));
-Math.max(Math.abs(-5), Math.floor(3.9));
-"  a,b,c  ".trim().toUpperCase().split(",").join("-");
+[1, 2, 3, 4]
+  .filter(this % 2 == 0)
+  .map(this * 3)
+  .sum()
+  -> add(2)
+  -> double()
+  -> add(-20);
+////
+// expect: gold:20
+fn discount(tier) => match (tier) {
+  "gold" => 20,
+  "silver" => 10,
+  _ => 0,
+};
+"gold:${discount("gold")}";
+////
+// expect: 12
+let sum = 0;
+for (x in [2, 4, 5, 6, 8]) {
+  if (x == 5) { continue; }
+  if (x == 8) { break; }
+  sum += x;
+}
+sum;
+////
+// expect: fallback
+fn load() { fail "missing"; }
+load() else "fallback";
+////
+// expect: caught:boom
+fn load() { fail "boom"; }
+fn run() {
+  let v = load() else (err) {
+    return "caught:" + err;
+  };
+  return v;
+}
+run();
+////
+// expect: recovered
+fn bad() { fail "no"; }
+let r = "prefix:" + bad() else "recovered";
+r;
+////
+// expect_error: recovery block must exit
+fn run() {
+  let x = 1 else { let y = 2; };
+  return x;
+}
+run();
+////
+// expect: handled:empty
+fn check(v) {
+  let x = v ?? fail "empty";
+  return x;
+}
+fn run() {
+  return check(null) else (e) { return "handled:" + e; };
+}
+run();
+////
+// expect_error: RuntimeError
+fn bad() { return "a" + 1; }
+bad() else "nope";
+////
+// expect_error: syntax error
+var x = 1;
+////
+// expect_error: syntax error
+1 === 1;
+////
+// expect_error: syntax error
+let s = 'hi';
+////
+// expect: 0:false::ok
+let a = 0 ?? 9;
+let b = false ?? true;
+let c = "" ?? "x";
+let d = null ?? "ok";
+"${a}:${b}:${c}:${d}";
+////
+// expect: HELLO:true:a-b-c
+let s = "  hello  ".trim().toUpperCase();
+let ok = s.startsWith("HE") && s.endsWith("LO") && s.includes("ELL");
+let joined = "a,b,c".split(",").join("-");
+"${s}:${ok}:${joined}";
+////
+// expect: 3:4:3:5:2:9
+let a = Math.floor(3.9);
+let b = Math.ceil(3.1);
+let c = Math.round(3.4);
+let d = Math.abs(-5);
+let e = Math.min(2, 9);
+let f = Math.max(2, 9);
+"${a}:${b}:${c}:${d}:${e}:${f}";
+////
+// expect: 3:true:true:10:6
+let xs = [1, 2, 3, 4];
+let found = xs.find(this > 2);
+let has = xs.some(this == 3);
+let all = xs.every(this > 0);
+let total = xs.reduce(fn (acc, x) => acc + x, 0);
+let flat = [[1, 2], [3]].flatMap(this).sum();
+"${found}:${has}:${all}:${total}:${flat}";
+////
+// expect: {"a":1,"b":"ok"}
+let s = JSON.stringify({ a: 1, b: "ok" });
+let o = JSON.parse(s);
+JSON.stringify(o);
+////
+// expect: null,bool,number,string,array,object,function,function,object
+fn f() => 1;
+let t = type;
+[type(null), type(true), type(42), type("hi"), type([1]), type({ a: 1 }), type(f), t(type), type(Math)].join(",");
+////
+// expect: 1,2,10,20|a,b,c|3,1,2
+let nums = [10, 2, 20, 1];
+let strs = ["c", "a", "b"];
+let orig = [3, 1, 2];
+let _ = orig.sort();
+"${nums.sort().join(",")}${"|"}${strs.sort().join(",")}${"|"}${orig.join(",")}";
+////
+// expect_error: sort requires homogeneous numbers or strings
+[1, "2"].sort();
+////
+// expect: b,a,c|a,c,b
+let items = [{ id: "a", p: 2 }, { id: "b", p: 1 }, { id: "c", p: 2 }];
+let asc = items.sortBy(this.p).map(this.id).join(",");
+let desc = items.sortBy(-this.p).map(this.id).join(",");
+"${asc}|${desc}";
+////
+// expect: unicode and key-value iteration
+import { send as seed_emit } from "mail";
+let data = { "café": "ÉCOLE", second: "日本語😀", third: "αβγ" };
+let out = [];
+for (k, v in data) { out.push(k + ":" + v.toLowerCase()); }
+for (i, v in out.sort()) { seed_emit(i); }
+JSON.stringify(JSON.parse(JSON.stringify(out)));
