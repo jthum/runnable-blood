@@ -239,3 +239,73 @@ pub fn Proto.clone_proto(p: Proto) -> Proto {
         captures: move caps,
     }
 }
+
+// Compile-time built-in method IDs carried by OP_CALL_METHOD alongside the
+// constant-pool name index (kept for object-method resolution and error messages).
+pub const MID_UNKNOWN: u8 = 0
+pub const MID_PUSH: u8 = 1
+pub const MID_SUM: u8 = 2
+pub const MID_JOIN: u8 = 3
+pub const MID_INCLUDES: u8 = 4
+pub const MID_SLICE: u8 = 5
+pub const MID_FILTER: u8 = 6
+pub const MID_MAP: u8 = 7
+pub const MID_FLAT_MAP: u8 = 8
+pub const MID_FIND: u8 = 9
+pub const MID_SOME: u8 = 10
+pub const MID_EVERY: u8 = 11
+pub const MID_REDUCE: u8 = 12
+pub const MID_SORT_BY: u8 = 13
+pub const MID_SORT: u8 = 14
+pub const MID_TRIM: u8 = 15
+pub const MID_TO_LOWER: u8 = 16
+pub const MID_TO_UPPER: u8 = 17
+pub const MID_REPLACE: u8 = 18
+pub const MID_SPLIT: u8 = 19
+pub const MID_STARTS_WITH: u8 = 20
+pub const MID_ENDS_WITH: u8 = 21
+pub const MID_STRINGIFY: u8 = 22
+pub const MID_PARSE: u8 = 23
+pub const MID_KEYS: u8 = 24
+pub const MID_FLOOR: u8 = 25
+pub const MID_CEIL: u8 = 26
+pub const MID_ROUND: u8 = 27
+pub const MID_ABS: u8 = 28
+pub const MID_MIN: u8 = 29
+pub const MID_MAX: u8 = 30
+
+pub fn lookup_method_id(name: str) -> u8 {
+    match name {
+        "push" => MID_PUSH,
+        "sum" => MID_SUM,
+        "join" => MID_JOIN,
+        "includes" => MID_INCLUDES,
+        "slice" => MID_SLICE,
+        "filter" => MID_FILTER,
+        "map" => MID_MAP,
+        "flatMap" => MID_FLAT_MAP,
+        "find" => MID_FIND,
+        "some" => MID_SOME,
+        "every" => MID_EVERY,
+        "reduce" => MID_REDUCE,
+        "sortBy" => MID_SORT_BY,
+        "sort" => MID_SORT,
+        "trim" => MID_TRIM,
+        "toLowerCase" => MID_TO_LOWER,
+        "toUpperCase" => MID_TO_UPPER,
+        "replace" => MID_REPLACE,
+        "split" => MID_SPLIT,
+        "startsWith" => MID_STARTS_WITH,
+        "endsWith" => MID_ENDS_WITH,
+        "stringify" => MID_STRINGIFY,
+        "parse" => MID_PARSE,
+        "keys" => MID_KEYS,
+        "floor" => MID_FLOOR,
+        "ceil" => MID_CEIL,
+        "round" => MID_ROUND,
+        "abs" => MID_ABS,
+        "min" => MID_MIN,
+        "max" => MID_MAX,
+        _ => MID_UNKNOWN,
+    }
+}

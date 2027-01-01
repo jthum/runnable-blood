@@ -501,7 +501,7 @@ test "string borrows: comparisons, sort, methods, property get/set, join, concat
         // Object property get/set (update existing & insert new) and index get/set
         assert vm.to_str(vm.eval(r#"let o = { a: 1, b: 2 }; o.a = 10; o.c = 30; let k = "b"; o[k] = 20; o["d"] = 40; "${o.a},${o[k]},${o.c},${o.d}";"#)?) == "10,20,30,40"
         // Object method call (OP_PREP_METHOD + OP_CALL_METHOD closure fast path)
-        assert vm.to_str(vm.eval(r#"let o = { f: fn (x) => x * 2 }; o.f(21);"#)?) == "42"
+        assert vm.to_str(vm.eval(r#"let o = { f: fn (x) => x * 2, map: fn (x) => x + 1, trim: fn () => "custom" }; "${o.f(21)},${o.map(9)},${o.trim()}";"#)?) == "42,10,custom"
         // JSON.parse (moved src, no double clone)
         assert vm.to_str(vm.eval(r#"let p = JSON.parse("{\"k\":\"v\",\"n\":7}"); "${p.k}:${p.n}";"#)?) == "v:7"
     }

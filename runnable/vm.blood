@@ -759,21 +759,21 @@ priv fn Vm.push_iter_step(mut vm: Vm) fails { EsError } {
 // Returns true if handled (either finished immediately or pushed a CallbackIter frame).
 priv fn Vm.try_start_array_iter(
     mut vm: Vm,
-    method: str,
+    mid: u8,
     aid: u32,
     cb_id: u32,
     cb_host: bool,
     start: u64,
     argc: u64,
 ) -> bool fails { EsError } {
-    let kind = if method == "filter" { IterKind.Filter }
-        else if method == "map" { IterKind.Map }
-        else if method == "flatMap" { IterKind.FlatMap }
-        else if method == "find" { IterKind.Find }
-        else if method == "some" { IterKind.Some }
-        else if method == "every" { IterKind.Every }
-        else if method == "reduce" { IterKind.Reduce }
-        else if method == "sortBy" { IterKind.SortBy }
+    let kind = if mid == MID_FILTER { IterKind.Filter }
+        else if mid == MID_MAP { IterKind.Map }
+        else if mid == MID_FLAT_MAP { IterKind.FlatMap }
+        else if mid == MID_FIND { IterKind.Find }
+        else if mid == MID_SOME { IterKind.Some }
+        else if mid == MID_EVERY { IterKind.Every }
+        else if mid == MID_REDUCE { IterKind.Reduce }
+        else if mid == MID_SORT_BY { IterKind.SortBy }
         else { return false }
 
     let n = vm.heap.arr_len(aid)
@@ -1029,10 +1029,10 @@ priv fn Heap.shallow_size(h: Heap, v: Value) -> u64 {
 
 // Rough bytes of native work a built-in call will do. Methods driven by a
 // callback are charged through the callback's own steps.
-priv fn Vm.builtin_work(vm: Vm, recv: Value, method: str, arg_start: u64, argc: u64) -> u64 {
+priv fn Vm.builtin_work(vm: Vm, recv: Value, mid: u8, arg_start: u64, argc: u64) -> u64 {
     match recv {
         .Str(sid) => vm.heap.str_len(sid),
-        .Array(aid) => if method == "join" || method == "includes" || method == "slice" || method == "sum" { vm.heap.arr_len(aid) * 16u64 } else { 0u64 },
+        .Array(aid) => if mid == MID_JOIN || mid == MID_INCLUDES || mid == MID_SLICE || mid == MID_SUM { vm.heap.arr_len(aid) * 16u64 } else { 0u64 },
         .JsonGlobal => if argc > 0u64 { vm.heap.shallow_size(vm.stack[arg_start]) } else { 0u64 },
         .ObjectGlobal => if argc > 0u64 { vm.heap.shallow_size(vm.stack[arg_start]) } else { 0u64 },
         _ => 0u64,
@@ -1070,13 +1070,15 @@ priv fn Vm.concat_top(mut vm: Vm) needs { std.sys.Clock } fails { EsError } {
 priv fn Vm.call_builtin(
     mut vm: Vm,
     recv: Value,
-    method: str,
+    mid: u8,
+    proto_id: u32,
+    cid: u16,
     arg_start: u64,
     argc: u64,
 ) -> ExecOut needs { std.sys.Clock, Host } fails { EsError } {
     match recv {
         .Array(aid) => {
-            if method == "push" {
+            if mid == MID_PUSH {
                 let n = argc
                 loop (i: u64 = 0) {
                     if i >= n { break }
@@ -1085,7 +1087,7 @@ priv fn Vm.call_builtin(
                 }
                 return ExecOut { val: Value.Num(vm.heap.arr_len(aid).to_f64()), unwound: false }
             }
-            if method == "sum" {
+            if mid == MID_SUM {
                 let n = vm.heap.arr_len(aid)
                 let acc = 0.0
                 for i in 0..n {
@@ -1094,7 +1096,7 @@ priv fn Vm.call_builtin(
                 }
                 return ExecOut { val: Value.Num(acc), unwound: false }
             }
-            if method == "join" {
+            if mid == MID_JOIN {
                 let joined = if argc > 0u64 && !(vm.stack[arg_start + 0] is .Null) {
                     if vm.stack[arg_start + 0] is .Str(sep_id) {
                         if vm.heap.strings.get_view(sep_id.to_u64()) is .Some(sep) {
@@ -1112,7 +1114,7 @@ priv fn Vm.call_builtin(
                 let sv = vm.heap.alloc_str(move joined)?
                 return ExecOut { val: sv, unwound: false }
             }
-            if method == "includes" {
+            if mid == MID_INCLUDES {
                 let target = if argc > 0u64 { vm.stack[arg_start + 0] } else { Value.Null }
                 let n = vm.heap.arr_len(aid)
                 let found = loop (i: u64 = 0) {
@@ -1124,7 +1126,7 @@ priv fn Vm.call_builtin(
                 }
                 return ExecOut { val: Value.Bool(found), unwound: false }
             }
-            if method == "slice" {
+            if mid == MID_SLICE {
                 let n = vm.heap.arr_len(aid)
                 let s_idx = if argc > 0u64 && vm.stack[arg_start + 0] is .Num(x) { clamp_slice_idx(x, n) } else { 0u64 }
                 let e_idx = if argc > 1u64 && vm.stack[arg_start + 1] is .Num(y) { clamp_slice_idx(y, n) } else { n }
@@ -1137,29 +1139,31 @@ priv fn Vm.call_builtin(
                 }
                 return ExecOut { val: out_arr, unwound: false }
             }
-            if method == "filter" || method == "map" || method == "flatMap" || method == "find" || method == "some" || method == "every" || method == "reduce" || method == "sortBy" {
+            if mid == MID_FILTER || mid == MID_MAP || mid == MID_FLAT_MAP || mid == MID_FIND || mid == MID_SOME || mid == MID_EVERY || mid == MID_REDUCE || mid == MID_SORT_BY {
+                let method = vm.read_const_str(proto_id, cid)
                 fail vm.rt_err("array.$method requires a function callback")
             }
-            if method == "sort" {
+            if mid == MID_SORT {
                 let sorted = vm.stable_sort_by_keys(aid, aid)?
                 return ExecOut { val: sorted, unwound: false }
             }
+            let method = vm.read_const_str(proto_id, cid)
             fail vm.rt_err("unknown array method '$method'")
         }
         .Str(sid) => {
-            if method == "trim" {
+            if mid == MID_TRIM {
                 let out_s = if vm.heap.strings.get_view(sid.to_u64()) is .Some(s) { s.trim() } else { "" }
                 return ExecOut { val: vm.heap.alloc_str(move out_s)?, unwound: false }
             }
-            if method == "toLowerCase" {
+            if mid == MID_TO_LOWER {
                 let out_s = if vm.heap.strings.get_view(sid.to_u64()) is .Some(s) { std.text.lower(s) } else { "" }
                 return ExecOut { val: vm.heap.alloc_str(move out_s)?, unwound: false }
             }
-            if method == "toUpperCase" {
+            if mid == MID_TO_UPPER {
                 let out_s = if vm.heap.strings.get_view(sid.to_u64()) is .Some(s) { std.text.upper(s) } else { "" }
                 return ExecOut { val: vm.heap.alloc_str(move out_s)?, unwound: false }
             }
-            if method == "replace" {
+            if mid == MID_REPLACE {
                 let from = if argc > 0u64 { vm.stack[arg_start + 0].stringify(vm.heap)? } else { "" }
                 let to = if argc > 1u64 { vm.stack[arg_start + 1].stringify(vm.heap)? } else { "" }
                 let replaced: Option<str> = if vm.heap.strings.get_view(sid.to_u64()) is .Some(s) {
@@ -1176,7 +1180,7 @@ priv fn Vm.call_builtin(
                 }
                 return ExecOut { val: recv, unwound: false }
             }
-            if method == "slice" {
+            if mid == MID_SLICE {
                 let sub = if vm.heap.strings.get_view(sid.to_u64()) is .Some(s) {
                     let n = s.char_count()
                     let s_idx = if argc > 0u64 && vm.stack[arg_start + 0] is .Num(x) { clamp_slice_idx(x, n) } else { 0u64 }
@@ -1187,7 +1191,7 @@ priv fn Vm.call_builtin(
                 } else { "" }
                 return ExecOut { val: vm.heap.alloc_str(move sub)?, unwound: false }
             }
-            if method == "split" {
+            if mid == MID_SPLIT {
                 let out_arr = vm.heap.alloc_array([])?
                 let out_id = match out_arr { .Array(id) => id, _ => 0u32 }
                 // Without a separator the whole string is the only part.
@@ -1225,29 +1229,30 @@ priv fn Vm.call_builtin(
                 }
                 return ExecOut { val: out_arr, unwound: false }
             }
-            if method == "includes" || method == "startsWith" || method == "endsWith" {
+            if mid == MID_INCLUDES || mid == MID_STARTS_WITH || mid == MID_ENDS_WITH {
                 let matched = if argc > 0u64 && vm.stack[arg_start + 0] is .Str(arg_id) {
                     if vm.heap.strings.get_view(sid.to_u64()) is .Some(s) {
                         if vm.heap.strings.get_view(arg_id.to_u64()) is .Some(arg_s) {
-                            if method == "includes" { s.contains(arg_s) }
-                            else if method == "startsWith" { s.starts_with(arg_s) }
+                            if mid == MID_INCLUDES { s.contains(arg_s) }
+                            else if mid == MID_STARTS_WITH { s.starts_with(arg_s) }
                             else { s.ends_with(arg_s) }
                         } else { false }
                     } else { false }
                 } else {
                     let arg_s = if argc > 0u64 { vm.stack[arg_start + 0].stringify(vm.heap)? } else { "" }
                     if vm.heap.strings.get_view(sid.to_u64()) is .Some(s) {
-                        if method == "includes" { s.contains(arg_s) }
-                        else if method == "startsWith" { s.starts_with(arg_s) }
+                        if mid == MID_INCLUDES { s.contains(arg_s) }
+                        else if mid == MID_STARTS_WITH { s.starts_with(arg_s) }
                         else { s.ends_with(arg_s) }
                     } else { false }
                 }
                 return ExecOut { val: Value.Bool(matched), unwound: false }
             }
+            let method = vm.read_const_str(proto_id, cid)
             fail vm.rt_err("unknown string method '$method'")
         }
         .JsonGlobal => {
-            if method == "stringify" {
+            if mid == MID_STRINGIFY {
                 let target = if argc > 0u64 { vm.stack[arg_start + 0] } else { Value.Null }
                 if target.json_omitted() {
                     return ExecOut { val: Value.Null, unwound: false }
@@ -1255,22 +1260,24 @@ priv fn Vm.call_builtin(
                 let js = json_stringify_depth(target, vm.heap, 0u64)?
                 return ExecOut { val: vm.heap.alloc_str(move js)?, unwound: false }
             }
-            if method == "parse" {
+            if mid == MID_PARSE {
                 let src = if argc > 0u64 { vm.stack[arg_start + 0].stringify(vm.heap)? } else { "" }
                 return ExecOut { val: json_parse(move src, mut vm.heap)?, unwound: false }
             }
+            let method = vm.read_const_str(proto_id, cid)
             fail vm.rt_err("unknown JSON method '$method'")
         }
         .ObjectGlobal => {
             let target = if argc > 0u64 { vm.stack[arg_start + 0] } else { Value.Null }
             if !(target is .Object(_)) {
+                let method = vm.read_const_str(proto_id, cid)
                 fail vm.rt_err("Object.$method requires an object")
             }
             let oid = match target { .Object(id) => id.to_u64(), _ => 0u64 }
             let out_arr = vm.heap.alloc_array([])?
             let out_id = match out_arr { .Array(id) => id, _ => 0u32 }
             let n = vm.heap.objects[oid].keys.len()
-            if method == "keys" {
+            if mid == MID_KEYS {
                 loop (i: u64 = 0) {
                     if i >= n { break }
                     let k = vm.heap.objects[oid].keys[i].clone()
@@ -1280,33 +1287,36 @@ priv fn Vm.call_builtin(
                 }
                 return ExecOut { val: out_arr, unwound: false }
             }
+            let method = vm.read_const_str(proto_id, cid)
             fail vm.rt_err("unknown Object method '$method'")
         }
         .MathGlobal => {
-            if method == "floor" || method == "ceil" || method == "round" || method == "abs" {
-                let x = if argc > 0u64 && vm.stack[arg_start + 0] is .Num(n) { n } else { fail vm.rt_err("Math.$method requires a number") }
-                let r = if method == "floor" { std.f64.floor(x) }
-                    else if method == "ceil" { std.f64.ceil(x) }
-                    else if method == "round" { std.f64.round(x) }
+            if mid == MID_FLOOR || mid == MID_CEIL || mid == MID_ROUND || mid == MID_ABS {
+                let x = if argc > 0u64 && vm.stack[arg_start + 0] is .Num(n) { n } else { let method = vm.read_const_str(proto_id, cid); fail vm.rt_err("Math.$method requires a number") }
+                let r = if mid == MID_FLOOR { std.f64.floor(x) }
+                    else if mid == MID_CEIL { std.f64.ceil(x) }
+                    else if mid == MID_ROUND { std.f64.round(x) }
                     else { std.f64.abs(x) }
                 return ExecOut { val: Value.Num(r), unwound: false }
             }
-            if method == "min" || method == "max" {
+            if mid == MID_MIN || mid == MID_MAX {
                 if argc == 0u64 {
+                    let method = vm.read_const_str(proto_id, cid)
                     fail vm.rt_err("Math.$method requires at least one argument")
                 }
-                let acc = if vm.stack[arg_start + 0] is .Num(n) { n } else { fail vm.rt_err("Math.$method requires numbers") }
+                let acc = if vm.stack[arg_start + 0] is .Num(n) { n } else { let method = vm.read_const_str(proto_id, cid); fail vm.rt_err("Math.$method requires numbers") }
                 loop (i: u64 = 1) {
                     if i >= argc { break }
-                    let v = if vm.stack[arg_start + i] is .Num(n) { n } else { fail vm.rt_err("Math.$method requires numbers") }
-                    acc = if method == "min" { std.f64.min(acc, v) } else { std.f64.max(acc, v) }
+                    let v = if vm.stack[arg_start + i] is .Num(n) { n } else { let method = vm.read_const_str(proto_id, cid); fail vm.rt_err("Math.$method requires numbers") }
+                    acc = if mid == MID_MIN { std.f64.min(acc, v) } else { std.f64.max(acc, v) }
                     continue(i + 1u64)
                 }
                 return ExecOut { val: Value.Num(acc), unwound: false }
             }
+            let method = vm.read_const_str(proto_id, cid)
             fail vm.rt_err("unknown Math method '$method'")
         }
-        _ => fail vm.rt_err("cannot call method '$method' on this value"),
+        _ => { let method = vm.read_const_str(proto_id, cid); fail vm.rt_err("cannot call method '$method' on this value") },
     }
 }
 
@@ -1840,8 +1850,9 @@ priv fn Vm.exec_loop(
         }
         if op == OP_CALL_METHOD {
             let cid = vm.read_u16(proto_id, ip + 1u64)
-            let argc = vm.read_u8(proto_id, ip + 3u64).to_u64()
-            vm.frames[fi].ip = ip + 4u64
+            let mid = vm.read_u8(proto_id, ip + 3u64)
+            let argc = vm.read_u8(proto_id, ip + 4u64).to_u64()
+            vm.frames[fi].ip = ip + 5u64
             let start = vm.stack.len() - argc
             let recv = vm.stack[start - 1u64]
             // Object methods were resolved before arguments by OP_PREP_METHOD.
@@ -1862,16 +1873,15 @@ priv fn Vm.exec_loop(
                 vm.push(ho.val)
                 continue()
             }
-            let method = vm.read_const_str(proto_id, cid)
             if recv is .Array(aid) && argc >= 1u64 {
                 if vm.stack[start] is .Closure(cb_id) {
-                    if vm.try_start_array_iter(method, aid, cb_id, false, start, argc)? {
+                    if vm.try_start_array_iter(mid, aid, cb_id, false, start, argc)? {
                         continue()
                     }
                 }
                 if vm.stack[start] is .HostFn(cb_hid) {
                     let before = vm.iters.len()
-                    if vm.try_start_array_iter(method, aid, cb_hid, true, start, argc)? {
+                    if vm.try_start_array_iter(mid, aid, cb_hid, true, start, argc)? {
                         if vm.iters.len() > before {
                             let hout = vm.run_host_iter()?
                             if hout.unwound {
@@ -1884,12 +1894,12 @@ priv fn Vm.exec_loop(
             }
             // Arguments stay on the value stack while the method runs (callbacks push above
             // them), so no argument Vec is allocated for the call.
-            let work = vm.builtin_work(recv, method, start, argc)
+            let work = vm.builtin_work(recv, mid, start, argc)
             if work >= 256u64 {
                 vm.charge_work(work)?
                 vm.make_room(work)
             }
-            let out = vm.call_builtin(recv, method, start, argc)?
+            let out = vm.call_builtin(recv, mid, proto_id, cid, start, argc)?
             // Output can be far larger than its input, as with joins of shared parts.
             if out.val is .Str(sid) && !(recv is .Object(_)) {
                 let made = vm.heap.str_len(sid)

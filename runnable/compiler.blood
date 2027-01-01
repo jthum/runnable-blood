@@ -789,11 +789,14 @@ priv fn Compiler.parse_infix(mut c: Compiler, can_assign: bool) fails { EsError 
     }
     if op == TokKind.Dot {
         let prop = c.parse_prop_name()?
+        let is_call = c.check(TokKind.LParen)
+        let mid = if is_call { lookup_method_id(prop) } else { MID_UNKNOWN }
         let cid = c.add_str_const(move prop)
         if c.eat(TokKind.LParen)? {
             c.emit_op_u16(OP_PREP_METHOD, cid)
             let argc = c.parse_args()?
             c.emit_op_u16(OP_CALL_METHOD, cid)
+            c.emit_u8(mid)
             c.emit_u8(argc)
             return
         }
@@ -846,11 +849,13 @@ priv fn Compiler.parse_infix(mut c: Compiler, can_assign: bool) fails { EsError 
             c.emit_u8(argc)
         } else {
             let prop = c.parse_prop_name()?
+            let mid = if c.check(TokKind.LParen) { lookup_method_id(prop) } else { MID_UNKNOWN }
             let cid = c.add_str_const(move prop)
             if c.eat(TokKind.LParen)? {
                 c.emit_op_u16(OP_PREP_METHOD, cid)
                 let argc = c.parse_args()?
                 c.emit_op_u16(OP_CALL_METHOD, cid)
+                c.emit_u8(mid)
                 c.emit_u8(argc)
             } else {
                 c.emit_op_u16(OP_GET_PROP, cid)
@@ -859,11 +864,13 @@ priv fn Compiler.parse_infix(mut c: Compiler, can_assign: bool) fails { EsError 
         loop () {
             if c.eat(TokKind.Dot)? {
                 let p = c.parse_prop_name()?
+                let pmid = if c.check(TokKind.LParen) { lookup_method_id(p) } else { MID_UNKNOWN }
                 let pcid = c.add_str_const(move p)
                 if c.eat(TokKind.LParen)? {
                     c.emit_op_u16(OP_PREP_METHOD, pcid)
                     let argc = c.parse_args()?
                     c.emit_op_u16(OP_CALL_METHOD, pcid)
+                    c.emit_u8(pmid)
                     c.emit_u8(argc)
                 } else {
                     c.emit_op_u16(OP_GET_PROP, pcid)
