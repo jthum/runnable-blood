@@ -61,6 +61,16 @@ After initial `lang-02` (`221,184 B` incremental), symbol profiling revealed ES-
 3. **Built-in JSON parser & serializer (`~8.5 KiB`):** Moving `JSON.parse`/`JSON.stringify` to a host capability would save ~8.5 KiB if not every host needs JSON built in.
 4. **Remaining `std.text` UTF-8 helpers & `Vm.call_builtin` (`~24 KiB`):** `slice`/`char_count` UTF-8 indexing, `Math`, and `Object.keys`.
 
+
+### 1.9 Restored Features & String Benchmark Decisions (Above 164 KiB Lean Baseline)
+Building on the `167,936 B` (164.0 KiB) lean baseline (`4e08c3d`), each restored feature was implemented, tested, and measured in isolation:
+- **Linear-time `std.text.find` / `contains` (`3c1a346`, `+8,192 B`):** Independent benchmarks showed the naive O(n·m) byte scan was 13×–22× slower on 1 KiB–1 MiB strings and **6,379× slower** on worst-case `"aaa...ab"` (22.0 ms vs 3.45 µs), creating an unaccounted quadratic sandbox-budget hole. Restored `std.text.find` / `s.contains` while keeping our streaming `split` loop (avoids `std.text.split`'s intermediate `Vec<str>` allocation and is 4.1× faster on 64 KiB Unicode separators). Also added `"sum"` to `Vm.builtin_work` array charging.
+- **Unicode-aware `toLowerCase` / `toUpperCase` (`a5b3328`, `+20,480 B` isolated / `0 B` shared with host):** Restored `std.text.lower`/`upper`. Measured on a minimal host that itself calls `std.text.lower`/`upper`: marginal delta is **`0 B`** (100% deduplicated by LTO with the host).
+- **Generic `type(value)` global (`3f130c6`, `+0 B` stripped):** First-class built-in function returning runtime value categories: `"null"`, `"bool"`, `"number"`, `"string"`, `"array"`, `"object"` (objects + `Object`/`JSON`/`Math` globals), and `"function"` (closures, host functions, and `type` itself). Replaces `Array.isArray`.
+- **Stable native `arr.sort()` (`ab5120e`, `+0 B` stripped):** Non-mutating stable bottom-up merge sort for homogeneous arrays of numbers OR strings only (no JS coercion). Mixed types, non-number/non-string elements, or `NaN` raise a **terminal `RuntimeError`** (consistent with strict `+` and `<`). Charges `O(n log n)` steps to the VM step budget.
+- **`arr.sortBy(fn)` via in-VM `CallbackIter` (`d7e77f7`, `+0 B` stripped):** Extracts keys using the existing flat `CallbackIter` state machine (zero native `exec_loop` re-entry, clean `else` unwind), then stably sorts a copy of the items by homogeneous number or string keys (`items.sortBy(this.price)`, descending via `items.sortBy(-this.price)`).
+- **Deferred — arbitrary comparator callbacks `arr.sort(fn (a, b) => ...)`:** Deferred. Keeping it suspension-ready (no native `exec_loop` re-entry) would require a multi-phase merge-sort state machine inside `CallbackIter` (~150 LOC, estimated `+2–4 KiB` and higher state complexity), whereas `sort()` + `sortBy(this.key)` cover the vast majority of real scripts at `+0 B` incremental cost.
+
 ---
 
 ## 2. Checkpoint → Test Mapping

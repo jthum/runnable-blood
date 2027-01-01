@@ -92,3 +92,58 @@ All measurements were captured on the same machine and toolchain, with benchmark
 | VM heap peak across 200 fresh requests | 459,328 B | **341,600 B** | **-25.6% lower** |
 | VM heap retained after 200 requests + GC | 64 B | **0 B** | **-64 B (zero retained)** |
 | Process max RSS (`order` / `objects` / microbench) | — | 2,736 / 3,068 / 8,156 KiB | — |
+
+
+---
+
+## 6. Restored Features Above 164 KiB Lean Baseline (Isolated Incremental Deltas)
+
+Measured on `min_host_with_final` (`--release --opt z --lto full --strip-blame`, stripped, vs `75,952 B` minimal host without Runnable):
+
+| Commit | Feature | Min-Host WITH | Incremental Size | Isolated Delta |
+|---|---|---:|---:|---:|
+| `4e08c3d` | Lean Baseline (164.0 KiB) | 243,888 B | 167,936 B | — |
+| `3c1a346` | Linear-time `std.text.find` / `contains` + streaming `split` | 252,080 B | 176,128 B | **+8,192 B (+8.0 KiB)** |
+| `a5b3328` | Unicode-aware `toLowerCase` / `toUpperCase` | 272,560 B | 196,608 B | **+20,480 B (+20.0 KiB)** *(**0 B** if host uses `std.text.lower/upper`)* |
+| `3f130c6` | Generic `type(value)` global | 272,560 B | 196,608 B | **+0 B** |
+| `ab5120e` | Stable native `arr.sort()` (homogeneous num/str) | 272,560 B | 196,608 B | **+0 B** |
+| `d7e77f7` | `arr.sortBy(fn)` via in-VM `CallbackIter` | **272,560 B** | **196,608 B** (192.0 KiB) | **+0 B** |
+
+- **Final CLI size (`d7e77f7`):** `284,928 B` (`--opt z --lto full --strip-blame`, stripped) / `334,232 B` (blame kept).
+- **Unicode host-sharing test (`min_host_uni_*`, host calls `std.text.lower`/`upper`):**
+  - Host without Runnable: `96,432 B`
+  - Host + ASCII Runnable (`3c1a346`): `272,560 B`
+  - Host + Unicode Runnable (`a5b3328`): `272,560 B` → **Marginal delta = `0 B`** (100% deduplicated by LTO).
+
+---
+
+## 7. Independent String Benchmark: Naive Scan vs `std.text` (`--release`)
+
+| Case | Naive byte scan / loop | `std.text` (`find` / `split`) | Speedup |
+|---|---:|---:|---:|
+| `find` 1 KB normal (match at end) | 658 ns | **49 ns** | **13.4×** |
+| `find` 1 KB no match | 646 ns | **41 ns** | **15.8×** |
+| `find` 64 KB normal (match at end) | 39,954 ns | **2,023 ns** | **19.8×** |
+| `find` 64 KB Unicode (match at end) | 49,535 ns | **2,241 ns** | **22.1×** |
+| `find` 1 MB normal (match at end) | 668,414 ns | **33,780 ns** | **19.8×** |
+| `find` 64 KB worst-case `"aaa...ab"` (1 KB needle) | 22,032,588 ns (22 ms) | **3,454 ns** (3.45 µs) | **6,379×** |
+| `split` 1 KB CSV | 950 ns | **771 ns** | 1.2× |
+| `split` 64 KB CSV | 32,150 ns | **18,708 ns** | 1.7× |
+| `split` 64 KB Unicode sep (`—`, 9,000 parts) | **35,377 ns** (streaming) | 146,156 ns (`Vec<str>`) | Streaming avoids `Vec<str>` |
+
+**Decision:** Restored `std.text.find` / `s.contains` for guaranteed O(n) search + accurate linear sandbox charging, while keeping our streaming `split` loop built on `std.text.find` (best of both worlds: O(n) search + zero intermediate `Vec<str>`).
+
+---
+
+## 8. Side-by-Side Speed: `--release` vs `--release --opt z --lto full --strip-blame` (`d7e77f7`, 5-Run Medians)
+
+| Benchmark | `--release` (speed opt) | `--release --opt z --lto full --strip-blame` (size opt) | Ratio (`opt z` / `release`) |
+|---|---:|---:|---:|
+| `order` cold (1,000 iters) | 11,278 ns/iter *(min 7,438)* | **12,703 ns/iter** | 1.13× |
+| `order` warm (1,000 iters) | 1,572 ns/iter *(min 1,499)* | **2,238 ns/iter** | 1.42× |
+| `objects` cold (1,000 iters) | 331,095 ns/iter *(min 291,388)* | **392,645 ns/iter** | 1.19× |
+| `objects` warm (1,000 iters) | 273,187 ns/iter *(min 268,863)* | **376,389 ns/iter** | 1.38× |
+| Closures (50 × 1,000) | 16.73 ms (335 ns/cl) | **16.17 ms** (323 ns/cl) | 0.97× (parity) |
+| Recovery success `else` (50 × 1,000) | 11.97 ms (239 ns/call) | **13.32 ms** (266 ns/call) | 1.11× |
+| Recovery failure `fail` (50 × 1,000) | 11.22 ms (224 ns/call) | **11.33 ms** (227 ns/call) | 1.01× (parity) |
+| Memory peak / retained (200 reqs) | 341,600 B / 0 B | **341,600 B / 0 B** | identical |
