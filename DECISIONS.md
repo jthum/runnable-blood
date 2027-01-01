@@ -275,3 +275,10 @@ We compared three approaches to prevent silent aliasing of unrelated heap object
 - **Per-suspension generation in `SuspendToken`:** `exec_gen` increments on every park, resume, and cancel so an earlier token can never resume a later suspension even when the host reuses `op_id`.
 - **`EsError.UnexpectedSuspend { op_id }`:** synchronous `run`/`run_with`/`eval`/`eval_with`/`call` resets the VM and returns `op_id` so a sync host can reliably cancel an external operation it already started.
 - **Keep `SuspendToken` `Copy` (not `linear`):** Blood `0.0.30` linearity is transitive across `Vec` and enclosing structs, which would infect multi-VM host scheduler tables. Hosts wanting compile-time linear checks in a local structured driver loop can wrap `SuspendToken` in a host-side `linear struct`.
+
+## Native-to-Script Callbacks (Increment 2)
+
+- **Shared internal continuation model with distinct `Done`, `Suspend`, `Call` outcomes:** `NativeCont` (32 B `@derive(Copy)`) lives on `Vm` alongside `CallbackIter`. Synchronous hosts get `cache.remember` and `db.transaction` directly inside `run_with`/`eval_with` without a trampoline loop, while callbacks can still suspend transparently across `http.get`.
+- **Strict `call_script` state hygiene:** `allow_call_script` is enabled only inside `Host.call`, `Host.native_call`, and non-terminal `Host.on_callback_done`. Staging `call_script` twice, failing after staging, or returning `Done`/`Suspend` after staging clears `pending_call` immediately and fails cleanly.
+- **Mandatory LIFO cleanup on `Terminal` and `Cancelled`:** `abandon_with` pops `native_conts` innermost-first, sets `allow_call_script = false`, and runs every registered `on_callback_done` exactly once; errors or attempts to `Suspend`/`Call` during terminal/cancel unwinding are ignored and never stop outer cleanup or restart script execution.
+- **Call-depth accounting:** both `push_closure_frame` and `start_pending_call` check `vm.frames.len() + vm.native_conts.len() >= vm.limits.max_call_depth`.
