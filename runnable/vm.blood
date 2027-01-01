@@ -913,6 +913,10 @@ priv fn Vm.call_builtin(
             if method == "filter" || method == "map" || method == "flatMap" || method == "find" || method == "some" || method == "every" || method == "reduce" {
                 fail vm.rt_err("array.$method requires a function callback")
             }
+            if method == "sort" {
+                let sorted = vm.stable_sort_by_keys(aid, aid)?
+                return ExecOut { val: sorted, unwound: false }
+            }
             fail vm.rt_err("unknown array method '$method'")
         }
         .Str(sid) => {
@@ -1715,4 +1719,107 @@ pub fn Vm.call(mut vm: Vm, callee: Value, move args: Vec<Value>) -> Value needs 
     vm.maybe_gc()
     vm.stack.clear()
     val
+}
+
+priv fn str_gt(a: str, b: str) -> bool {
+    let na = a.len()
+    let nb = b.len()
+    let n = if na < nb { na } else { nb }
+    loop (i: u64 = 0) {
+        if i >= n { break na > nb }
+        let ba = a.byte(i)
+        let bb = b.byte(i)
+        if ba != bb { break ba > bb }
+        continue(i + 1u64)
+    }
+}
+
+// Stably sorts a copy of items_id ordered by homogeneous number or string keys in keys_id.
+// Charges O(n log n) steps against the VM budget and never mutates the input array.
+priv fn Vm.stable_sort_by_keys(mut vm: Vm, items_id: u32, keys_id: u32) -> Value needs { std.sys.Clock } fails { EsError } {
+    let n = vm.heap.arr_len(items_id)
+    if n == 0u64 {
+        return vm.heap.alloc_array([])?
+    }
+    let first_key = vm.heap.arr_get(keys_id, 0u64)
+    let is_num = match first_key {
+        .Num(x) => {
+            if x != x { fail vm.rt_err("sort keys cannot contain NaN") }
+            true
+        }
+        .Str(_) => false,
+        _ => fail vm.rt_err("sort requires homogeneous numbers or strings"),
+    }
+    // Validate all keys before sorting
+    loop (i: u64 = 1) {
+        if i >= n { break }
+        vm.charge_step()?
+        let k = vm.heap.arr_get(keys_id, i)
+        if is_num {
+            if k is .Num(x) {
+                if x != x { fail vm.rt_err("sort keys cannot contain NaN") }
+            } else {
+                fail vm.rt_err("sort requires homogeneous numbers or strings")
+            }
+        } else {
+            if !(k is .Str(_)) {
+                fail vm.rt_err("sort requires homogeneous numbers or strings")
+            }
+        }
+        continue(i + 1u64)
+    }
+    // Stable bottom-up merge sort over index arrays [0..n]
+    let idx_a: Vec<u64> = []
+    let idx_b: Vec<u64> = []
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        idx_a.push(i)
+        idx_b.push(i)
+        continue(i + 1u64)
+    }
+    let width: u64 = 1
+    while width < n {
+        let lo: u64 = 0
+        while lo < n {
+            let mid = if lo + width < n { lo + width } else { n }
+            let hi = if mid + width < n { mid + width } else { n }
+            let l = lo
+            let r = mid
+            let k = lo
+            while k < hi {
+                vm.charge_step()?
+                let take_right = if l >= mid { true } else if r >= hi { false } else {
+                    let kl = vm.heap.arr_get(keys_id, idx_a[l])
+                    let kr = vm.heap.arr_get(keys_id, idx_a[r])
+                    if is_num {
+                        let a = match kl { .Num(x) => x, _ => 0.0 }
+                        let b = match kr { .Num(x) => x, _ => 0.0 }
+                        a > b
+                    } else {
+                        let sa = match kl { .Str(id) => vm.heap.get_str(id), _ => "" }
+                        let sb = match kr { .Str(id) => vm.heap.get_str(id), _ => "" }
+                        str_gt(sa, sb)
+                    }
+                }
+                if take_right {
+                    idx_b[k] = idx_a[r]
+                    r += 1u64
+                } else {
+                    idx_b[k] = idx_a[l]
+                    l += 1u64
+                }
+                k += 1u64
+            }
+            lo = hi
+        }
+        std.mem.swap(mut idx_a, mut idx_b)
+        width *= 2u64
+    }
+    let out_items: Vec<Value> = []
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        out_items.push(vm.heap.arr_get(items_id, idx_a[i]))
+        continue(i + 1u64)
+    }
+    vm.heap.alloc_array(move out_items)?
 }

@@ -1,0 +1,3 @@
+error
+RuntimeError at <script> (line 2): sort requires homogeneous numbers or strings
+  at <script> (line 2)
