@@ -135,7 +135,7 @@ The stripped size-optimized plain host with Runnable (`min_host_with_final`) is 
 
 ## Building & running
 
-Requires **Blood `0.0.28`**. Run each command from the repository root.
+Requires **Blood `0.0.30`**. Run each command from the repository root.
 
 ```bash
 # Unit tests (18 suites)
