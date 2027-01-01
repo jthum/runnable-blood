@@ -2984,5 +2984,418 @@ test "suspension: timeout exhausted before vs during Suspend host call" {
             assert !vm.is_timed_out()
         }
         st.with_mutex { x => x.sync_work_ns = 0u64 }
+
+priv fn join_csv(xs: Vec<str>) -> str {
+    let out = ""
+    for i in 0..xs.len() {
+        if i > 0u64 { out.push(",") }
+        out.push(xs[i])
+    }
+    out
+}
+
+
+// ==================== NATIVE-TO-SCRIPT CALLBACKS (INCREMENT 2) ====================
+
+priv struct CbCont {
+    id: u64,
+    kind: str,
+    label: str,
+    fail_cleanup: bool = false,
+    try_suspend_on_term: bool = false,
+    try_call_on_term: bool = false,
+}
+
+priv struct CbTestState {
+    next_cont: u64 = 1u64,
+    next_op: u64 = 1u64,
+    conts: Vec<CbCont> = [],
+    log: Vec<str> = [],
+    cache_keys: Vec<str> = [],
+    cache_vals: Vec<str> = [],
+    ops: Vec<(u64, str)> = [],
+}
+
+priv fn CbTestState.push_cont(mut s: CbTestState, move kind: str, move label: str) -> u64 {
+    let id = s.next_cont
+    s.next_cont += 1u64
+    s.conts.push(CbCont { id: id, kind: move kind, label: move label })
+    id
+}
+
+priv fn CbTestState.take_cont(mut s: CbTestState, cont_id: u64) -> Option<CbCont> {
+    loop (i: u64 = 0u64) {
+        if i >= s.conts.len() { break .None }
+        if s.conts[i].id == cont_id {
+            let c = CbCont {
+                id: s.conts[i].id,
+                kind: s.conts[i].kind.clone(),
+                label: s.conts[i].label.clone(),
+                fail_cleanup: s.conts[i].fail_cleanup,
+                try_suspend_on_term: s.conts[i].try_suspend_on_term,
+                try_call_on_term: s.conts[i].try_call_on_term,
+            }
+            s.conts[i].id = 0u64
+            break .Some(c)
+        }
+        continue(i + 1u64)
+    }
+}
+
+priv fn CbTestState.cache_get(s: CbTestState, key: str) -> Option<str> {
+    loop (i: u64 = 0u64) {
+        if i >= s.cache_keys.len() { break .None }
+        if s.cache_keys[i] == key { break .Some(s.cache_vals[i].clone()) }
+        continue(i + 1u64)
+    }
+}
+
+priv layer CbTestHost(st: Shared<Mutex<CbTestState>>): Host {
+    fn call(call: HostCall, mut vm: Vm) -> HostStep fails { EsError } {
+        if call.module == "http" && call.name == "get" {
+            let url = if call.args.len() > 0u64 { vm.to_str(call.args[0]) } else { "" }
+            let op_id = st.with_mutex { s =>
+                let id = s.next_op
+                s.next_op += 1u64
+                s.ops.push((id, url.clone()))
+                id
+            }
+            return HostStep.Suspend(op_id)
+        }
+        if call.module == "cache" && call.name == "remember" {
+            let key = vm.as_str(call.args[0])?
+            if (st.with_mutex { s => s.cache_get(key) }) is .Some(hit) {
+                st.with_mutex { s => s.log.push("cache_hit:$key") }
+                return HostStep.Done(vm.str_val(move hit)?)
+            }
+            let cid = st.with_mutex { s =>
+                s.log.push("cache_miss:$key")
+                s.push_cont("cache", key.clone())
+            }
+            return vm.call_script(call.args[1], [], cid)?
+        }
+        if call.module == "tx" && call.name == "run" {
+            let name = vm.as_str(call.args[0])?
+            let cid = st.with_mutex { s =>
+                s.log.push("tx_begin:$name")
+                let id = s.push_cont("tx", name.clone())
+                if name == "fail_cleanup" {
+                    s.conts[s.conts.len() - 1u64].fail_cleanup = true
+                }
+                if name == "try_suspend" {
+                    s.conts[s.conts.len() - 1u64].try_suspend_on_term = true
+                }
+                if name == "try_call" {
+                    s.conts[s.conts.len() - 1u64].try_call_on_term = true
+                }
+                id
+            }
+            return vm.call_script(call.args[1], [], cid)?
+        }
+        if call.module == "cb" && call.name == "invoke_host" {
+            // Invokes a HostFn via call_script to test PendingSite.NativeCont
+            let cid = st.with_mutex { s => s.push_cont("wrap", "hostfn") }
+            return vm.call_script(call.args[0], [call.args[1]], cid)?
+        }
+        if call.module == "cb" && call.name == "map_wrap" {
+            // Passed directly to items.map(cb.map_wrap): calls a script closure via call_script?
+            // Here we test call_script returning Done on HostFn inside HostIter.
+            let cid = st.with_mutex { s => s.push_cont("wrap", "iter") }
+            let http_get = vm.host_fn("http", "get")?
+            return vm.call_script(http_get, [call.args[0]], cid)?
+        }
+        // State-hygiene error tests for vm.call_script
+        if call.module == "bad" && call.name == "stage_then_done" {
+            let _ = vm.call_script(call.args[0], [], 901u64)?
+            return HostStep.Done(HostValue.num(1.0))
+        }
+        if call.module == "bad" && call.name == "stage_then_suspend" {
+            let _ = vm.call_script(call.args[0], [], 902u64)?
+            return HostStep.Suspend(999u64)
+        }
+        if call.module == "bad" && call.name == "stage_then_err" {
+            let _ = vm.call_script(call.args[0], [], 903u64)?
+            fail EsError.AppFail { msg: "host_aborted_after_stage" }
+        }
+        if call.module == "bad" && call.name == "stage_twice" {
+            let _ = vm.call_script(call.args[0], [], 904u64)?
+            return vm.call_script(call.args[0], [], 905u64)?
+        }
+        if call.module == "bad" && call.name == "call_without_stage" {
+            return HostStep.Call
+        }
+        if call.module == "bad" && call.name == "fail_app" {
+            fail EsError.AppFail { msg: "boom" }
+        }
+        HostStep.Done(HostValue.null())
+    }
+
+    fn on_callback_done(cont_id: u64, outcome: CallbackOutcome, mut vm: Vm) -> HostStep fails { EsError } {
+        let .Some(c) = (st.with_mutex { s => s.take_cont(cont_id) }) else {
+            return HostStep.Done(HostValue.null())
+        }
+        match outcome {
+            .Ok(v) => {
+                if c.kind == "cache" {
+                    let sv = vm.to_str(v)
+                    st.with_mutex { s =>
+                        s.cache_keys.push(c.label.clone())
+                        s.cache_vals.push(sv)
+                        s.log.push("cache_store:${c.label}")
+                    }
+                    return HostStep.Done(v)
+                }
+                if c.kind == "tx" {
+                    st.with_mutex { s => s.log.push("tx_commit:${c.label}") }
+                    return HostStep.Done(v)
+                }
+                HostStep.Done(v)
+            }
+            .AppFail(e) => {
+                st.with_mutex { s => s.log.push("${c.kind}_appfail:${c.label}") }
+                fail vm.fail_app(e)
+            }
+            .Terminal => {
+                st.with_mutex { s => s.log.push("${c.kind}_term:${c.label}") }
+                if c.fail_cleanup {
+                    fail EsError.Runtime { msg: "cleanup_error", line: 0u32, func: "<host>", trace: [] }
+                }
+                if c.try_suspend_on_term {
+                    return HostStep.Suspend(888u64)
+                }
+                if c.try_call_on_term {
+                    let _ = vm.call_script(HostValue.null(), [], 889u64)?
+                    return HostStep.Call
+                }
+                HostStep.Done(HostValue.null())
+            }
+            .Cancelled => {
+                st.with_mutex { s => s.log.push("${c.kind}_cancel:${c.label}") }
+                if c.fail_cleanup {
+                    fail EsError.Runtime { msg: "cleanup_error_on_cancel", line: 0u32, func: "<host>", trace: [] }
+                }
+                if c.try_suspend_on_term {
+                    return HostStep.Suspend(777u64)
+                }
+                HostStep.Done(HostValue.null())
+            }
+        }
+    }
+}
+
+priv fn take_cb_op(st: Shared<Mutex<CbTestState>>, op_id: u64) -> str {
+    st.with_mutex { s =>
+        loop (i: u64 = 0u64) {
+            if i >= s.ops.len() { break "" }
+            if s.ops[i].0 == op_id {
+                let u = s.ops[i].1.clone()
+                s.ops[i] = (0u64, "")
+                break u
+            }
+            continue(i + 1u64)
+        }
+    }
+}
+
+test "callbacks: sync host, async cache.remember, LIFO unwind, failing cleanup, terminal/cancel rules" {
+    let st = Shared.new_mutex(CbTestState {})
+    defer st.release_mutex()
+    provide { std.sys.Clock.Fixed, CbTestHost(st) } {
+        let vm = Vm.new(Limits.default())
+
+        // 1. Synchronous host with NO driver loop: cache.remember + nested tx.run
+        {
+            let s = vm.enter_scope()
+            defer vm.exit_scope(move s)
+            let b = Bindings.new()
+            b.provide("cache", vm.namespace("cache", ["remember"])?)
+            b.provide("tx", vm.namespace("tx", ["run"])?)
+            let r = vm.eval_with(r#"
+                import cache;
+                import tx;
+                let a = cache.remember("k1", fn() => tx.run("t1", fn() => "v1"));
+                let b = cache.remember("k1", fn() => "should_not_run");
+                return a + ":" + b;
+            "#, b)?
+            assert vm.to_str(r) == "v1:v1"
+        }
+        let log1 = st.with_mutex { s => let l = join_csv(s.log); s.log.clear(); l }
+        assert log1 == "cache_miss:k1,tx_begin:t1,tx_commit:t1,cache_store:k1,cache_hit:k1"
+
+        // 2. Async callback with multiple suspensions + HostFn callback (PendingSite.NativeCont) + GC stress
+        vm.set_gc_stress(true)
+        let async_prog = compile_env(r#"
+            import cache;
+            import http;
+            import cb;
+            let x = cache.remember("user", fn() {
+                let a = http.get("/u1");
+                let b = cb.invoke_host(http.get, "/u2");
+                return a + "+" + b;
+            });
+            let y = cache.remember("user", fn() => "miss");
+            return x + "|" + y;
+        "#, [], true)?
+        let st_run = {
+            let s = vm.enter_scope()
+            defer vm.exit_scope(move s)
+            let b = Bindings.new()
+            b.provide("cache", vm.namespace("cache", ["remember"])?)
+            b.provide("http", vm.namespace("http", ["get"])?)
+            b.provide("cb", vm.namespace("cb", ["invoke_host"])?)
+            vm.start_with(async_prog, b)?
+        }
+        let out_async = loop (cur: RunStatus = st_run) {
+            match cur {
+                .Completed(v) => {
+                    let s = vm.enter_scope()
+                    defer vm.exit_scope(move s)
+                    break vm.to_str(v)
+                }
+                .Suspended(tok) => {
+                    vm.gc()
+                    let u = take_cb_op(st, tok.op_id)
+                    let next = {
+                        let s = vm.enter_scope()
+                        defer vm.exit_scope(move s)
+                        let rv = vm.str_val("res:$u")?
+                        vm.resume(tok, rv)?
+                    }
+                    continue(next)
+                }
+            }
+        }
+        vm.set_gc_stress(false)
+        assert out_async == "res:/u1+res:/u2|res:/u1+res:/u2"
+
+        // 3. Nested AppFail unwinds in LIFO order and is caught by outer script `else`
+        st.with_mutex { s => s.log.clear() }
+        {
+            let s = vm.enter_scope()
+            defer vm.exit_scope(move s)
+            let b = Bindings.new()
+            b.provide("tx", vm.namespace("tx", ["run"])?)
+            b.provide("bad", vm.namespace("bad", ["fail_app"])?)
+            let r = vm.eval_with(r#"
+                import tx;
+                import bad;
+                fn run_nested() {
+                    let v = tx.run("outer", fn() => tx.run("inner", fn() => bad.fail_app())) else (e) {
+                        return "recovered:" + e;
+                    };
+                    return v;
+                }
+                return run_nested();
+            "#, b)?
+            assert vm.to_str(r) == "recovered:boom"
+        }
+        let log_af = st.with_mutex { s => let l = join_csv(s.log); s.log.clear(); l }
+        assert log_af == "tx_begin:outer,tx_begin:inner,tx_appfail:inner,tx_appfail:outer"
+
+        // 4. Cancel while suspended inside 3 nested continuations: LIFO order, failing cleanup & Suspend attempt do NOT stop outer cleanup!
+        let cancel_prog = compile_env(r#"
+            import tx;
+            import http;
+            return tx.run("outer", fn() => tx.run("fail_cleanup", fn() => tx.run("try_suspend", fn() => http.get("/hang"))));
+        "#, [], true)?
+        let tok_c = {
+            let s = vm.enter_scope()
+            defer vm.exit_scope(move s)
+            let b = Bindings.new()
+            b.provide("tx", vm.namespace("tx", ["run"])?)
+            b.provide("http", vm.namespace("http", ["get"])?)
+            match vm.start_with(cancel_prog, b)? {
+                .Suspended(t) => t,
+                .Completed(_) => { assert false; fail EsError.Runtime { msg: "expected suspend", line: 0u32, func: "test", trace: [] } },
+            }
+        }
+        vm.cancel(tok_c)?
+        assert !vm.is_suspended()
+        let log_c = st.with_mutex { s => let l = join_csv(s.log); s.log.clear(); l }
+        assert log_c == "tx_begin:outer,tx_begin:fail_cleanup,tx_begin:try_suspend,tx_cancel:try_suspend,tx_cancel:fail_cleanup,tx_cancel:outer"
+
+        // 5. Terminal step-limit inside nested continuations: LIFO Terminal unwind, failing cleanup & call_script attempt stay terminal
+        let lim_vm = Vm.new(Limits { max_steps: 200, max_memory_bytes: 1048576, max_call_depth: 16, max_duration_ms: 0 })
+        {
+            let s = lim_vm.enter_scope()
+            defer lim_vm.exit_scope(move s)
+            let b = Bindings.new()
+            b.provide("tx", lim_vm.namespace("tx", ["run"])?)
+            match try lim_vm.eval_with(r#"
+                import tx;
+                return tx.run("outer", fn() => tx.run("fail_cleanup", fn() => tx.run("try_call", fn() { while (true) {} })));
+            "#, b) {
+                .Err(.StepLimit { limit }) => assert limit == 200u64,
+                _ => assert false,
+            }
+        }
+        let log_t = st.with_mutex { s => let l = join_csv(s.log); s.log.clear(); l }
+        assert log_t == "tx_begin:outer,tx_begin:fail_cleanup,tx_begin:try_call,tx_term:try_call,tx_term:fail_cleanup,tx_term:outer"
+
+        // 6. Unexpected suspension inside sync run_with unwinds active NativeConts with Cancelled AND returns op_id
+        {
+            let s = vm.enter_scope()
+            defer vm.exit_scope(move s)
+            let b = Bindings.new()
+            b.provide("tx", vm.namespace("tx", ["run"])?)
+            b.provide("http", vm.namespace("http", ["get"])?)
+            match try vm.run_with(cancel_prog, b) {
+                .Err(.UnexpectedSuspend { op_id }) => assert op_id > 0u64,
+                _ => assert false,
+            }
+            assert !vm.is_suspended()
+        }
+        let log_u = st.with_mutex { s => let l = join_csv(s.log); s.log.clear(); l }
+        assert log_u == "tx_begin:outer,tx_begin:fail_cleanup,tx_begin:try_suspend,tx_cancel:try_suspend,tx_cancel:fail_cleanup,tx_cancel:outer"
+    }
+}
+
+test "callbacks: call-depth accounting and call_script state hygiene" {
+    let st = Shared.new_mutex(CbTestState {})
+    defer st.release_mutex()
+    provide { std.sys.Clock.Fixed, CbTestHost(st) } {
+        // 1. Alternating native <-> script recursion counts NativeCont frames toward max_call_depth
+        let d_vm = Vm.new(Limits { max_steps: 100000, max_memory_bytes: 1048576, max_call_depth: 6, max_duration_ms: 0 })
+        {
+            let s = d_vm.enter_scope()
+            defer d_vm.exit_scope(move s)
+            let b = Bindings.new()
+            b.provide("tx", d_vm.namespace("tx", ["run"])?)
+            match try d_vm.eval_with(r#"
+                import tx;
+                fn go(n) {
+                    if (n <= 0) { return 0; }
+                    return tx.run("d", fn() => go(n - 1));
+                }
+                return go(10);
+            "#, b) {
+                .Err(.CallDepthLimit { limit }) => assert limit == 6u64,
+                _ => assert false,
+            }
+            // VM is still clean and reusable after CallDepthLimit
+            assert d_vm.to_str(d_vm.eval("1 + 2;")?) == "3"
+        }
+
+        // 2. call_script state hygiene: inconsistent returns / failures never leave stale pending_call
+        let vm = Vm.new(Limits.default())
+        {
+            let s = vm.enter_scope()
+            defer vm.exit_scope(move s)
+            let b = Bindings.new()
+            b.provide("bad", vm.namespace("bad", ["stage_then_done", "stage_then_suspend", "stage_then_err", "stage_twice", "call_without_stage"])?)
+            assert failure(try vm.eval_with("import bad; bad.stage_then_done(fn() => 1);", b)).contains("returned Done instead of Call")
+            assert failure(try vm.eval_with("import bad; bad.stage_then_suspend(fn() => 1);", b)).contains("returned Suspend instead of Call")
+            assert failure(try vm.eval_with("import bad; bad.stage_then_err(fn() => 1);", b)).contains("host_aborted_after_stage")
+            assert failure(try vm.eval_with("import bad; bad.stage_twice(fn() => 1);", b)).contains("already called")
+            assert failure(try vm.eval_with("import bad; bad.call_without_stage();", b)).contains("without calling vm.call_script")
+            // Calling call_script outside a host call fails cleanly
+            let f = vm.eval("(fn() => 1);")?
+            match try vm.call_script(f, [], 1u64) {
+                .Err(e) => assert e.message().contains("may only be used inside"),
+                .Ok(_) => assert false,
+            }
+            // VM remains completely healthy after all invalid attempts
+            assert vm.to_str(vm.eval("20 + 22;")?) == "42"
+        }
     }
 }

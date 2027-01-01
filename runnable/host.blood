@@ -1,6 +1,7 @@
 namespace runnable
 
-// Host capability interface for mounted functions and opaque native resources.
+// Host capability interface for mounted functions, opaque native resources,
+// transparent suspension, and native-to-script callbacks.
 
 /// One call from a script into a mounted capability function.
 pub struct HostCall {
@@ -10,7 +11,6 @@ pub struct HostCall {
 }
 
 /// Host-assigned identity for an opaque native resource.
-/// `kind` identifies the resource type; `id` identifies host-owned backing storage.
 @derive(Copy, std.Eq)
 pub struct NativeRef {
     pub kind: u16,
@@ -18,8 +18,6 @@ pub struct NativeRef {
 }
 
 /// One method call from a script on an opaque native resource.
-/// `recv` is the validated receiver value; a mutating/builder method can return `HostStep.Done(call.recv)`
-/// directly for zero-allocation chaining.
 pub struct NativeCall {
     pub recv: HostValue,
     pub resource: NativeRef,
@@ -27,12 +25,22 @@ pub struct NativeCall {
     pub args: Vec<HostValue>,
 }
 
-/// Result of a host function or native method call.
+/// Result of a host function, native method, or callback completion hook.
 /// `@derive(Copy)` (32 B): zero heap allocation and zero drop glue on the sync path.
 @derive(Copy)
 pub enum HostStep {
     Done(HostValue),
     Suspend(u64),
+    Call,
+}
+
+/// Outcome delivered to `Host.on_callback_done` when a host-requested script callback exits.
+@derive(Copy)
+pub enum CallbackOutcome {
+    Ok(HostValue),
+    AppFail(HostValue),
+    Terminal,
+    Cancelled,
 }
 
 /// What a VM asks of its embedder. Provide a layer around code that runs scripts.
@@ -46,6 +54,13 @@ pub service Host default Host.Strict {
     }
     fn native_call(call: NativeCall, mut _vm: Vm) -> HostStep fails { EsError } {
         fail EsError.Runtime { msg: "unknown native method '${call.name}'", line: 0u32, func: "<native>", trace: [] }
+    }
+    fn on_callback_done(_cont_id: u64, outcome: CallbackOutcome, mut vm: Vm) -> HostStep fails { EsError } {
+        match outcome {
+            .Ok(v) => HostStep.Done(v),
+            .AppFail(e) => fail vm.fail_app(e),
+            .Terminal | .Cancelled => HostStep.Done(HostValue.null()),
+        }
     }
 }
 

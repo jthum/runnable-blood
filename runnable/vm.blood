@@ -74,6 +74,7 @@ pub enum RunStatus {
 priv enum PendingSite {
     Frame,
     HostIter,
+    NativeCont,
 }
 
 @derive(Copy)
@@ -92,9 +93,24 @@ priv struct ActiveRun {
     active: bool,
 }
 
+@derive(Copy)
+priv struct NativeCont {
+    cont_id: u64,
+    frame_depth: u64,
+    stack_base: u64,
+    from_host_iter: bool,
+}
+
+priv struct PendingCall {
+    callee: Value,
+    args: Vec<Value>,
+    cont_id: u64,
+}
+
 priv const HOST_OK: u8 = 0u8
 priv const HOST_FAIL: u8 = 1u8
 priv const HOST_SUSPEND: u8 = 2u8
+priv const HOST_CALL: u8 = 3u8
 
 @derive(Copy)
 priv struct HostOut {
@@ -105,6 +121,7 @@ priv struct HostOut {
 priv const EXEC_DONE: u8 = 0u8
 priv const EXEC_UNWOUND: u8 = 1u8
 priv const EXEC_SUSPENDED: u8 = 2u8
+priv const EXEC_CONT: u8 = 3u8
 
 @derive(Copy)
 priv struct ExecOut {
@@ -174,6 +191,9 @@ pub struct Vm {
     priv pending_op_id: u64 = 0,
     priv suspended: Option<PendingSuspend> = .None,
     priv active_run: ActiveRun = ActiveRun { slot_id: 0u32, cacheable: false, freshly_loaded: false, has_args: false, active: false },
+    priv native_conts: Vec<NativeCont>,
+    priv pending_call: Option<PendingCall> = .None,
+    priv allow_call_script: bool = false,
 }
 
 pub fn Vm.new(limits: Limits) -> Vm {
@@ -197,6 +217,7 @@ pub fn Vm.new(limits: Limits) -> Vm {
         frames: [],
         recover_handlers: [],
         iters: [],
+        native_conts: [],
     }
 }
 
@@ -345,6 +366,32 @@ pub fn Vm.set_limits(mut vm: Vm, limits: Limits) {
 
 /// Constructs a recoverable application failure carrying a script value (e.g. a
 /// structured error object) that enclosing `else` recovery blocks can inspect.
+/// Requests the VM to invoke `callee` with `args` and deliver its outcome to
+/// `Host.on_callback_done(cont_id, outcome, mut vm)`. Must be returned as `HostStep.Call`
+/// from inside `Host.call`, `Host.native_call`, or non-terminal `Host.on_callback_done`.
+pub fn Vm.call_script(mut vm: Vm, callee: HostValue, move args: Vec<HostValue>, cont_id: u64) -> HostStep fails { EsError } {
+    vm.check_poison()?
+    if !vm.in_host || !vm.allow_call_script {
+        fail vm.rt_err("call_script may only be used inside Host.call, Host.native_call, or non-terminal Host.on_callback_done")
+    }
+    if vm.pending_call is .Some(_) {
+        vm.pending_call = .None
+        fail vm.rt_err("call_script already called in this host invocation")
+    }
+    let raw_callee = vm.unwrap_host(callee)?
+    if !(raw_callee is .Closure(_, _) || raw_callee is .HostFn(_)) {
+        fail vm.rt_err("callback value is not callable")
+    }
+    let raw_args: Vec<Value> = []
+    for i in 0..args.len() {
+        let rv = vm.unwrap_host(args[i])?
+        vm.reject_stale_native(rv)?
+        raw_args.push(rv)
+    }
+    vm.pending_call = .Some(PendingCall { callee: raw_callee, args: move raw_args, cont_id: cont_id })
+    HostStep.Call
+}
+
 pub fn Vm.fail_app(mut vm: Vm, val: HostValue) -> EsError {
     if vm.poisoned { return vm.rt_err("VM poisoned by scope misuse (scope closed on the wrong VM or out of order); discard this VM") }
     if vm.is_live_host(val) {
@@ -433,6 +480,10 @@ pub fn Vm.gc(mut vm: Vm) {
         continue(i + 1u64)
     }
     if vm.pending_fail is .Some(pv) { roots.push(pv) }
+    if vm.pending_call is .Some(pc) {
+        roots.push(pc.callee)
+        for i in 0..pc.args.len() { roots.push(pc.args[i]) }
+    }
     for i in 0..vm.iters.len() {
         let it = vm.iters[i]
         roots.push(Value.Array(it.src_id, 0u32))
@@ -928,12 +979,14 @@ priv fn Vm.call_host(mut vm: Vm, hid: u32, arg_start: u64, argc: u64) -> HostOut
         args: vm.stack_host_args(arg_start, argc)?,
     }
     vm.in_host = true
+    vm.allow_call_script = true
     defer vm.leave_host()
     let s = vm.enter_scope()
     defer vm.exit_scope(move s)
     let step = match try Host.call(call, mut vm) {
         .Ok(st) => st,
         .Err(e) => {
+            vm.pending_call = .None
             if e is .AppFail { msg } {
                 let fv = match vm.pending_fail {
                     .Some(v) => { vm.pending_fail = .None; v }
@@ -947,13 +1000,25 @@ priv fn Vm.call_host(mut vm: Vm, hid: u32, arg_start: u64, argc: u64) -> HostOut
     }
     match step {
         .Done(res) => {
+            if vm.pending_call is .Some(_) {
+                vm.pending_call = .None
+                fail vm.rt_err("host called call_script but returned Done instead of Call")
+            }
             let raw_res = vm.unwrap_host(res)?
+            vm.reject_stale_native(raw_res)?
             vm.check_deadline()?
             HostOut { val: raw_res, kind: HOST_OK }
         }
         .Suspend(op_id) => {
+            if vm.pending_call is .Some(_) {
+                vm.pending_call = .None
+                fail vm.rt_err("host called call_script but returned Suspend instead of Call")
+            }
             vm.pending_op_id = op_id
             HostOut { val: Value.Null, kind: HOST_SUSPEND }
+        }
+        .Call => {
+            HostOut { val: Value.Null, kind: HOST_CALL }
         }
     }
 }
@@ -1027,12 +1092,14 @@ priv fn Vm.call_native_method(mut vm: Vm, recv: Value, nid: u32, name: str, arg_
         args: vm.stack_host_args(arg_start, argc)?,
     }
     vm.in_host = true
+    vm.allow_call_script = true
     defer vm.leave_host()
     let s = vm.enter_scope()
     defer vm.exit_scope(move s)
     let step = match try Host.native_call(call, mut vm) {
         .Ok(st) => st,
         .Err(e) => {
+            vm.pending_call = .None
             if e is .AppFail { msg } {
                 let fv = match vm.pending_fail {
                     .Some(v) => { vm.pending_fail = .None; v }
@@ -1046,18 +1113,129 @@ priv fn Vm.call_native_method(mut vm: Vm, recv: Value, nid: u32, name: str, arg_
     }
     match step {
         .Done(res) => {
+            if vm.pending_call is .Some(_) {
+                vm.pending_call = .None
+                fail vm.rt_err("host called call_script but returned Done instead of Call")
+            }
             let raw_res = vm.unwrap_host(res)?
+            vm.reject_stale_native(raw_res)?
             vm.check_deadline()?
             HostOut { val: raw_res, kind: HOST_OK }
         }
         .Suspend(op_id) => {
+            if vm.pending_call is .Some(_) {
+                vm.pending_call = .None
+                fail vm.rt_err("host called call_script but returned Suspend instead of Call")
+            }
             vm.pending_op_id = op_id
             HostOut { val: Value.Null, kind: HOST_SUSPEND }
+        }
+        .Call => {
+            HostOut { val: Value.Null, kind: HOST_CALL }
         }
     }
 }
 
-priv fn Vm.leave_host(mut vm: Vm) { vm.in_host = false }
+priv fn Vm.call_on_callback_done(mut vm: Vm, cont_id: u64, outcome: CallbackOutcome) -> HostOut needs { std.sys.Clock, Host } fails { EsError } {
+    vm.in_host = true
+    vm.allow_call_script = true
+    defer vm.leave_host()
+    let s = vm.enter_scope()
+    defer vm.exit_scope(move s)
+    let step = match try Host.on_callback_done(cont_id, outcome, mut vm) {
+        .Ok(st) => st,
+        .Err(e) => {
+            vm.pending_call = .None
+            if e is .AppFail { msg } {
+                let fv = match vm.pending_fail {
+                    .Some(v) => { vm.pending_fail = .None; v }
+                    .None => vm.heap.alloc_str(msg.clone())?,
+                }
+                vm.check_deadline()?
+                return HostOut { val: fv, kind: HOST_FAIL }
+            }
+            fail e
+        }
+    }
+    match step {
+        .Done(res) => {
+            if vm.pending_call is .Some(_) {
+                vm.pending_call = .None
+                fail vm.rt_err("host called call_script but returned Done instead of Call")
+            }
+            let raw_res = vm.unwrap_host(res)?
+            vm.reject_stale_native(raw_res)?
+            vm.check_deadline()?
+            HostOut { val: raw_res, kind: HOST_OK }
+        }
+        .Suspend(op_id) => {
+            if vm.pending_call is .Some(_) {
+                vm.pending_call = .None
+                fail vm.rt_err("host called call_script but returned Suspend instead of Call")
+            }
+            vm.pending_op_id = op_id
+            HostOut { val: Value.Null, kind: HOST_SUSPEND }
+        }
+        .Call => {
+            HostOut { val: Value.Null, kind: HOST_CALL }
+        }
+    }
+}
+
+// Pushes a NativeCont boundary and starts the pending callback requested by vm.call_script.
+priv fn Vm.start_pending_call(mut vm: Vm, stack_base: u64, from_host_iter: bool) -> HostOut needs { std.sys.Clock, Host } fails { EsError } {
+    let .Some(pc) = std.mem.take(mut vm.pending_call) else {
+        fail vm.rt_err("HostStep.Call returned without calling vm.call_script")
+    }
+    if vm.frames.len() + vm.native_conts.len() >= vm.limits.max_call_depth {
+        fail EsError.CallDepthLimit { limit: vm.limits.max_call_depth }
+    }
+    vm.native_conts.push(NativeCont {
+        cont_id: pc.cont_id,
+        frame_depth: vm.frames.len(),
+        stack_base: stack_base,
+        from_host_iter: from_host_iter,
+    })
+    match pc.callee {
+        .Closure(cid, _) => {
+            let argc = pc.args.len()
+            vm.push(pc.callee)
+            vm.stack.append_move(move pc.args)
+            vm.push_closure_frame(cid, argc)?
+            HostOut { val: Value.Null, kind: HOST_CALL }
+        }
+        .HostFn(hid) => {
+            let start = vm.stack.len()
+            let argc = pc.args.len()
+            vm.stack.append_move(move pc.args)
+            let ho = vm.call_host(hid, start, argc)?
+            vm.truncate_stack(start)
+            if ho.kind == HOST_SUSPEND {
+                return ho
+            }
+            if ho.kind == HOST_CALL {
+                return vm.start_pending_call(start, false)?
+            }
+            let nc = vm.native_conts.pop() catch { std.NotFound => fail vm.rt_err("native cont underflow") }
+            let outcome = if ho.kind == HOST_FAIL {
+                CallbackOutcome.AppFail(vm.wrap_host(ho.val))
+            } else {
+                CallbackOutcome.Ok(vm.wrap_host(ho.val))
+            }
+            let cbo = vm.call_on_callback_done(nc.cont_id, outcome)?
+            if cbo.kind == HOST_CALL {
+                return vm.start_pending_call(nc.stack_base, nc.from_host_iter)?
+            }
+            cbo
+        }
+        _ => fail vm.rt_err("callback value is not callable"),
+    }
+}
+
+priv fn Vm.leave_host(mut vm: Vm) {
+    vm.in_host = false
+    vm.allow_call_script = false
+}
 
 // Execution is not re-entrant: a host call cannot start another run of the same VM.
 priv fn Vm.check_idle(vm: Vm) fails { EsError } {
@@ -1089,39 +1267,96 @@ priv fn Vm.park(mut vm: Vm, op_id: u64, site: PendingSite) -> ExecOut needs { st
     ExecOut { val: Value.Null, status: EXEC_SUSPENDED }
 }
 
-priv fn Vm.raise_failure(mut vm: Vm, err_val: Value) -> bool fails { EsError } {
-    if vm.recover_handlers.len() == 0u64 {
-        let loc = vm.cur_loc()
-        fail EsError.Failed { msg: err_val.to_str(vm.heap), line: loc.0, func: move loc.1, trace: vm.capture_trace() }
-    }
-    let h = vm.recover_handlers.pop() catch {
-        std.NotFound => {
+// Returns EXEC_DONE (0) when caught by a recover handler or recovered by host,
+// or EXEC_SUSPENDED (2) when a host on_callback_done hook suspended.
+priv fn Vm.raise_failure(mut vm: Vm, err_val: Value) -> u8 needs { std.sys.Clock, Host } fails { EsError } {
+    loop (cur_err: Value = err_val) {
+        if vm.native_conts.len() > 0u64 {
+            let nc = vm.native_conts[vm.native_conts.len() - 1u64]
+            let caught_inside = if vm.recover_handlers.len() > 0u64 {
+                let h = vm.recover_handlers[vm.recover_handlers.len() - 1u64]
+                h.frame_depth > nc.frame_depth || (h.frame_depth == nc.frame_depth && h.stack_len > nc.stack_base)
+            } else { false }
+            if !caught_inside {
+                let popped = vm.native_conts.pop() catch { std.NotFound => nc }
+                vm.truncate_stack(popped.stack_base)
+                loop () {
+                    if vm.frames.len() <= popped.frame_depth { break }
+                    let _ = vm.frames.pop() catch { std.NotFound => break }
+                    continue()
+                }
+                while vm.iters.len() > 0u64 {
+                    let last = vm.iters[vm.iters.len() - 1u64]
+                    if last.frame_depth > popped.frame_depth || (last.frame_depth == popped.frame_depth && last.stack_base >= popped.stack_base) {
+                        let _ = vm.iters.pop() catch { std.NotFound => break }
+                    } else { break }
+                }
+                let ho = vm.call_on_callback_done(popped.cont_id, CallbackOutcome.AppFail(vm.wrap_host(cur_err)))?
+                if ho.kind == HOST_SUSPEND {
+                    let _ = vm.park(vm.pending_op_id, if popped.from_host_iter { PendingSite.HostIter } else { PendingSite.Frame })
+                    return EXEC_SUSPENDED
+                }
+                if ho.kind == HOST_CALL {
+                    let co = vm.start_pending_call(popped.stack_base, popped.from_host_iter)?
+                    if co.kind == HOST_SUSPEND {
+                        let _ = vm.park(vm.pending_op_id, PendingSite.NativeCont)
+                        return EXEC_SUSPENDED
+                    }
+                    if co.kind == HOST_FAIL { continue(co.val) }
+                    if co.kind == HOST_OK {
+                        if popped.from_host_iter {
+                            vm.step_array_iter(co.val)?
+                        } else {
+                            vm.push(co.val)
+                        }
+                    }
+                    return EXEC_DONE
+                }
+                if ho.kind == HOST_FAIL {
+                    continue(ho.val)
+                }
+                // Host recovered from callback failure with Done(v).
+                if popped.from_host_iter {
+                    vm.step_array_iter(ho.val)?
+                } else {
+                    vm.push(ho.val)
+                }
+                return EXEC_DONE
+            }
+        }
+        if vm.recover_handlers.len() == 0u64 {
             let loc = vm.cur_loc()
-            fail EsError.Failed { msg: err_val.to_str(vm.heap), line: loc.0, func: move loc.1, trace: vm.capture_trace() }
+            fail EsError.Failed { msg: cur_err.to_str(vm.heap), line: loc.0, func: move loc.1, trace: vm.capture_trace() }
         }
-    }
-    vm.truncate_stack(h.stack_len)
-    loop () {
-        if vm.frames.len() <= h.frame_depth { break }
-        let _ = vm.frames.pop() catch { std.NotFound => break }
-        continue()
-    }
-    while vm.iters.len() > 0u64 {
-        let last = vm.iters[vm.iters.len() - 1u64]
-        if last.frame_depth > h.frame_depth || (last.frame_depth == h.frame_depth && last.stack_base >= h.stack_len) {
-            let _ = vm.iters.pop() catch { std.NotFound => break }
-        } else {
-            break
+        let h = vm.recover_handlers.pop() catch {
+            std.NotFound => {
+                let loc = vm.cur_loc()
+                fail EsError.Failed { msg: cur_err.to_str(vm.heap), line: loc.0, func: move loc.1, trace: vm.capture_trace() }
+            }
         }
+        vm.truncate_stack(h.stack_len)
+        loop () {
+            if vm.frames.len() <= h.frame_depth { break }
+            let _ = vm.frames.pop() catch { std.NotFound => break }
+            continue()
+        }
+        while vm.iters.len() > 0u64 {
+            let last = vm.iters[vm.iters.len() - 1u64]
+            if last.frame_depth > h.frame_depth || (last.frame_depth == h.frame_depth && last.stack_base >= h.stack_len) {
+                let _ = vm.iters.pop() catch { std.NotFound => break }
+            } else {
+                break
+            }
+        }
+        let top = vm.frames.len() - 1u64
+        vm.frames[top].ip = h.recover_ip
+        vm.push(cur_err)
+        return EXEC_DONE
     }
-    let top = vm.frames.len() - 1u64
-    vm.frames[top].ip = h.recover_ip
-    vm.push(err_val)
-    true
 }
 
 priv fn Vm.push_closure_frame(mut vm: Vm, closure_id: u32, argc: u64) fails { EsError } {
-    if vm.frames.len() >= vm.limits.max_call_depth {
+    if vm.frames.len() + vm.native_conts.len() >= vm.limits.max_call_depth {
         fail EsError.CallDepthLimit { limit: vm.limits.max_call_depth }
     }
     let proto_id = vm.heap.closures[closure_id.to_u64()].proto_id
@@ -1166,8 +1401,19 @@ priv fn Vm.invoke_value(
                 vm.truncate_stack(start)
                 return vm.park(vm.pending_op_id, PendingSite.Frame)
             }
+            if ho.kind == HOST_CALL {
+                vm.truncate_stack(start)
+                let co = vm.start_pending_call(start, false)?
+                if co.kind == HOST_SUSPEND { return vm.park(vm.pending_op_id, PendingSite.NativeCont) }
+                if co.kind == HOST_FAIL {
+                    if vm.raise_failure(co.val)? == EXEC_SUSPENDED { return ExecOut { val: Value.Null, status: EXEC_SUSPENDED } }
+                    return ExecOut { val: Value.Null, status: EXEC_UNWOUND }
+                }
+                if co.kind == HOST_OK { return ExecOut { val: co.val, status: EXEC_DONE } }
+                return vm.exec_loop(0u64)?
+            }
             if ho.kind == HOST_FAIL {
-                let _ = vm.raise_failure(ho.val)?
+                if vm.raise_failure(ho.val)? == EXEC_SUSPENDED { return ExecOut { val: Value.Null, status: EXEC_SUSPENDED } }
                 return ExecOut { val: Value.Null, status: EXEC_UNWOUND }
             }
             vm.truncate_stack(start)
@@ -1335,8 +1581,23 @@ priv fn Vm.run_host_iter(mut vm: Vm) -> ExecOut needs { std.sys.Clock, Host } fa
         if ho.kind == HOST_SUSPEND {
             return vm.park(vm.pending_op_id, PendingSite.HostIter)
         }
+        if ho.kind == HOST_CALL {
+            let co = vm.start_pending_call(arg_start, true)?
+            if co.kind == HOST_SUSPEND { return vm.park(vm.pending_op_id, PendingSite.NativeCont) }
+            if co.kind == HOST_CALL { return ExecOut { val: Value.Null, status: EXEC_CONT } }
+            if co.kind == HOST_FAIL {
+                if vm.raise_failure(co.val)? == EXEC_SUSPENDED { return ExecOut { val: Value.Null, status: EXEC_SUSPENDED } }
+                if vm.iters.len() < depth || (vm.iters.len() == depth && !(vm.iters[depth - 1u64].cb_host && vm.iters[depth - 1u64].cb_id == it.cb_id)) {
+                    return ExecOut { val: Value.Null, status: EXEC_UNWOUND }
+                }
+                continue()
+            }
+            vm.step_array_iter(co.val)?
+            if vm.iters.len() < depth { return ExecOut { val: vm.peek(0u64)?, status: EXEC_DONE } }
+            continue()
+        }
         if ho.kind == HOST_FAIL {
-            let _ = vm.raise_failure(ho.val)?
+            if vm.raise_failure(ho.val)? == EXEC_SUSPENDED { return ExecOut { val: Value.Null, status: EXEC_SUSPENDED } }
             // Recovery unwound this iteration (and maybe outer ones).
             if vm.iters.len() < depth || (vm.iters.len() == depth && !(vm.iters[depth - 1u64].cb_host && vm.iters[depth - 1u64].cb_id == it.cb_id)) {
                 return ExecOut { val: Value.Null, status: EXEC_UNWOUND }
@@ -2165,7 +2426,7 @@ priv fn Vm.exec_loop(
                 let ho = vm.call_native_get(nid, prop)?
                 let _ = vm.pop()?
                 if ho.kind == HOST_FAIL {
-                    let _ = vm.raise_failure(ho.val)?
+                    if vm.raise_failure(ho.val)? == EXEC_SUSPENDED { return ExecOut { val: Value.Null, status: EXEC_SUSPENDED } }
                     if vm.frames.len() <= target_depth {
                         return ExecOut { val: Value.Null, status: EXEC_UNWOUND }
                     }
@@ -2216,7 +2477,7 @@ priv fn Vm.exec_loop(
                 let ho = vm.call_native_set(nid, prop, val)?
                 vm.truncate_stack(vm.stack.len() - 2u64)
                 if ho.kind == HOST_FAIL {
-                    let _ = vm.raise_failure(ho.val)?
+                    if vm.raise_failure(ho.val)? == EXEC_SUSPENDED { return ExecOut { val: Value.Null, status: EXEC_SUSPENDED } }
                     if vm.frames.len() <= target_depth {
                         return ExecOut { val: Value.Null, status: EXEC_UNWOUND }
                     }
@@ -2263,7 +2524,7 @@ priv fn Vm.exec_loop(
                     let ho = vm.call_native_get(nid, key)?
                     let _ = vm.pop()?
                     if ho.kind == HOST_FAIL {
-                        let _ = vm.raise_failure(ho.val)?
+                        if vm.raise_failure(ho.val)? == EXEC_SUSPENDED { return ExecOut { val: Value.Null, status: EXEC_SUSPENDED } }
                         if vm.frames.len() <= target_depth {
                             return ExecOut { val: Value.Null, status: EXEC_UNWOUND }
                         }
@@ -2311,7 +2572,7 @@ priv fn Vm.exec_loop(
                     let ho = vm.call_native_set(nid, key, val)?
                     vm.truncate_stack(vm.stack.len() - 2u64)
                     if ho.kind == HOST_FAIL {
-                        let _ = vm.raise_failure(ho.val)?
+                        if vm.raise_failure(ho.val)? == EXEC_SUSPENDED { return ExecOut { val: Value.Null, status: EXEC_SUSPENDED } }
                         if vm.frames.len() <= target_depth {
                             return ExecOut { val: Value.Null, status: EXEC_UNWOUND }
                         }
@@ -2412,8 +2673,20 @@ priv fn Vm.exec_loop(
                         vm.truncate_stack(start - 1u64)
                         return vm.park(vm.pending_op_id, PendingSite.Frame)
                     }
+                    if ho.kind == HOST_CALL {
+                        vm.truncate_stack(start - 1u64)
+                        let co = vm.start_pending_call(start - 1u64, false)?
+                        if co.kind == HOST_SUSPEND { return vm.park(vm.pending_op_id, PendingSite.NativeCont) }
+                        if co.kind == HOST_FAIL {
+                            if vm.raise_failure(co.val)? == EXEC_SUSPENDED { return ExecOut { val: Value.Null, status: EXEC_SUSPENDED } }
+                            if vm.frames.len() <= target_depth { return ExecOut { val: Value.Null, status: EXEC_UNWOUND } }
+                            continue()
+                        }
+                        if co.kind == HOST_OK { vm.push(co.val) }
+                        continue()
+                    }
                     if ho.kind == HOST_FAIL {
-                        let _ = vm.raise_failure(ho.val)?
+                        if vm.raise_failure(ho.val)? == EXEC_SUSPENDED { return ExecOut { val: Value.Null, status: EXEC_SUSPENDED } }
                         if vm.frames.len() <= target_depth {
                             return ExecOut { val: Value.Null, status: EXEC_UNWOUND }
                         }
@@ -2459,8 +2732,20 @@ priv fn Vm.exec_loop(
                     vm.truncate_stack(start - 1u64)
                     return vm.park(vm.pending_op_id, PendingSite.Frame)
                 }
+                if ho.kind == HOST_CALL {
+                    vm.truncate_stack(start - 1u64)
+                    let co = vm.start_pending_call(start - 1u64, false)?
+                    if co.kind == HOST_SUSPEND { return vm.park(vm.pending_op_id, PendingSite.NativeCont) }
+                    if co.kind == HOST_FAIL {
+                        if vm.raise_failure(co.val)? == EXEC_SUSPENDED { return ExecOut { val: Value.Null, status: EXEC_SUSPENDED } }
+                        if vm.frames.len() <= target_depth { return ExecOut { val: Value.Null, status: EXEC_UNWOUND } }
+                        continue()
+                    }
+                    if co.kind == HOST_OK { vm.push(co.val) }
+                    continue()
+                }
                 if ho.kind == HOST_FAIL {
-                    let _ = vm.raise_failure(ho.val)?
+                    if vm.raise_failure(ho.val)? == EXEC_SUSPENDED { return ExecOut { val: Value.Null, status: EXEC_SUSPENDED } }
                     if vm.frames.len() <= target_depth {
                         return ExecOut { val: Value.Null, status: EXEC_UNWOUND }
                     }
@@ -2479,7 +2764,7 @@ priv fn Vm.exec_loop(
                     return vm.park(vm.pending_op_id, PendingSite.Frame)
                 }
                 if ho.kind == HOST_FAIL {
-                    let _ = vm.raise_failure(ho.val)?
+                    if vm.raise_failure(ho.val)? == EXEC_SUSPENDED { return ExecOut { val: Value.Null, status: EXEC_SUSPENDED } }
                     if vm.frames.len() <= target_depth {
                         return ExecOut { val: Value.Null, status: EXEC_UNWOUND }
                     }
@@ -2540,6 +2825,18 @@ priv fn Vm.exec_loop(
             while vm.recover_handlers.len() > 0u64 && vm.recover_handlers[vm.recover_handlers.len() - 1u64].frame_depth > vm.frames.len() {
                 let _ = vm.recover_handlers.pop() ?? RecoverHandler { frame_depth: 0, stack_len: 0, recover_ip: 0 }
             }
+            if vm.native_conts.len() > 0u64 && vm.native_conts[vm.native_conts.len() - 1u64].frame_depth == vm.frames.len() {
+                let d_out = vm.drain_native_conts(res, target_depth)?
+                if d_out.status == EXEC_SUSPENDED { return d_out }
+                if d_out.status == EXEC_UNWOUND {
+                    if vm.frames.len() <= target_depth { return d_out }
+                    continue()
+                }
+                if d_out.status == EXEC_DONE {
+                    if vm.frames.len() <= target_depth { return d_out }
+                }
+                continue()
+            }
             if vm.iters.len() > 0u64 && vm.iters[vm.iters.len() - 1u64].frame_depth == vm.frames.len() {
                 vm.step_array_iter(res)?
                 continue()
@@ -2568,7 +2865,7 @@ priv fn Vm.exec_loop(
         }
         if op == OP_FAIL {
             let err_val = vm.pop()?
-            let _ = vm.raise_failure(err_val)?
+            if vm.raise_failure(err_val)? == EXEC_SUSPENDED { return ExecOut { val: Value.Null, status: EXEC_SUSPENDED } }
             if vm.frames.len() <= target_depth {
                 return ExecOut { val: Value.Null, status: EXEC_UNWOUND }
             }
@@ -2591,9 +2888,76 @@ priv fn Vm.arm_deadline(mut vm: Vm) needs { std.sys.Clock } {
     }
 }
 
-// Clears execution state abandoned by a failed run.
-priv fn Vm.abandon(mut vm: Vm) {
-    // Slots stay put because escaped closures may still refer to them.
+// Delivers a callback completion value through any NativeConts anchored at the
+// current frame depth. Returns EXEC_DONE (top-level finished), EXEC_CONT (keep
+// running exec_loop), EXEC_UNWOUND, or EXEC_SUSPENDED.
+priv fn Vm.drain_native_conts(mut vm: Vm, initial_val: Value, target_depth: u64) -> ExecOut needs { std.sys.Clock, Host } fails { EsError } {
+    loop (cur_val: Value = initial_val) {
+        if !(vm.native_conts.len() > 0u64 && vm.native_conts[vm.native_conts.len() - 1u64].frame_depth == vm.frames.len()) {
+            if vm.frames.len() <= target_depth {
+                return ExecOut { val: cur_val, status: EXEC_DONE }
+            }
+            vm.push(cur_val)
+            return ExecOut { val: Value.Null, status: EXEC_CONT }
+        }
+        let nc = vm.native_conts.pop() catch { std.NotFound => fail vm.rt_err("native cont underflow") }
+        let ho = vm.call_on_callback_done(nc.cont_id, CallbackOutcome.Ok(vm.wrap_host(cur_val)))?
+        if ho.kind == HOST_SUSPEND {
+            return vm.park(vm.pending_op_id, if nc.from_host_iter { PendingSite.HostIter } else { PendingSite.Frame })
+        }
+        if ho.kind == HOST_CALL {
+            let co = vm.start_pending_call(nc.stack_base, nc.from_host_iter)?
+            if co.kind == HOST_SUSPEND { return vm.park(vm.pending_op_id, PendingSite.NativeCont) }
+            if co.kind == HOST_FAIL {
+                if vm.raise_failure(co.val)? == EXEC_SUSPENDED { return ExecOut { val: Value.Null, status: EXEC_SUSPENDED } }
+                return ExecOut { val: Value.Null, status: EXEC_UNWOUND }
+            }
+            if co.kind == HOST_OK {
+                if nc.from_host_iter {
+                    vm.step_array_iter(co.val)?
+                    if vm.iters.len() > 0u64 && vm.iters[vm.iters.len() - 1u64].cb_host && vm.iters[vm.iters.len() - 1u64].frame_depth == vm.frames.len() {
+                        let hout = vm.run_host_iter()?
+                        if hout.status == EXEC_SUSPENDED || hout.status == EXEC_UNWOUND { return hout }
+                    }
+                    return ExecOut { val: Value.Null, status: EXEC_CONT }
+                }
+                continue(co.val)
+            }
+            return ExecOut { val: Value.Null, status: EXEC_CONT }
+        }
+        if ho.kind == HOST_FAIL {
+            if vm.raise_failure(ho.val)? == EXEC_SUSPENDED { return ExecOut { val: Value.Null, status: EXEC_SUSPENDED } }
+            return ExecOut { val: Value.Null, status: EXEC_UNWOUND }
+        }
+        if nc.from_host_iter {
+            vm.step_array_iter(ho.val)?
+            if vm.iters.len() > 0u64 && vm.iters[vm.iters.len() - 1u64].cb_host && vm.iters[vm.iters.len() - 1u64].frame_depth == vm.frames.len() {
+                let hout = vm.run_host_iter()?
+                if hout.status == EXEC_SUSPENDED || hout.status == EXEC_UNWOUND { return hout }
+            }
+            return ExecOut { val: Value.Null, status: EXEC_CONT }
+        }
+        continue(ho.val)
+    }
+}
+
+// Clears execution state abandoned by a failed or cancelled run.
+// Notifies all active NativeConts LIFO exactly once; cleanup errors or attempts
+// to Suspend/Call during terminal/cancel unwinding are ignored and never block
+// remaining mandatory cleanup.
+priv fn Vm.abandon_with(mut vm: Vm, outcome: CallbackOutcome) needs { std.sys.Clock, Host } {
+    while vm.native_conts.len() > 0u64 {
+        let nc = vm.native_conts.pop() catch { std.NotFound => break }
+        vm.in_host = true
+        vm.allow_call_script = false
+        let s = vm.enter_scope()
+        let _ = try Host.on_callback_done(nc.cont_id, outcome, mut vm)
+        vm.pending_call = .None
+        vm.exit_scope(move s)
+        vm.in_host = false
+    }
+    vm.pending_call = .None
+    vm.allow_call_script = false
     vm.stack.clear()
     vm.frames.clear()
     vm.recover_handlers.clear()
@@ -2607,6 +2971,10 @@ priv fn Vm.abandon(mut vm: Vm) {
     vm.gc()
 }
 
+priv fn Vm.abandon(mut vm: Vm) needs { std.sys.Clock, Host } {
+    vm.abandon_with(CallbackOutcome.Terminal)
+}
+
 // --- Execution ---
 
 priv fn Vm.run_top(mut vm: Vm, callee: Value, move args: Vec<Value>) -> Value needs { std.sys.Clock, Host } fails { EsError } {
@@ -2616,7 +2984,9 @@ priv fn Vm.run_top(mut vm: Vm, callee: Value, move args: Vec<Value>) -> Value ne
     errdefer vm.abandon()
     let out = vm.invoke_value(callee, move args)?
     if out.status == EXEC_SUSPENDED {
-        fail EsError.UnexpectedSuspend { op_id: vm.pending_op_id }
+        let op_id = vm.pending_op_id
+        vm.abandon_with(CallbackOutcome.Cancelled)
+        fail EsError.UnexpectedSuspend { op_id: op_id }
     }
     out.val
 }
@@ -2750,6 +3120,15 @@ pub fn Vm.resume(mut vm: Vm, token: SuspendToken, val: HostValue) -> RunStatus n
             }
             vm.exec_loop(0u64)?
         }
+        .NativeCont => {
+            let d_out = vm.drain_native_conts(raw, 0u64)?
+            if d_out.status == EXEC_SUSPENDED { return RunStatus.Suspended(vm.current_token()) }
+            if d_out.status == EXEC_DONE {
+                d_out
+            } else {
+                vm.exec_loop(0u64)?
+            }
+        }
     }
     if out.status == EXEC_SUSPENDED {
         return RunStatus.Suspended(vm.current_token())
@@ -2778,7 +3157,9 @@ pub fn Vm.resume_fail(mut vm: Vm, token: SuspendToken, err_val: HostValue) -> Ru
     vm.reject_stale_native(raw)?
     vm.resume_timer()?
     vm.check_deadline()?
-    let _ = vm.raise_failure(raw)?
+    if vm.raise_failure(raw)? == EXEC_SUSPENDED {
+        return RunStatus.Suspended(vm.current_token())
+    }
     let out = vm.exec_loop(0u64)?
     if out.status == EXEC_SUSPENDED {
         return RunStatus.Suspended(vm.current_token())
@@ -2787,7 +3168,7 @@ pub fn Vm.resume_fail(mut vm: Vm, token: SuspendToken, err_val: HostValue) -> Ru
 }
 
 /// Cancels a suspended execution, releasing all execution state and leaving the VM reusable.
-pub fn Vm.cancel(mut vm: Vm, token: SuspendToken) fails { EsError } {
+pub fn Vm.cancel(mut vm: Vm, token: SuspendToken) needs { std.sys.Clock, Host } fails { EsError } {
     vm.check_poison()?
     if vm.in_host { fail vm.rt_err("cannot cancel a VM from inside its own host call") }
     let .Some(p) = vm.suspended else {
@@ -2799,7 +3180,7 @@ pub fn Vm.cancel(mut vm: Vm, token: SuspendToken) fails { EsError } {
     if token.exec_gen != p.exec_gen || token.op_id != p.op_id {
         fail vm.rt_err("stale or duplicate suspend token")
     }
-    vm.abandon()
+    vm.abandon_with(CallbackOutcome.Cancelled)
 }
 
 // Last injected value wins. Searches newest to oldest and stops at the first match.
