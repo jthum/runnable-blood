@@ -483,3 +483,26 @@ test "vm memory: bounded eval/run/import growth, warm reuse, closure GC survival
         assert failure(try tiny.eval("\"${pad}\";")).contains("MemoryLimit")
     }
 }
+
+test "string borrows: comparisons, sort, methods, property get/set, join, concat, JSON.parse" {
+    provide { std.sys.Clock.Fixed, Host.Strict } {
+        let vm = Vm.new(Limits.default())
+        // Comparisons & sort/sortBy string keys
+        assert vm.to_str(vm.eval(r#"["b" > "a", "a" < "b", "a" <= "a", "z" >= "a", "abc" == "abc"].join(",");"#)?) == "true,true,true,true,true"
+        assert vm.to_str(vm.eval(r#"["cherry", "apple", "banana", "apple"].sort().join(",");"#)?) == "apple,apple,banana,cherry"
+        assert vm.to_str(vm.eval(r#"[{ k: "c", i: 1 }, { k: "a", i: 2 }, { k: "b", i: 3 }, { k: "a", i: 4 }].sortBy(this.k).map(this.i).join(",");"#)?) == "2,4,3,1"
+        // String methods (borrowed receiver & borrowed args, replace match and no-match, split null/empty/sep)
+        assert vm.to_str(vm.eval(r#"["  hi  ".trim(), "Café".toLowerCase(), "café".toUpperCase(), "abcdef".slice(1, 4)].join("|");"#)?) == "hi|café|CAFÉ|bcd"
+        assert vm.to_str(vm.eval(r#"["foo bar".replace("bar", "baz"), "foo".replace("zzz", "x")].join("|");"#)?) == "foo baz|foo"
+        assert vm.to_str(vm.eval(r#"["hello".includes("ell"), "hello".includes(9), "hello".startsWith("he"), "hello".endsWith("lo")].join(",");"#)?) == "true,false,true,true"
+        assert vm.to_str(vm.eval(r#"["a,b".split().join("|"), "a,b,c".split(",").join("|"), "ab".split("").join("|")].join(";");"#)?) == "a,b;a|b|c;a|b"
+        // arr.join with string, non-string, and null separator + concat / interpolation
+        assert vm.to_str(vm.eval(r#"[[1, 2].join("-"), [1, 2].join(0), [1, 2].join(null), "a" + "b", "x=${1}${"y"}"].join("|");"#)?) == "1-2|102|1,2|ab|x=1y"
+        // Object property get/set (update existing & insert new) and index get/set
+        assert vm.to_str(vm.eval(r#"let o = { a: 1, b: 2 }; o.a = 10; o.c = 30; let k = "b"; o[k] = 20; o["d"] = 40; "${o.a},${o[k]},${o.c},${o.d}";"#)?) == "10,20,30,40"
+        // Object method call (OP_PREP_METHOD + OP_CALL_METHOD closure fast path)
+        assert vm.to_str(vm.eval(r#"let o = { f: fn (x) => x * 2 }; o.f(21);"#)?) == "42"
+        // JSON.parse (moved src, no double clone)
+        assert vm.to_str(vm.eval(r#"let p = JSON.parse("{\"k\":\"v\",\"n\":7}"); "${p.k}:${p.n}";"#)?) == "v:7"
+    }
+}

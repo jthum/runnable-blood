@@ -1057,7 +1057,11 @@ priv fn Vm.concat_top(mut vm: Vm) needs { std.sys.Clock } fails { EsError } {
         vm.make_room(size + 24u64)
     }
     let text = a.stringify(vm.heap)?
-    text.push(b.stringify(vm.heap)?)
+    if b is .Str(bid) {
+        if vm.heap.strings.get_view(bid.to_u64()) is .Some(bs) { text.push(bs) }
+    } else {
+        text.push(b.stringify(vm.heap)?)
+    }
     if text.len() > size { vm.charge_work(text.len() - size)? }
     vm.truncate_stack(vm.stack.len() - 2u64)
     vm.push(vm.heap.alloc_str(move text)?)
@@ -1091,10 +1095,21 @@ priv fn Vm.call_builtin(
                 return ExecOut { val: Value.Num(acc), unwound: false }
             }
             if method == "join" {
-                let sep = if argc > 0u64 && !(vm.stack[arg_start + 0] is .Null) {
-                    vm.stack[arg_start + 0].stringify(vm.heap)?
-                } else { "," }
-                let sv = vm.heap.alloc_str(vm.heap.join(aid, sep)?)?
+                let joined = if argc > 0u64 && !(vm.stack[arg_start + 0] is .Null) {
+                    if vm.stack[arg_start + 0] is .Str(sep_id) {
+                        if vm.heap.strings.get_view(sep_id.to_u64()) is .Some(sep) {
+                            vm.heap.join(aid, sep)?
+                        } else {
+                            vm.heap.join(aid, "")?
+                        }
+                    } else {
+                        let sep = vm.stack[arg_start + 0].stringify(vm.heap)?
+                        vm.heap.join(aid, sep)?
+                    }
+                } else {
+                    vm.heap.join(aid, ",")?
+                }
+                let sv = vm.heap.alloc_str(move joined)?
                 return ExecOut { val: sv, unwound: false }
             }
             if method == "includes" {
@@ -1132,47 +1147,57 @@ priv fn Vm.call_builtin(
             fail vm.rt_err("unknown array method '$method'")
         }
         .Str(sid) => {
-            let s = vm.heap.get_str(sid)
             if method == "trim" {
-                return ExecOut { val: vm.heap.alloc_str(s.trim())?, unwound: false }
+                let out_s = if vm.heap.strings.get_view(sid.to_u64()) is .Some(s) { s.trim() } else { "" }
+                return ExecOut { val: vm.heap.alloc_str(move out_s)?, unwound: false }
             }
             if method == "toLowerCase" {
-                return ExecOut { val: vm.heap.alloc_str(std.text.lower(s))?, unwound: false }
+                let out_s = if vm.heap.strings.get_view(sid.to_u64()) is .Some(s) { std.text.lower(s) } else { "" }
+                return ExecOut { val: vm.heap.alloc_str(move out_s)?, unwound: false }
             }
             if method == "toUpperCase" {
-                return ExecOut { val: vm.heap.alloc_str(std.text.upper(s))?, unwound: false }
+                let out_s = if vm.heap.strings.get_view(sid.to_u64()) is .Some(s) { std.text.upper(s) } else { "" }
+                return ExecOut { val: vm.heap.alloc_str(move out_s)?, unwound: false }
             }
             if method == "replace" {
                 let from = if argc > 0u64 { vm.stack[arg_start + 0].stringify(vm.heap)? } else { "" }
                 let to = if argc > 1u64 { vm.stack[arg_start + 1].stringify(vm.heap)? } else { "" }
-                let pos_opt: Option<u64> = try { .Some(s.find(from)?) } catch { std.NotFound => .None }
-                let out_s = if pos_opt is .Some(pos) {
-                    let res = s[0u64..pos].clone()
-                    res.push(to)
-                    res.push(s[(pos + from.len())..s.len()])
-                    res
-                } else {
-                    s
+                let replaced: Option<str> = if vm.heap.strings.get_view(sid.to_u64()) is .Some(s) {
+                    let pos_opt: Option<u64> = try { .Some(s.find(from)?) } catch { std.NotFound => .None }
+                    if pos_opt is .Some(pos) {
+                        let res = s[0u64..pos].clone()
+                        res.push(to)
+                        res.push(s[(pos + from.len())..s.len()])
+                        .Some(move res)
+                    } else { .None }
+                } else { .None }
+                if replaced is .Some(out_s) {
+                    return ExecOut { val: vm.heap.alloc_str(move out_s)?, unwound: false }
                 }
-                return ExecOut { val: vm.heap.alloc_str(move out_s)?, unwound: false }
+                return ExecOut { val: recv, unwound: false }
             }
             if method == "slice" {
-                let n = s.char_count()
-                let s_idx = if argc > 0u64 && vm.stack[arg_start + 0] is .Num(x) { clamp_slice_idx(x, n) } else { 0u64 }
-                let e_idx = if argc > 1u64 && vm.stack[arg_start + 1] is .Num(y) { clamp_slice_idx(y, n) } else { n }
-                let s_at = char_offset(s, s_idx)
-                let e_at = char_offset(s, e_idx)
-                let sub = if s_at < e_at { s[s_at..e_at].clone() } else { "" }
+                let sub = if vm.heap.strings.get_view(sid.to_u64()) is .Some(s) {
+                    let n = s.char_count()
+                    let s_idx = if argc > 0u64 && vm.stack[arg_start + 0] is .Num(x) { clamp_slice_idx(x, n) } else { 0u64 }
+                    let e_idx = if argc > 1u64 && vm.stack[arg_start + 1] is .Num(y) { clamp_slice_idx(y, n) } else { n }
+                    let s_at = char_offset(s, s_idx)
+                    let e_at = char_offset(s, e_idx)
+                    if s_at < e_at { s[s_at..e_at].clone() } else { "" }
+                } else { "" }
                 return ExecOut { val: vm.heap.alloc_str(move sub)?, unwound: false }
             }
             if method == "split" {
                 let out_arr = vm.heap.alloc_array([])?
                 let out_id = match out_arr { .Array(id) => id, _ => 0u32 }
-                // Without a separator the whole string is the only part, as in ES.
+                // Without a separator the whole string is the only part.
                 if argc == 0u64 || vm.stack[arg_start] is .Null {
                     vm.heap.arr_push(out_id, recv)?
                     return ExecOut { val: out_arr, unwound: false }
                 }
+                // split allocates new heap strings in the loop, so we cannot hold a
+                // view into vm.heap.strings across vm.heap.alloc_str.
+                let s = vm.heap.get_str(sid)
                 let sep = vm.stack[arg_start].stringify(vm.heap)?
                 if sep.len() == 0u64 {
                     let n = s.len()
@@ -1200,17 +1225,24 @@ priv fn Vm.call_builtin(
                 }
                 return ExecOut { val: out_arr, unwound: false }
             }
-            if method == "includes" {
-                let sub = if argc > 0u64 { vm.stack[arg_start + 0].stringify(vm.heap)? } else { "" }
-                return ExecOut { val: Value.Bool(s.contains(sub)), unwound: false }
-            }
-            if method == "startsWith" {
-                let pre = if argc > 0u64 { vm.stack[arg_start + 0].stringify(vm.heap)? } else { "" }
-                return ExecOut { val: Value.Bool(s.starts_with(pre)), unwound: false }
-            }
-            if method == "endsWith" {
-                let suf = if argc > 0u64 { vm.stack[arg_start + 0].stringify(vm.heap)? } else { "" }
-                return ExecOut { val: Value.Bool(s.ends_with(suf)), unwound: false }
+            if method == "includes" || method == "startsWith" || method == "endsWith" {
+                let matched = if argc > 0u64 && vm.stack[arg_start + 0] is .Str(arg_id) {
+                    if vm.heap.strings.get_view(sid.to_u64()) is .Some(s) {
+                        if vm.heap.strings.get_view(arg_id.to_u64()) is .Some(arg_s) {
+                            if method == "includes" { s.contains(arg_s) }
+                            else if method == "startsWith" { s.starts_with(arg_s) }
+                            else { s.ends_with(arg_s) }
+                        } else { false }
+                    } else { false }
+                } else {
+                    let arg_s = if argc > 0u64 { vm.stack[arg_start + 0].stringify(vm.heap)? } else { "" }
+                    if vm.heap.strings.get_view(sid.to_u64()) is .Some(s) {
+                        if method == "includes" { s.contains(arg_s) }
+                        else if method == "startsWith" { s.starts_with(arg_s) }
+                        else { s.ends_with(arg_s) }
+                    } else { false }
+                }
+                return ExecOut { val: Value.Bool(matched), unwound: false }
             }
             fail vm.rt_err("unknown string method '$method'")
         }
@@ -1225,7 +1257,7 @@ priv fn Vm.call_builtin(
             }
             if method == "parse" {
                 let src = if argc > 0u64 { vm.stack[arg_start + 0].stringify(vm.heap)? } else { "" }
-                return ExecOut { val: json_parse(src, mut vm.heap)?, unwound: false }
+                return ExecOut { val: json_parse(move src, mut vm.heap)?, unwound: false }
             }
             fail vm.rt_err("unknown JSON method '$method'")
         }
@@ -1392,12 +1424,21 @@ priv fn Vm.exec_loop(
         if op == OP_GET_GLOBAL {
             let cid = vm.read_u16(proto_id, ip + 1u64)
             vm.frames[fi].ip = ip + 3u64
-            let gname = vm.read_const_str(proto_id, cid)
-            if gname == "JSON" { vm.push(Value.JsonGlobal) }
-            else if gname == "Object" { vm.push(Value.ObjectGlobal) }
-            else if gname == "Math" { vm.push(Value.MathGlobal) }
-            else if gname == "type" { vm.push(Value.TypeFn) }
-            else { fail vm.rt_err("unknown global '$gname'") }
+            let gv: Option<Value> = if vm.protos[proto_id.to_u64()].chunk.consts.get_view(cid.to_u64()) is .Some(cv) {
+                if cv is .Str(gname) {
+                    if gname == "JSON" { .Some(Value.JsonGlobal) }
+                    else if gname == "Object" { .Some(Value.ObjectGlobal) }
+                    else if gname == "Math" { .Some(Value.MathGlobal) }
+                    else if gname == "type" { .Some(Value.TypeFn) }
+                    else { .None }
+                } else { .None }
+            } else { .None }
+            if gv is .Some(v) {
+                vm.push(v)
+            } else {
+                let gname = vm.read_const_str(proto_id, cid)
+                fail vm.rt_err("unknown global '$gname'")
+            }
             continue()
         }
 
@@ -1476,7 +1517,7 @@ priv fn Vm.exec_loop(
                 vm.push(Value.Bool(r))
             } else if a is .Str(sx) && b is .Str(sy) {
                 vm.charge_work(vm.heap.str_len(sx) + vm.heap.str_len(sy))?
-                let ord = std.text.cmp(vm.heap.get_str(sx), vm.heap.get_str(sy))
+                let ord = vm.heap.cmp_str(sx, sy)
                 let r = match ord {
                     .Less => op == OP_LT || op == OP_LTE,
                     .Equal => op == OP_LTE || op == OP_GTE,
@@ -1618,37 +1659,47 @@ priv fn Vm.exec_loop(
         if op == OP_GET_PROP {
             let cid = vm.read_u16(proto_id, ip + 1u64)
             vm.frames[fi].ip = ip + 3u64
-            let prop = vm.read_const_str(proto_id, cid)
             let obj = vm.pop()?
-            let res = match obj {
-                .Object(oid) => vm.heap.obj_get(oid, prop),
-                .Array(aid) => {
-                    if prop == "length" { Value.Num(vm.heap.arr_len(aid).to_f64()) }
-                    else { Value.Null }
-                }
-                .Str(sid) => {
-                    if prop == "length" {
-                        vm.charge_work(vm.heap.str_len(sid))?
-                        Value.Num(if vm.heap.strings.get_view(sid.to_u64()) is .Some(s) { s.char_count().to_f64() } else { 0.0 })
-                    }
-                    else { Value.Null }
-                }
-                .Null => fail vm.rt_err("cannot read property '$prop' of null"),
-                _ => Value.Null,
+            if obj is .Null {
+                let prop = vm.read_const_str(proto_id, cid)
+                fail vm.rt_err("cannot read property '$prop' of null")
             }
+            let str_len_charge: u64 = 0u64
+            let res = if vm.protos[proto_id.to_u64()].chunk.consts.get_view(cid.to_u64()) is .Some(cv) {
+                if cv is .Str(prop) {
+                    match obj {
+                        .Object(oid) => vm.heap.obj_get(oid, prop),
+                        .Array(aid) => if prop == "length" { Value.Num(vm.heap.arr_len(aid).to_f64()) } else { Value.Null },
+                        .Str(sid) => if prop == "length" {
+                            str_len_charge = vm.heap.str_len(sid)
+                            Value.Num(if vm.heap.strings.get_view(sid.to_u64()) is .Some(s) { s.char_count().to_f64() } else { 0.0 })
+                        } else { Value.Null },
+                        _ => Value.Null,
+                    }
+                } else { Value.Null }
+            } else { Value.Null }
+            if str_len_charge > 0u64 { vm.charge_work(str_len_charge)? }
             vm.push(res)
             continue()
         }
         if op == OP_SET_PROP {
             let cid = vm.read_u16(proto_id, ip + 1u64)
             vm.frames[fi].ip = ip + 3u64
-            let prop = vm.read_const_str(proto_id, cid)
             let val = vm.pop()?
             let obj = vm.pop()?
             if obj is .Object(oid) {
-                vm.heap.obj_set(oid, move prop, val)?
+                let existing: Option<u64> = if vm.protos[proto_id.to_u64()].chunk.consts.get_view(cid.to_u64()) is .Some(cv) {
+                    if cv is .Str(prop) { vm.heap.obj_find(oid, prop) } else { .None }
+                } else { .None }
+                if existing is .Some(pos) {
+                    vm.heap.obj_set_at(oid, pos, val)
+                } else {
+                    let prop = vm.read_const_str(proto_id, cid)
+                    vm.heap.obj_set(oid, move prop, val)?
+                }
                 vm.push(val)
             } else {
+                let prop = vm.read_const_str(proto_id, cid)
                 fail vm.rt_err("cannot set property '$prop' on non-object")
             }
             continue()
@@ -1661,7 +1712,11 @@ priv fn Vm.exec_loop(
                     if to_array_index(idx_v) is .Some(u) { vm.heap.arr_get(aid, u) }
                     else { Value.Null }
                 }
-                .Object(oid) => vm.heap.obj_get(oid, idx_v.stringify(vm.heap)?),
+                .Object(oid) => if idx_v is .Str(kid) {
+                    if vm.heap.strings.get_view(kid.to_u64()) is .Some(k) { vm.heap.obj_get(oid, k) } else { Value.Null }
+                } else {
+                    vm.heap.obj_get(oid, idx_v.stringify(vm.heap)?)
+                },
                 .Str(sid) => {
                     if to_array_index(idx_v) is .Some(u) {
                         if u >= 256u64 { vm.charge_work(vm.heap.str_len(sid))? }
@@ -1690,7 +1745,16 @@ priv fn Vm.exec_loop(
                     }
                     else { fail vm.rt_err("array index must be a non-negative integer") }
                 }
-                .Object(oid) => vm.heap.obj_set(oid, idx_v.stringify(vm.heap)?, val)?,
+                .Object(oid) => {
+                    let existing: Option<u64> = if idx_v is .Str(kid) {
+                        if vm.heap.strings.get_view(kid.to_u64()) is .Some(k) { vm.heap.obj_find(oid, k) } else { .None }
+                    } else { .None }
+                    if existing is .Some(pos) {
+                        vm.heap.obj_set_at(oid, pos, val)
+                    } else {
+                        vm.heap.obj_set(oid, idx_v.stringify(vm.heap)?, val)?
+                    }
+                }
                 _ => fail vm.rt_err("cannot set index on non-collection"),
             }
             vm.push(val)
@@ -1764,9 +1828,12 @@ priv fn Vm.exec_loop(
             vm.frames[fi].ip = ip + 3u64
             let recv = vm.peek(0u64)?
             if recv is .Object(oid) {
-                let method = vm.read_const_str(proto_id, cid)
-                let fn_val = vm.heap.obj_get(oid, method)
-                let resolved = if fn_val is .Closure(_) || fn_val is .HostFn(_) { fn_val } else { Value.Null }
+                let resolved = if vm.protos[proto_id.to_u64()].chunk.consts.get_view(cid.to_u64()) is .Some(cv) {
+                    if cv is .Str(method) {
+                        let fn_val = vm.heap.obj_get(oid, method)
+                        if fn_val is .Closure(_) || fn_val is .HostFn(_) { fn_val } else { Value.Null }
+                    } else { Value.Null }
+                } else { Value.Null }
                 vm.hold(vm.stack.len() - 1u64, resolved)
             }
             continue()
@@ -1775,7 +1842,6 @@ priv fn Vm.exec_loop(
             let cid = vm.read_u16(proto_id, ip + 1u64)
             let argc = vm.read_u8(proto_id, ip + 3u64).to_u64()
             vm.frames[fi].ip = ip + 4u64
-            let method = vm.read_const_str(proto_id, cid)
             let start = vm.stack.len() - argc
             let recv = vm.stack[start - 1u64]
             // Object methods were resolved before arguments by OP_PREP_METHOD.
@@ -1796,6 +1862,7 @@ priv fn Vm.exec_loop(
                 vm.push(ho.val)
                 continue()
             }
+            let method = vm.read_const_str(proto_id, cid)
             if recv is .Array(aid) && argc >= 1u64 {
                 if vm.stack[start] is .Closure(cb_id) {
                     if vm.try_start_array_iter(method, aid, cb_id, false, start, argc)? {
@@ -1980,19 +2047,6 @@ pub fn Vm.call(mut vm: Vm, callee: Value, move args: Vec<Value>) -> Value needs 
     val
 }
 
-priv fn str_gt(a: str, b: str) -> bool {
-    let na = a.len()
-    let nb = b.len()
-    let n = if na < nb { na } else { nb }
-    loop (i: u64 = 0) {
-        if i >= n { break na > nb }
-        let ba = a.byte(i)
-        let bb = b.byte(i)
-        if ba != bb { break ba > bb }
-        continue(i + 1u64)
-    }
-}
-
 // Stably sorts a copy of items_id ordered by homogeneous number or string keys in keys_id.
 // Charges O(n log n) steps against the VM budget and never mutates the input array.
 priv fn Vm.stable_sort_by_keys(mut vm: Vm, items_id: u32, keys_id: u32) -> Value needs { std.sys.Clock } fails { EsError } {
@@ -2056,9 +2110,13 @@ priv fn Vm.stable_sort_by_keys(mut vm: Vm, items_id: u32, keys_id: u32) -> Value
                         a > b
                     } else {
                         vm.charge_str_cmp(kl, kr)?
-                        let sa = match kl { .Str(id) => vm.heap.get_str(id), _ => "" }
-                        let sb = match kr { .Str(id) => vm.heap.get_str(id), _ => "" }
-                        str_gt(sa, sb)
+                        match kl {
+                            .Str(id_a) => match kr {
+                                .Str(id_b) => vm.heap.cmp_str(id_a, id_b) is .Greater,
+                                _ => false,
+                            }
+                            _ => false,
+                        }
                     }
                 }
                 if take_right {

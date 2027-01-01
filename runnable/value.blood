@@ -228,6 +228,16 @@ pub fn Heap.get_str(h: Heap, id: u32) -> str {
     h.strings.get_cloned(id.to_u64()) ?? ""
 }
 
+pub fn Heap.cmp_str(h: Heap, x: u32, y: u32) -> std.Ordering {
+    if x == y { return std.Ordering.Equal }
+    if h.strings.get_view(x.to_u64()) is .Some(sx) {
+        if h.strings.get_view(y.to_u64()) is .Some(sy) {
+            return std.text.cmp(sx, sy)
+        }
+    }
+    std.Ordering.Equal
+}
+
 pub fn Heap.arr_len(h: Heap, id: u32) -> u64 {
     if h.arrays.get_view(id.to_u64()) is .Some(a) { a.items.len() } else { 0 }
 }
@@ -292,6 +302,21 @@ pub fn Heap.obj_set(mut h: Heap, id: u32, move key: str, val: Value) fails { EsE
             h.objects[oid].vals.push(val)
             if n >= INDEX_AT { h.objects[oid].reindex() }
         }
+    }
+}
+
+pub fn Heap.obj_find(h: Heap, id: u32, key: str) -> Option<u64> {
+    if h.objects.get_view(id.to_u64()) is .Some(o) {
+        let pos = o.find(key)
+        if pos < o.vals.len() { return .Some(pos) }
+    }
+    .None
+}
+
+pub fn Heap.obj_set_at(mut h: Heap, id: u32, pos: u64, val: Value) {
+    let oid = id.to_u64()
+    if oid < h.objects.len() {
+        h.objects[oid].vals.set(pos, val) catch { std.NotFound => () }
     }
 }
 
@@ -877,8 +902,8 @@ priv fn JsonParser.parse_val(mut p: JsonParser, mut h: Heap, depth: u64) -> Valu
     Value.Num(p.parse_number()?)
 }
 
-pub fn json_parse(src: str, mut h: Heap) -> Value fails { EsError } {
-    let p = JsonParser { src: src.clone(), pos: 0 }
+pub fn json_parse(move src: str, mut h: Heap) -> Value fails { EsError } {
+    let p = JsonParser { src: move src, pos: 0 }
     let v = p.parse_val(mut h, 0u64)?
     p.skip_ws()
     if p.pos != p.src.len() {
