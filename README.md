@@ -96,6 +96,29 @@ Strings are stored as UTF-8. String `length`, indexing, and `slice()` count Unic
 - **Single-pass lexer & Pratt compiler** (`runnable/lexer.blood`, `runnable/compiler.blood`, `runnable/bytecode.blood`): resolves locals, captures, and direct self-recursion in one pass with no AST. Built-in method names are resolved to numeric IDs at compile time.
 - **Compact stack VM & mark-sweep GC** (`runnable/vm.blood`, `runnable/value.blood`, `runnable/host.blood`): value-capture closures, step/memory/deadline/call-depth limits, host `retain`/`release` handles, and in-VM `CallbackIter` state-machine execution for array callback methods.
 
+### Safe embedding contract
+
+- **Temporary values (`Scope`):** Any heap-allocated `Value` (`Str`, `Array`, `Object`, `Closure`) created by the host or returned from `eval` / `eval_with` / `run` / `run_with` / `call` is only rooted for the duration of an active `Scope`. Open one with `let s = vm.enter_scope(); defer vm.exit_scope(move s)` before building inputs or inspecting outputs. `Scope` is a `linear struct`, so Blood enforces cleanup on every exit path (normal return, `?`, compile error, app failure, or terminal limit). Ordinary script allocations inside `exec_loop` are never added to `Scope`.
+- **Internal protection:** `Vm.namespace`, `Vm.run_with`, `Vm.eval_with`, and `Host.call` open internal scopes automatically so intermediate values and resolved entry arguments cannot be collected mid-construction or during program loading.
+- **Persistent values (`Handle`):** To keep a value alive past `exit_scope` (across requests or explicit `vm.gc()`), call `let h = vm.retain(val)?`, read it back inside a scope with `vm.get(h)?`, and release it with `vm.release(h)?`.
+- **Stale and cross-VM rejection:** Every heap `Value` carries a 32-bit slot generation (packed into `Value`'s 16-byte layout) seeded per VM. Collected, slot-reused, released, and cross-VM references are rejected with `EsError.Runtime` across all host APIs (`obj_get`, `obj_set`, `arr_push`, `as_str`, `to_json`, `retain`, `call`, `run_with`, `eval_with`, `Host.call`), and `to_str` returns `"<stale>"`. Never silently aliases another heap object.
+- **Non-reentrant:** Calling `eval`/`run`/`call` on a `Vm` from inside its own `Host.call` is rejected.
+
+```blood
+let s = vm.enter_scope()
+defer vm.exit_scope(move s)
+
+let req = vm.obj_new()?
+vm.obj_set(req, "user", vm.str_val("jay")?)?
+let b = runnable.Bindings.new()
+b.inject("req", req)
+b.provide("mail", vm.namespace("mail", ["send"])?)
+
+let out = vm.run_with(prog, b)?   // rooted in `s` until exit_scope
+let json = vm.to_json(out)?       // safe even if GC ran
+let keep = vm.retain(out)?        // survives past exit_scope & vm.gc()
+```
+
 ### Memory cap
 
 `Limits.max_memory_bytes` (default 1 MiB) covers **VM-accounted memory only**. It is not a limit on total allocator usage or process memory. The following allocations fall outside the cap:
@@ -108,14 +131,14 @@ Strings are stored as UTF-8. String `length`, indexing, and `slice()` count Unic
 
 ### Binary size
 
-The stripped size-optimized plain host with Runnable (`min_host_with_final`) is **280,752 B** (**221,184 B / 216 KiB** incremental over `min_host_without` 59,568 B; **+0 B** vs `pre-host-baseline`). A host exercising `compile_with`, `Bindings`, `Vm.namespace`, `Vm.host_fn`, and `Vm.run_with` (`min_host_with_bindings`) is **293,040 B** (**233,472 B / 228 KiB** incremental over `min_host_without`; **+12,288 B / +12 KiB** vs `pre-host-baseline`). Historical/alternative `host-plain` measurements are retained in [`MEASUREMENTS.md`](MEASUREMENTS.md).
+The stripped size-optimized plain host with Runnable (`min_host_with_final`) is **284,848 B** (**225,280 B / 220 KiB** incremental over `min_host_without` 59,568 B; **+4,096 B / +4 KiB** vs `host-bindings`). A host exercising `compile_with`, `Bindings`, `Vm.namespace`, `Vm.host_fn`, and `Vm.run_with` (`min_host_with_bindings`) is **297,136 B** (**237,568 B / 232 KiB** incremental over `min_host_without`; **+4,096 B / +4 KiB** vs `host-bindings`). Historical/alternative `host-plain` measurements are retained in [`MEASUREMENTS.md`](MEASUREMENTS.md).
 
 ## Building & running
 
 Requires **Blood `0.0.28`**. Run each command from the repository root.
 
 ```bash
-# Unit tests (16 suites)
+# Unit tests (18 suites)
 (cd runnable && blood test)
 
 # Conformance suite (34 .rn cases)
@@ -131,6 +154,7 @@ Requires **Blood `0.0.28`**. Run each command from the repository root.
 
 # Fuzzer
 (cd fuzz && blood build --release)
-./fuzz/runnable_fuzz 10000 1 fuzz/corpus.txt
+./fuzz/runnable_fuzz 20000 1 fuzz/corpus.txt
+./fuzz/runnable_fuzz 20000 1 fuzz/corpus.txt --gc-stress
 ./fuzz/runnable_fuzz replay 1 fuzz/corpus.txt
 ```

@@ -192,3 +192,40 @@ We evaluated three runtime designs for unifying automatic host bindings and expl
 2. **Reuse `OP_CALL_METHOD`'s preserved `cid`:** `OP_CALL_METHOD` already carries both the compiled built-in `mid` and constant-pool `cid` for the method name. Dispatching methods on `Value.Native(id)` needs only one branch in `OP_CALL_METHOD` (and `OP_GET_PROP` for native properties) forwarding `(id, name, args)` to a `Host` hook.
 3. **Pass native resources through existing `Bindings`:** Because Approach A treats injected values and imported dependencies as ordinary `Value`s in entry parameter slots, native resources will flow through `Bindings.inject`, `Bindings.provide`, read-only enforcement, sparse inspection, and snapshot closures with **zero changes** to the binding machinery.
 4. **Keep execution non-reentrant:** Continue rejecting synchronous `Vm.call` from inside `Host.call` until a dedicated suspension/resumption design is specified.
+
+
+---
+
+## Host-Value Lifetime, Stale-Reference Protection, and Memory Investigation (`host-lifetime`)
+
+### 1. Temporary Host Rooting (`linear struct Scope`) + Persistent `Handle`
+
+- **Generic invocation scope:** `Vm.enter_scope() -> Scope` / `Vm.exit_scope(move s: Scope)` uses Blood's `linear struct` so every exit path (normal return, `?`, compile error, application failure, or terminal limit) is compiler-enforced to close the scope via `defer vm.exit_scope(move s)`. No HTTP or request semantics are baked into Runnable.
+- **Root storage accounting:** `vm.scope_roots: Vec<Value>` and `vm.scope_marks: Vec<u64>` start empty (0 B idle). Each rooted heap `Value` charges `SCOPE_ROOT_COST = 16 B` to `vm.heap.mem_bytes`, refunded on `exit_scope` and re-accounted in `Vm.gc()`. Primitives cost 0 B. Ordinary script allocations inside `exec_loop` never touch `scope_roots`.
+- **Automatic internal scopes:** `Vm.namespace`, `Vm.run_with`, `Vm.eval_with`, and `Host.call` open internal scopes so intermediate objects, host-callback temporaries, and resolved entry args survive `make_room()` / GC mid-operation, and returned values are rooted in the caller's outer scope.
+- **Bug caught during benchmarking:** `Vm.run_entry` did not call `vm.maybe_gc()` at the end of top-level execution (unlike `Vm.call`), causing 32,768 repeated tiny invocations (`x + 1;`) to accumulate 32-byte entry closures until hitting `MemoryLimitError`. Added `vm.maybe_gc()` with the return value pushed on `vm.stack`.
+
+### 2. Stale-Reference Protection: 16-Byte Generation-Checked `Value` vs Alternatives
+
+We compared three approaches to prevent silent aliasing of unrelated heap objects:
+
+| Approach | `Value` size | Heap-slot overhead | Binary delta (`.text`) | Hot-path VM cost | Safety guarantee |
+|---|---:|---:|---:|---:|---|
+| **Chosen: `(u32, u32)` in `Value` + parallel `Vec<u32>` slot gens + per-VM odd `gen_seed`** | **16 B (+0 B)** | **+4 B / allocated slot** (0 B idle) | **+1.3–1.5 KiB** (+0 B file on bindings host) | **0%** (`exec_loop` ignores `_g`) | Rejects collected, slot-reused, released, and cross-VM refs across all host APIs |
+| Alternative A: Host-boundary wrapper enum (`HostVal { Scoped / Retained }`) | 16 B internal, **32 B** host | 0 B if slot-unversioned (still aliases on reuse!) | Larger (duplicate API surface) | 0% | Cannot detect slot reuse without slot generation counters anyway |
+| Alternative B: Inline `gen: u32` inside `ArrayObj`/`ObjectObj`/`ClosureObj` + wrapper for `str` | 16 B | +4–8 B/slot (padding) + `str` wrapper | Similar | Worse cache density for `strings` | Same as chosen, more intrusive |
+
+**Why the chosen design wins:** `Value` already has an 8-byte payload slot for `Num(f64)`, so packing `(slot: u32, gen: u32)` into `Str`, `Array`, `Object`, `Closure`, and `HostFn` adds **0 bytes** to `Value` (stays 16 B). Live slots always carry an odd generation (seeded from `vm.id`); sweeping increments live slots by `+1` (even = dead), and reuse increments by `+1` (next odd). `Vm.check_value` is enforced at every host boundary (`obj_get` now returns `Result`, plus `obj_set`, `arr_push`, `as_str`, `to_json`, `retain`, `call`, `run_with`, `eval_with`, `Host.call`), and infallible `to_str` returns `"<stale>"`.
+
+### 3. Collection Strategy Verdict
+
+- **Do NOT add mandatory end-of-invocation GC inside Runnable.** On tiny zero-alloc scripts (`x + 1;`), unconditional `vm.gc()` is **2.05× slower** (0.265 µs vs 0.129 µs).
+- **Recommended host pattern for warm VM reuse:** Conditional collection after `exit_scope`: `if vm.memory_used() >= 65536 { vm.gc() }`. On 500 warm VMs running 100,000 allocating requests, conditional 64 KiB collection is **1.52× faster** and uses **10× less RSS** (61 MiB vs 609 MiB) than threshold-only (768 KiB), while matching/beating threshold-only on tiny scripts (+6% faster). For dense allocating pools prioritizing minimum RSS, unconditional `vm.gc()` drops 500-VM RSS to **8.0 MiB** (76× less) and runs **3.08× faster** due to L1/L2 cache locality. Both waves show **100% steady-state allocator RSS reuse**.
+
+### 4. Binding Layout Verdict
+
+- **Keep `Bindings` + sparse host injection (no new layout type in Runnable).** Supplying only `prog.bindings` (3 of 100) cuts per-invocation cost by **14.0×** (3.474 µs → 0.247 µs). Reusing a sparse `Bindings` buffer in place saves another 32 ns (0.215 µs). Only **63 ns/inv** remains between reusable sparse `Bindings` and zero-binding `vm.run` (0.152 µs). A separate pre-resolved layout API inside Runnable would add binary size and API surface (and risk mixing authorization state with per-invocation values) for at most ~63 ns/inv.
+
+### 5. Immutable Compiled-Program Sharing Verdict
+
+- **Defer to a future milestone.** Blood provides `std.sync.Shared<T>` (atomic refcount, `linear struct`), which would safely support cross-VM sharing and hot reload (old closures keep old refcounts alive until GC). However, because `Shared<T>` is linear, storing it in `Vm` would make `Vm` itself linear (requiring explicit `Vm.close(move vm)` everywhere) and require two-level `(prog_slot, local_proto)` dispatch in `exec_loop`. Current per-VM cloning costs ~5.1 KiB RSS/VM for a 1 KiB program, ~31.0 KiB RSS/VM for a 10 KiB program, and ~133.0 KiB RSS/VM for a 50 KiB program (130 MiB across 1,000 VMs). Defer until deployments actually run >100 warm VMs sharing >10 KiB programs.

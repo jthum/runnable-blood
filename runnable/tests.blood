@@ -1031,6 +1031,20 @@ test "host rooting: all 6 collection windows, scope accounting, GC stress" {
             vm.gc()
             assert vm.memory_used() == after_host_fn
         }
+
+        // Regression: repeated tiny invocations collect dead entry closures via run_entry maybe_gc()
+        {
+            let vm = Vm.new(Limits { max_steps: 1000, max_memory_bytes: 1024, max_call_depth: 8, max_duration_ms: 0 })
+            let prog = compile_with("x + 1;", ["x"])?
+            for i in 0..80 {
+                let s = vm.enter_scope()
+                defer vm.exit_scope(move s)
+                let b = Bindings.new()
+                b.inject("x", Value.Num(i.to_f64()))
+                assert vm.to_str(vm.run_with(prog, b)?) == "${i + 1u64}"
+            }
+            assert vm.gc_cycles() > 0u64
+        }
     }
 }
 

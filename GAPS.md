@@ -64,4 +64,11 @@ Assessed without implementing host extensions yet:
 
 - **Fuzzer coverage:** The external fuzzer generates and mutates current Runnable 02 syntax, using a corpus seeded from the conformance scripts. It retains a smaller set of malformed, rejected-syntax, resource-limit, and deep-nesting cases. See `MEASUREMENTS.md` section 10 for results.
 - **Memory cap:** The VM memory cap covers VM-accounted memory only; see [`README.md`](README.md#memory-cap) for allocations outside it.
-- **Binary size:** The plain host incremental footprint remains **221,184 B (216 KiB)** (+0 B vs `pre-host-baseline`) relative to `min_host_without` (59,568 B); a host exercising `compile_with`, `Bindings`, `Vm.namespace`, `Vm.host_fn`, and `Vm.run_with` (`min_host_with_bindings`) is **233,472 B (228 KiB)** (+12 KiB). Historical/alternative `host-plain` figures remain in [`MEASUREMENTS.md`](MEASUREMENTS.md).
+- **Binary size:** The plain host incremental footprint is **225,280 B (220 KiB)** (+4 KiB vs `host-bindings`) relative to `min_host_without` (59,568 B); `min_host_with_bindings` is **237,568 B (232 KiB)** (+4 KiB vs `host-bindings`). Historical/alternative `host-plain` figures remain in [`MEASUREMENTS.md`](MEASUREMENTS.md).
+
+
+## 6. Host-Value Lifetime & Memory Notes (`mem-10k` + `host-lifetime`)
+
+- **Host-value rooting & stale references (resolved):** `Vm.enter_scope()` / `Vm.exit_scope(move s)` (`linear struct Scope`) plus automatic internal scopes in `namespace`, `run_with`, `eval_with`, and `Host.call` close all six collection windows. Generation-checked 16-byte `Value`s (`+4 B`/slot) reject collected, slot-reused, released, and cross-VM references across all host APIs without silent aliasing.
+- **Collection strategy for warm VM reuse:** Conditional host-side `if vm.memory_used() >= 65536 { vm.gc() }` keeps 500 warm VMs at 61 MiB RSS (10× below threshold-only 609 MiB) with 100% allocator RSS reuse and 1.52× higher throughput, without penalizing tiny zero-alloc scripts.
+- **Immutable compiled-program sharing (deferred):** Each VM currently clones compiled bytecode/constants (~5.1 KiB RSS/VM at 1 KiB, ~31 KiB at 10 KiB, ~133 KiB at 50 KiB). Sharing via Blood's `std.sync.Shared<Program>` is feasible but would make `Vm` linear and complicate `exec_loop` proto dispatch; deferred until multi-VM scale (>100 VMs × >10 KiB programs) justifies it.

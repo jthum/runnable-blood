@@ -2203,6 +2203,9 @@ priv fn Vm.run_entry(mut vm: Vm, slot_id: u32, cacheable: bool, freshly_loaded: 
     } else if can_drop {
         vm.free_program(slot_id)
     }
+    vm.push(val)
+    vm.maybe_gc()
+    vm.stack.clear()
     val
 }
 
