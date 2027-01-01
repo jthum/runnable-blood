@@ -526,7 +526,7 @@ test "for (k, v in ...): object and array key-value iteration, order, closures, 
         assert failure(try vm.eval(r#"for (k, v in 42) {}"#)).contains("requires an array or object")
         assert failure(try vm.eval(r#"for (k, v in null) {}"#)).contains("requires an array or object")
         assert failure(try vm.eval(r#"for (k, v in "abc") {}"#)).contains("requires an array or object")
-        assert failure(try vm.eval(r#"for (x in { a: 1 }) {}"#)).contains("requires an array")
+        assert failure(try vm.eval(r#"for (x in { a: 1 }) {}"#)).contains("for (x in xs) requires an array; for (k, v in ...) accepts an array or object")
     }
 }
 

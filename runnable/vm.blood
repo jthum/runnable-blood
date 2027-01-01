@@ -1793,7 +1793,7 @@ priv fn Vm.exec_loop(
             if target is .Array(aid) {
                 vm.push(Value.Num(vm.heap.arr_len(aid).to_f64()))
             } else {
-                fail vm.rt_err("for..of requires an array")
+                fail vm.rt_err("for (x in xs) requires an array; for (k, v in ...) accepts an array or object")
             }
             continue()
         }

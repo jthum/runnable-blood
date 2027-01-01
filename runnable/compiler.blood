@@ -977,7 +977,7 @@ priv fn Compiler.parse_expr(mut c: Compiler) fails { EsError } {
 priv fn Compiler.expect_top_level(c: Compiler) fails { EsError } {
     let fi = c.cur_fn_idx()
     if fi != 0u64 || c.fns[fi].scope_depth != 0u32 {
-        fail EsError.Syntax { msg: "import/export is only allowed at top level", line: c.prev.line }
+        fail EsError.Syntax { msg: "capability import is only allowed at top level", line: c.prev.line }
     }
 }
 
