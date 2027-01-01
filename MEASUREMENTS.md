@@ -2,24 +2,40 @@
 
 All measurements were captured on the same machine and toolchain, with benchmarks kept outside the shipped binary.
 
+## Current official binary size
+
+All binary sizes below are for `--release --opt z --lto full --strip-blame`, followed by `strip`, unless stated otherwise.
+
+| Artifact | Stripped size |
+|---|---:|
+| `min_host_with_final` (host with Runnable) | 280,752 B |
+| `min_host_without` (primary reference host) | 59,568 B |
+| **Official incremental Runnable footprint** | **221,184 B (216 KiB)** |
+| Historical/alternative incremental size vs `host-plain` (75,952 B) | 204,800 B (200 KiB) |
+
+The primary reference, `min_host_without`, is the minimal counterpart of `min_host_with_final`: it reads `Clock.now()` and writes a constant string. `host-plain`, used for earlier measurements, formats the clock value as a `u64` and provides `std.sys.Host`, making it 16,384 B (16 KiB) larger. Its incremental figures are therefore 16 KiB smaller. Tables below derive the primary increments by subtracting 59,568 B from the recorded host-with-Runnable binary sizes and retain the `host-plain` figures for historical comparison. Changes between commits are identical under either reference.
+
 ## Environment
 - **Toolchain:** Blood `0.0.28` (`#de7e0ab5`)
 - **Machine:** `linux-x86_64`, 8-core Intel Xeon
-- **Baseline commit:** `bfe255c` (`main`, Runnable 01 / ES-subset, verified 51/51 tests & 58/58 conformance on Blood `0.0.28`)
+- **Original baseline commit:** `bfe255c` (`main`, Runnable 01 / ES-subset, verified 51/51 tests & 58/58 conformance on Blood `0.0.28`)
 - **Initial `lang-02` commit:** `d460476` (Runnable 02 + in-VM `CallbackIter`, before footprint diet)
-- **Final `lang-02` commit:** post-diet (Stages A–C footprint cuts, 8/8 unit test suites, 30/30 conformance, 5,000+ fuzz cases with 0 crashes/hangs)
+- **Historical lean build:** post-diet `4e08c3d` (Stages A–C footprint cuts)
+- **Current baseline measurements:** section 9
 - **Size flags:** `blood build --release --opt z --lto full --strip-blame` followed by `strip`
 - **Speed flags:** `blood build --release` (5 runs per benchmark; medians reported)
 
 ---
 
-## 1. Binary Size (Stripped, Bytes)
+## 1. Historical Binary Size (Stripped, Bytes)
 
-| Artifact | Baseline (`bfe255c`) | Initial `lang-02` (`d460476`) | Final `lang-02` (Lean) | Delta vs Baseline | Delta vs `d460476` |
+| Artifact | Original baseline (`bfe255c`) | Initial `lang-02` (`d460476`) | Lean build (`4e08c3d`) | Delta vs original baseline | Delta vs `d460476` |
 |---|---:|---:|---:|---:|---:|
-| Minimal host **without** Runnable (`--opt z --lto full --strip-blame`) | 75,952 B | 75,952 B | 75,952 B | — | — |
-| Minimal host **with** Runnable (`--opt z --lto full --strip-blame`) | 313,520 B | 297,136 B | **243,888 B** | **-69,632 B (-22.2%)** | **-53,248 B (-17.9%)** |
-| **Incremental Runnable engine size** (with − without) | **237,568 B** (232.0 KiB) | 221,184 B (216.0 KiB) | **167,936 B** (164.0 KiB) | **-69,632 B (-29.3%)** | **-53,248 B (-24.1%)** |
+| Primary reference `min_host_without` | 59,568 B | 59,568 B | 59,568 B | — | — |
+| Host **with** Runnable (`--opt z --lto full --strip-blame`) | 313,520 B | 297,136 B | **243,888 B** | **-69,632 B (-22.2%)** | **-53,248 B (-17.9%)** |
+| **Incremental Runnable engine size** (primary) | **253,952 B** (248.0 KiB) | 237,568 B (232.0 KiB) | **184,320 B** (180.0 KiB) | **-69,632 B (-27.4%)** | **-53,248 B (-22.4%)** |
+| Historical/alternative reference `host-plain` | 75,952 B | 75,952 B | 75,952 B | — | — |
+| Historical/alternative incremental size vs `host-plain` | 237,568 B (232.0 KiB) | 221,184 B (216.0 KiB) | 167,936 B (164.0 KiB) | -69,632 B (-29.3%) | -53,248 B (-24.1%) |
 | CLI (`--opt z --lto full --strip-blame`, stripped) | 325,888 B | 309,504 B | **256,256 B** | **-69,632 B (-21.4%)** | **-53,248 B (-17.2%)** |
 | CLI (`--opt z --lto full`, stripped, blame kept) | 387,480 B | 362,904 B | **305,560 B** | **-81,920 B (-21.1%)** | **-57,344 B (-15.8%)** |
 
@@ -96,18 +112,18 @@ All measurements were captured on the same machine and toolchain, with benchmark
 
 ---
 
-## 6. Restored Features Above 164 KiB Lean Baseline (Isolated Incremental Deltas)
+## 6. Restored Features Above the Lean Baseline (Isolated Incremental Deltas)
 
-Measured on `min_host_with_final` (`--release --opt z --lto full --strip-blame`, stripped, vs `75,952 B` minimal host without Runnable):
+Historical measurements on `min_host_with_final` (`--release --opt z --lto full --strip-blame`, stripped). The current size is listed at the top of this document.
 
-| Commit | Feature | Min-Host WITH | Incremental Size | Isolated Delta |
-|---|---|---:|---:|---:|
-| `4e08c3d` | Lean Baseline (164.0 KiB) | 243,888 B | 167,936 B | — |
-| `3c1a346` | Linear-time `std.text.find` / `contains` + streaming `split` | 252,080 B | 176,128 B | **+8,192 B (+8.0 KiB)** |
-| `a5b3328` | Unicode-aware `toLowerCase` / `toUpperCase` | 272,560 B | 196,608 B | **+20,480 B (+20.0 KiB)** *(**0 B** if host uses `std.text.lower/upper`)* |
-| `3f130c6` | Generic `type(value)` global | 272,560 B | 196,608 B | **+0 B** |
-| `ab5120e` | Stable native `arr.sort()` (homogeneous num/str) | 272,560 B | 196,608 B | **+0 B** |
-| `d7e77f7` | `arr.sortBy(fn)` via in-VM `CallbackIter` | **272,560 B** | **196,608 B** (192.0 KiB) | **+0 B** |
+| Commit | Feature | Min-Host WITH | Incremental vs `min_host_without` (primary) | Isolated Delta | Historical/alternative vs `host-plain` |
+|---|---|---:|---:|---:|---:|
+| `4e08c3d` | Lean Baseline | 243,888 B | 184,320 B | — | 167,936 B |
+| `3c1a346` | Linear-time `std.text.find` / `contains` + streaming `split` | 252,080 B | 192,512 B | **+8,192 B (+8.0 KiB)** | 176,128 B |
+| `a5b3328` | Unicode-aware `toLowerCase` / `toUpperCase` | 272,560 B | 212,992 B | **+20,480 B (+20.0 KiB)** *(**0 B** if host uses `std.text.lower/upper`)* | 196,608 B |
+| `3f130c6` | Generic `type(value)` global | 272,560 B | 212,992 B | **+0 B** | 196,608 B |
+| `ab5120e` | Stable native `arr.sort()` (homogeneous num/str) | 272,560 B | 212,992 B | **+0 B** | 196,608 B |
+| `d7e77f7` | `arr.sortBy(fn)` via in-VM `CallbackIter` | **272,560 B** | **212,992 B** (208.0 KiB) | **+0 B** | 196,608 B (192.0 KiB) |
 
 - **Final CLI size (`d7e77f7`):** `284,928 B` (`--opt z --lto full --strip-blame`, stripped) / `334,232 B` (blame kept).
 - **Unicode host-sharing test (`min_host_uni_*`, host calls `std.text.lower`/`upper`):**
@@ -165,14 +181,12 @@ B=/home/box/.blood/toolchains/v0.0.28/blood
 
 ### 9.1 Binary Size (Stripped `--release --opt z --lto full --strip-blame`)
 
-| Commit | Change | `min_host_with_final` | Delta | Incremental vs `host-plain` (75,952 B) | Incremental vs `min_host_without` (59,568 B) |
+| Commit | Change | `min_host_with_final` | Delta | Incremental vs `min_host_without` (59,568 B, primary) | Historical/alternative vs `host-plain` (75,952 B) |
 |---|---|---:|---:|---:|---:|
-| `1b54e04` | Baseline | 280,752 B | — | 204,800 B (200.0 KiB) | 221,184 B (216.0 KiB) |
-| `e650f97` | Interned `u8` method IDs | 280,752 B | +0 B | 204,800 B (200.0 KiB) | 221,184 B (216.0 KiB) |
-| `da31972` | `str.split` / `str.replace` borrow | 280,752 B | +0 B | 204,800 B (200.0 KiB) | 221,184 B (216.0 KiB) |
-| `cc4438e` | `for (key, value in obj/arr)` | 280,752 B | +0 B | 204,800 B (200.0 KiB) | 221,184 B (216.0 KiB) |
-
-*Reference hosts:* `host-plain` (`75,952 B`) prints `"ok $t\n"` with `std.sys.Host` + `u64` formatting; `min_host_without` (`59,568 B`) writes constant `"3\n"` + `Clock.now()` and is the exact no-Runnable counterpart of `min_host_with_final`.
+| `1b54e04` | Baseline | 280,752 B | — | 221,184 B (216.0 KiB) | 204,800 B (200.0 KiB) |
+| `e650f97` | Interned `u8` method IDs | 280,752 B | +0 B | 221,184 B (216.0 KiB) | 204,800 B (200.0 KiB) |
+| `da31972` | `str.split` / `str.replace` borrow | 280,752 B | +0 B | 221,184 B (216.0 KiB) | 204,800 B (200.0 KiB) |
+| `cc4438e` | `for (key, value in obj/arr)` | 280,752 B | +0 B | 221,184 B (216.0 KiB) | 204,800 B (200.0 KiB) |
 
 ### 9.2 Reproducible Performance Baselines (5-Run Medians and Min–Max Spread)
 
@@ -199,6 +213,16 @@ B=/home/box/.blood/toolchains/v0.0.28/blood
 | `gc_cycle_200` | 15.42 ms (14.02–17.01) | 13.39 ms (13.37–13.41) | -13.2% | 21.05 ms (20.99–21.07) | 21.16 ms (20.63–24.11) | 0.5% |
 | `vm_lifecycle_2000` | 0.50 ms (0.50–0.54) | 0.50 ms (0.49–0.51) | -1.3% | 0.73 ms (0.72–0.74) | 0.71 ms (0.71–0.73) | -2.9% |
 
+### Watch list
+
+Monitor these size-optimized (`--release --opt z --lto full --strip-blame`) results in future benchmark runs. The changes are small and likely within noise.
+
+| Benchmark | `1b54e04` median | After efficiency pass median | Change |
+|---|---:|---:|---:|
+| `sort_nums_100` | 1.89 ms | 1.97 ms | +4.6% |
+| `sort_strs_100` | 4.55 ms | 4.75 ms | +4.5% |
+
+
 ### 9.3 Memory Findings: 600 KB Embedded-String Breakdown (Section 5)
 
 Measured with `/workspace/runnable-lang02/mem_probe/` on `[s1, s2, s3].sort()` where each literal is 200,001 bytes (`src_bytes = 600,037 B`):
@@ -212,7 +236,13 @@ Measured with `/workspace/runnable-lang02/mem_probe/` on `[s1, s2, s3].sort()` w
 | **Total VM-accounted peak (`vm.mem_bytes()`)** | **1,200,520 B** | Yes | Drops to **0 B** after `vm.gc()` |
 | Process RSS delta during run (`/proc/self/status` VmRSS) | +528 KB | — | `4,884 KB → 5,412 KB` |
 
-**Allocations outside VM cap:** host source string, transient `Lexer`/`Compiler` Vecs during `compile()`, `vm.mounted` Map, VM execution stacks (`stack`, `frames`, `recover_handlers`, `iters`), and `Vec` over-capacity slack (`cap - len`).
+**Memory cap scope:** `Limits.max_memory_bytes` (default 1 MiB) covers VM-accounted memory only. It does not limit overall process memory. The following allocations fall outside the cap:
+
+- Host source text.
+- Transient lexer/compiler buffers.
+- `vm.mounted`, the registry of mounted host capabilities.
+- Execution stacks: `stack`, `frames`, `recover_handlers`, and `iters`.
+- Vec spare capacity (allocated capacity beyond the accounted contents).
 
 ### 9.4 Idle, Per-VM, and Concurrent VM Memory (Section 7)
 
@@ -232,6 +262,11 @@ Measured with `/workspace/runnable-lang02/mem_probe/` on `[s1, s2, s3].sort()` w
 
 ### 9.5 Test & Verification Counts (Section 10)
 
-- **Unit test suites (`cd runnable && blood test`):** **14 suites**, all passing (**173+ individual assertions/cases** across core language, collections, closures, recovery, limits, memory/GC, probes, `for (k, v)`, and lifetime/cyclic-GC/numeric/malformed-input regressions).
-- **Conformance suite (`conformance/`):** **34 test cases**, 34/34 passing.
-- **Fuzz suite (`fuzz/`):** **10,000 generated cases**, 0 crashes/panics.
+Verified for the pre-host baseline with Blood `0.0.28`:
+
+- **Unit tests (`cd runnable && blood test`):** **14 unit test suites**, 14/14 passed. The suites contain **172 `assert` statements**. Individual unit cases are not reported separately by the test runner.
+- **Conformance (`./conformance_runner/runnable_conformance conformance`):** **1 conformance suite**, **34 test cases**, 34/34 passed.
+- **Fuzz (`./fuzz/runnable_fuzz 10000 1 fuzz/corpus.txt`):** **10,000 generated cases**, of which 3 compiled and 2 completed; 0 crashes and 0 slow cases.
+- **Additional fuzz run with a temporary corpus of the 34 separated conformance scripts:** **10,000 generated cases**, of which 347 compiled and 234 completed; 0 crashes and 0 slow cases.
+
+The stripped `--release --opt z --lto full --strip-blame` size after the error-message changes (`db8a93b`) remains 280,752 B.

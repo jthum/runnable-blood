@@ -1,6 +1,8 @@
 # Runnable 02 — Design Decisions, Deviations & Checkpoint Mapping
 
-This document records the concrete implementation decisions made on branch `lang-02`, where they settle open questions from *Runnable · 02 · Language foundations*, and the mapping from every checkpoint item to its automated test.
+The primary size reference is `min_host_without` (59,568 B). The current official incremental footprint is **221,184 B (216 KiB)**. `MEASUREMENTS.md` retains the earlier `host-plain` measurements as historical/alternative figures.
+
+This document records the concrete implementation decisions made for Runnable 02, where they settle open questions from *Runnable · 02 · Language foundations*, and the mapping from every checkpoint item to its automated test.
 
 ## 1. Key Decisions & Tradeoffs
 
@@ -37,7 +39,7 @@ We implemented and measured **both** approaches on Blood `0.0.28` (`--release` f
 | Native `exec_loop` recursion on HOFs | Yes (per element) | **None** | Unlocks future suspension |
 | Net LOC in `runnable/vm.blood` | baseline | +210 lines | Small, flat state machine |
 
-- **Decision:** **Keep in-VM `CallbackIter`** for all 7 array HOFs (`filter`, `map`, `flatMap`, `find`, `some`, `every`, `reduce`) when given a script closure. It is **faster** on callback-heavy workloads, costs only 1 ELF page (+4 KiB, while total binary is still 16.4 KiB smaller than baseline), cleanly unwinds on `else` failure, roots all live state in `Vm.gc`, and prepares the VM for future suspension without implementing suspension yet. (Rare `HostFn` callbacks fall back to the existing native loop; `sort` keeps its merge-sort loop.)
+- **Decision:** **Keep in-VM `CallbackIter`** for all 7 array HOFs (`filter`, `map`, `flatMap`, `find`, `some`, `every`, `reduce`) when given a script closure. It is **faster** on callback-heavy workloads, costs only 1 ELF page (+4 KiB, while total binary is still 16.4 KiB smaller than baseline), cleanly unwinds on `else` failure, roots all live state in `Vm.gc`, and prepares the VM for future suspension without implementing suspension yet. (see `85da2f6` below for the later host-function callback change; `sort` keeps its merge-sort loop.)
 
 ### 1.6 Pipeline operator `->`
 - Provisional spelling `->` retained from the brief.
@@ -49,8 +51,11 @@ We implemented and measured **both** approaches on Blood `0.0.28` (`--release` f
 ---
 
 
-### 1.8 Footprint Diet (ES-Baggage Removal — Saved 52.0 KiB)
-After initial `lang-02` (`221,184 B` incremental), symbol profiling revealed ES-era leftovers and heavy `std` dependencies. Three surgical cuts reduced incremental size to **`167,936 B` (-29.3% vs Runnable 01)**:
+### 1.8 Historical Footprint Diet (ES-Baggage Removal — Saved 52.0 KiB)
+
+Historical record; several removed features were subsequently restored (see section 1.9).
+
+After initial `lang-02` (`237,568 B` incremental vs `min_host_without`), symbol profiling revealed ES-era leftovers and heavy `std` dependencies. Three surgical cuts reduced incremental size to **`184,320 B` (-27.4% vs Runnable 01)**. The historical `host-plain` figures were `221,184 B` and `167,936 B`, respectively.
 - **Stage A (-24.0 KiB):** Removed the 7 duplicate native array HOF loops (all closure callbacks run through `CallbackIter`), replaced full-Unicode `std.text.lower`/`upper` (which pulled in ~13 KiB of Unicode tables + `map_case_utf8`) with ASCII case folding, and replaced `std.text.split` (2.5 KiB) with a small slice loop.
 - **Stage B (-16.0 KiB):** Stripped ES-module `resolve_import`, `Instance`, `exports`, `scripts`, `add_script`, `set_root`, `ImportAttr`, `Resolved`, `Host.resolve`, and `OP_EXPORT` while Section 15 stays open. Kept minimal `import { sym } from "mod";` bound directly to `vm.mount(mod, syms)`. *(Test adjustments: removed `set_root` check in `hardening`; `probes` and `benches` return functions/values directly as completion values instead of `export`.)*
 - **Stage C (-12.0 KiB):** Removed ES `arr.sort` + `Vm.invoke_callback` (eliminating the last native `exec_loop` re-entry), `parse_canonical_index` (ES `arr["0"]` string-index coercion), `ArrayGlobal` (`Array.isArray`), `Object.values`/`Object.entries` (kept `Object.keys`), `concat_text`, `TextBuf.path` cycle-tracking vector, and replaced `str.find`/`str.contains` (which pulled in 3 KiB of `std` SIMD substring searchers) with a 15-line byte scan.
@@ -62,8 +67,8 @@ After initial `lang-02` (`221,184 B` incremental), symbol profiling revealed ES-
 4. **Remaining `std.text` UTF-8 helpers & `Vm.call_builtin` (`~24 KiB`):** `slice`/`char_count` UTF-8 indexing, `Math`, and `Object.keys`.
 
 
-### 1.9 Restored Features & String Benchmark Decisions (Above 164 KiB Lean Baseline)
-Building on the `167,936 B` (164.0 KiB) lean baseline (`4e08c3d`), each restored feature was implemented, tested, and measured in isolation:
+### 1.9 Restored Features & String Benchmark Decisions (Above the 180 KiB Lean Baseline)
+Building on the `184,320 B` (180.0 KiB, vs `min_host_without`; historically 164.0 KiB vs `host-plain`) lean baseline (`4e08c3d`), each restored feature was implemented, tested, and measured in isolation:
 - **Linear-time `std.text.find` / `contains` (`3c1a346`, `+8,192 B`):** Independent benchmarks showed the naive O(n·m) byte scan was 13×–22× slower on 1 KiB–1 MiB strings and **6,379× slower** on worst-case `"aaa...ab"` (22.0 ms vs 3.45 µs), creating an unaccounted quadratic sandbox-budget hole. Restored `std.text.find` / `s.contains` while keeping our streaming `split` loop (avoids `std.text.split`'s intermediate `Vec<str>` allocation and is 4.1× faster on 64 KiB Unicode separators). Also added `"sum"` to `Vm.builtin_work` array charging.
 - **Unicode-aware `toLowerCase` / `toUpperCase` (`a5b3328`, `+20,480 B` isolated / `0 B` shared with host):** Restored `std.text.lower`/`upper`. Measured on a minimal host that itself calls `std.text.lower`/`upper`: marginal delta is **`0 B`** (100% deduplicated by LTO with the host).
 - **Generic `type(value)` global (`3f130c6`, `+0 B` stripped):** First-class built-in function returning runtime value categories: `"null"`, `"bool"`, `"number"`, `"string"`, `"array"`, `"object"` (objects + `Object`/`JSON`/`Math` globals), and `"function"` (closures, host functions, and `type` itself). Replaces `Array.isArray`.
@@ -99,8 +104,8 @@ Every check in *Runnable · 02 · Language foundations* (Sections 6, 11, and 14)
 - **Dead code removed (`74d51b9`):** `LoopCtx.recover_depth` and `FnState.recover_depth` were written but never incremented or read (they were presumably meant to drop recovery handlers on `break`/`continue`, but a handler is already popped when its failure is raised, and a `break`/`continue` out of a recovery block leaves no live handler behind: a later `fail` is still uncaught, checked by probe). `parse_recovery_body` was an exact copy of `parse_block` and now calls it. `to_array_index` had an unused `Heap` parameter. Stale comments referring to removed exports, upvalues, the removed native `invoke_callback`, and "ES string conversion" were corrected. No behaviour change.
 - **Bug fixed (`85da2f6`):** the builtin diet in `cfda60d` removed the native callback loops, and with them support for **host-function callbacks**. `[1, 2].map(read)` with an imported capability failed with "array.map requires a function callback", although DECISIONS said host callbacks fall back to the native loop. Host callbacks now run through the same `CallbackIter` state machine: each step calls the host directly (no closure frame, no native `exec_loop` re-entry), and a recoverable host failure unwinds to the nearest `else` exactly as for script callbacks. Terminal host errors stay terminal. Regression tests cover map/reduce/sortBy/some/nested callbacks and recovery.
 - **Accounting gaps fixed (`85da2f6`):** `==`, `!=`, `<`/`<=`/`>`/`>=`, `match` arms (which emit `OP_EQ`), `arr.includes`, and string-key `sort`/`sortBy` comparisons scanned whole strings but charged one step. They now charge one step per 256 bytes of the two strings (skipped when both operands are the same interned string). Tests check that repeated comparisons of 200 KB strings exhaust a 2,000-step budget.
-- **Size:** minimal-host incremental stripped size (`--release --opt z --lto full --strip-blame`) 196,608 B → 200,704 B (+4,096 B, one ELF page), mostly the host-callback driver. No speed benchmarks were rerun, per Jayadeep.
-- **Left for a decision:** interned method ids for builtin dispatch; reclaiming `vm.protos` / `vm.host_fns` entries from earlier runs; `get_str` clones; stale error-message wording ("import/export", "for..of").
+- **Size:** minimal-host incremental stripped size (`--release --opt z --lto full --strip-blame`) vs `min_host_without`: 212,992 B → 217,088 B (+4,096 B, one ELF page), mostly the host-callback driver. Historical/alternative vs `host-plain`: 196,608 B → 200,704 B. No speed benchmarks were rerun, per Jayadeep.
+- **Questions left at that point:** interned method IDs, reclaiming `vm.protos` / `vm.host_fns` entries from earlier runs, `get_str` clones, and stale error-message wording. These were addressed in the subsequent passes recorded below.
 
 ## VM memory bounds & borrowed string reads (lang-02, from `cc73cb2`)
 
@@ -110,8 +115,8 @@ Every check in *Runnable · 02 · Language foundations* (Sections 6, 11, and 14)
   - Lifecycle: (1) `vm.eval` immediately frees its program when no closures can escape (single-proto script, or scalar return with no live retained handles); (2) `vm.run(prog)` caches at most 1 unreferenced `last_run_slot` so warm `vm.run(same_prog)` reuses the loaded program with zero cloning, while switching to another `Program` immediately evicts the previous cached slot; (3) any program that may have escaped closures stays live until `Vm.gc()` finds no active frame or live `ClosureObj` referencing it, then sweeps its proto slots back to `free_protos`. All loaded program bytecode/constants are charged to `vm.heap.mem_bytes`.
 - **Borrowed string views on read (`e50bf19`):**
   - Eliminated `Heap.get_str` / `read_const_str` clones on `OP_LT`..`OP_GTE` and `sort`/`sortBy` (via `Heap.cmp_str`, also removing redundant `str_gt`), `OP_GET_GLOBAL`, `OP_GET_PROP`, `OP_PREP_METHOD`, `OP_CALL_METHOD` closure/host fast paths, `OP_SET_PROP` / `OP_SET_INDEX` existing-key updates (via `Heap.obj_find` + `Heap.obj_set_at`), `OP_GET_INDEX` object string keys, `concat_top` right operand, `arr.join` string separator, `JSON.parse` (removed double clone via `move src`), and string methods (`trim`, `toLowerCase`, `toUpperCase`, `slice`, `replace` including no-match reuse, `includes`, `startsWith`, `endsWith`, `split` without separator).
-  - Remaining clones forced by ownership or Blood's whole-struct borrow rules: `str.split` with separator (allocates heap strings inside the loop while reading `s`), `OP_CALL_METHOD` builtin dispatch (cannot hold a view into `vm.protos` across `mut vm` calls), `load_const` / `bind_import` / `OP_SET_PROP` new-key insert / `Vm.as_str` / `Value.to_str` (owned string required).
-- **Size & reference host note:** `min_host_with_final` stripped (`--release --opt z --lto full --strip-blame`): `276,656 B` → `280,752 B` (`+4,096 B`, 1 ELF page; `+4,096 B` from VM memory management, `+0 B` from string borrows). Incremental size is `204,800 B` vs `host-plain` (`75,952 B`, includes `u64` formatting + `std.sys.Host`) or `221,184 B` vs `min_host_without` (`59,568 B`, constant `write_out` only). Recommend standardizing on `min_host_without` (`59,568 B`) going forward because it is the exact no-Runnable counterpart of `min_host_with_final`.
+  - Remaining clones forced by ownership or Blood's whole-struct borrow rules: `load_const` / `bind_import` / `OP_SET_PROP` new-key insert / `Vm.as_str` / `Value.to_str` (owned string required).
+- **Size & reference host note:** `min_host_with_final` stripped (`--release --opt z --lto full --strip-blame`): `276,656 B` → `280,752 B` (`+4,096 B`, 1 ELF page; `+4,096 B` from VM memory management, `+0 B` from string borrows). Incremental size is **`221,184 B` (216 KiB)** vs the primary reference `min_host_without` (`59,568 B`). Historical/alternative figure: `204,800 B` vs `host-plain` (`75,952 B`).
 
 
 ## Efficiency & Baseline Pass (2027-01-01, starting from `1b54e04`)
@@ -134,5 +139,13 @@ Every check in *Runnable · 02 · Language foundations* (Sections 6, 11, and 14)
 ### Investigated & Rejected / Deferred
 - **Remaining string clones (Section 2):** `load_const` (constants cloned into heap strings), `bind_import`, `OP_SET_PROP` new-key insert, `Value.to_str`, `Vm.as_str`, and `JSON.parse`/`stringify` outputs require owned strings by ownership semantics. Keeping `Heap.strings` uniform avoids adding a `ConstStr(prog, cid)` variant and dual string representation for a rare case (multi-hundred-KB embedded string literals).
 - **Substring search & budgets (Section 3):** Confirmed native `std.text.find` / `s.contains` and streaming `split` are already in place (no O(n·m) fallback). Audited execution budget charging across string ops, `JSON.parse`/`stringify`, `Object.keys`, array `join`/`includes`/`slice`/`sum`/`sort`/`sortBy`/`flatMap`, spread, and string comparisons; all scale proportionally with work.
-- **Legacy baggage (Section 8):** All opcodes in `bytecode.blood` are live; no dead `EsError` variants or ES remnants (`undefined`/`typeof`/TDZ/hoisting). Two minor legacy wording strings (`"import/export is only allowed at top level"`, `"for..of requires an array"`) left untouched to avoid churn.
+- **Legacy baggage (Section 8):** All opcodes in `bytecode.blood` are live; no dead `EsError` variants. The two remaining ES-worded error messages were replaced in `db8a93b` with accurate Runnable wording: `capability import is only allowed at top level` and `for (x in xs) requires an array; for (k, v in ...) accepts an array or object`.
 - **Host-extension features (Section 11):** Intentionally not implemented in this pass; architectural risks are documented in `GAPS.md`.
+
+## Pre-host baseline decisions (2027-01-01)
+
+- **Primary size reference:** Use `min_host_without` (`59,568 B`), the minimal counterpart of `min_host_with_final`. The official incremental footprint is `221,184 B` (`216 KiB`). Retain `host-plain` figures only as historical/alternative measurements (see `MEASUREMENTS.md`).
+- **Single string constant representation:** Keep the current single string constant representation. Adding the complexity of a second string representation is not justified by the rare case of very large string literals, where the constant is stored twice: once in the program's constant pool and once in the runtime heap.
+- **Memory cap:** `Limits.max_memory_bytes` covers VM-accounted memory only, not total process memory. Outside the cap are host source text, transient lexer/compiler buffers, `vm.mounted`, the execution stacks (`stack`, `frames`, `recover_handlers`, `iters`), and Vec spare capacity.
+- **Watch list:** Monitor the small size-optimized sorting regressions: `sort_nums_100` `+4.6%` and `sort_strs_100` `+4.5%`, both likely within noise (see `MEASUREMENTS.md`).
+- **Host execution model:** Preserve the existing non-reentrant execution model. Future architecture work will investigate VM-managed native-to-script callbacks and host-controlled suspension, ideally through a common mechanism. Implementation waits for a separate design brief.

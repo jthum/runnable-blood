@@ -28,7 +28,7 @@ This report evaluates Runnable 02 against real host embedding patterns from **Tu
 
 ---
 
-## 3. Runway Migration Notes (Not Touched in This Branch)
+## 3. Runway Migration Notes
 
 Existing Runway site scripts were **not** modified. When migrating Runway to Runnable 02, update scripts for:
 1. `const` / `var` → `let`
@@ -36,7 +36,7 @@ Existing Runway site scripts were **not** modified. When migrating Runway to Run
 3. Single-quoted strings `'...'` and template backticks `\`...\`` → double-quoted strings `"..."` with `${...}`
 4. `function f(x) { ... }` and `(x) => ...` → `fn f(x) { ... }` and `fn (x) => ...`
 5. `for (let x of xs)` → `for (x in xs)`
-6. `try { ... } catch (e) { ... }` / `throw` → `expr else (e) { ... }` / `fail`
+6. `try { ... } catch (e) { ... }` / `throw` → `expr else (e) { return ...; }` / `fail`
 7. `undefined` checks → `null` / `?.` / `??`
 8. Reorder any hoisted helper functions so they are declared before use.
 
@@ -52,8 +52,14 @@ Assessed without implementing host extensions yet:
 | **Host-injected bindings** | Good | `OP_GET_GLOBAL` hardcodes `JSON`/`Object`/`Math`/`type`; `import` only binds `HostFn`. | Add a small rooted `globals: Map<str, Value>` on `Vm` checked in `OP_GET_GLOBAL`. |
 | **Opaque native resource values** | Good | `Value` is `@derive(Copy)`; no host-opaque variant yet. | Add `.Native(u32)` handle tag to `Value` without changing GC or `Value` size; keep resource cleanup host-managed. |
 | **Native property & method dispatch** | Good | `OP_CALL_METHOD` preserves both `cid` (name) and `mid` (builtin id), so native dispatch can inspect `consts[cid]`. Minor Blood borrow friction: `vm.protos` cannot stay borrowed across a `mut vm` host call. | Pass `read_const_str` (or host-interned id) to a `Host` method-dispatch hook when receiver is `.Native(id)`. |
-| **Host-requested script callbacks** | **Moderate risk** | `Vm.call(callee, args)` exists, but `Vm.check_idle()` sets `in_host = true` during `Host.call`, blocking synchronous re-entry from inside a host function. | Either invoke script callbacks *after* `Host.call` returns (trampoline/command return) or replace `in_host` with a re-entrant frame boundary + depth limit. |
+| **Host-requested script callbacks** | **Moderate risk** | The host can call `Vm.call(callee, args)` when the VM is idle. During `Host.call`, the VM sets `in_host`, and `Vm.check_idle()` blocks synchronous re-entry from inside a host function. | Investigate VM-managed callbacks through a common mechanism with host-controlled suspension. |
 | **Lightweight script composition** | Good | Multiple `LoadedProgram`s coexist on one `Vm` with GC-tracked closure lifetimes, but there is no module export table yet. | Layer a small module-export map over `LoadedProgram` in Section 15. |
-| **Host-controlled suspension & resumption** | **Moderate risk** | `CallbackIter` already eliminates native `exec_loop` recursion for script callbacks. Two native-stack barriers remain: (1) `run_host_iter` loops natively across `Host.call` when a host fn is passed to `map`/`filter`/etc., and (2) `Host.call` itself is synchronous on the Blood stack. | Return `StepOut.Suspended(HostCall)` from `exec_loop` instead of calling `Host.call` directly, and fold `run_host_iter` into `exec_loop`. |
+| **Host-controlled suspension & resumption** | **Moderate risk** | Script execution state is stored in `frames`, `stack`, `recover_handlers`, and `iters`. `Host.call` itself is synchronous, and `run_host_iter` loops on the native stack when a host function is passed to an array callback method. | Investigate a common VM-managed mechanism for native-to-script callbacks and host-controlled suspension; the iteration and host-call paths would need to return control to that mechanism. |
 
-**Readiness verdict:** **Ready for host-extension work.** Core semantics, bounded memory/GC, zero-preallocation VM footprint (~720 B RSS/idle VM), compiled-program/closure lifetimes, and fast method dispatch are solid; only the two moderate risks above (re-entrant host callbacks and host-call suspension) need an explicit design choice when Section 15 starts.
+**Readiness verdict:** **Ready for host-extension design.** Core semantics, bounded VM-accounted memory/GC, zero-preallocation VM footprint, compiled-program/closure lifetimes, and compiled method dispatch are in place. The existing non-reentrant execution model remains unchanged. Before any implementation of VM-managed native-to-script callbacks or host-controlled suspension, a separate design brief will be provided.
+
+## 5. Testing and Size Notes
+
+- **Fuzzer coverage:** The default fuzzer has limited coverage of valid Runnable 02 programs. Its generated programs still use syntax from Runnable 01, and `fuzz/corpus.txt` does not contain the `////` separator lines expected by the fuzzer, so the whole file is treated as one input.
+- **Memory cap:** The VM memory cap covers VM-accounted memory only; see [`README.md`](README.md#memory-cap) for allocations outside it.
+- **Binary size:** The official incremental footprint is **221,184 B (216 KiB)** relative to `min_host_without` (59,568 B). Historical/alternative `host-plain` figures remain in [`MEASUREMENTS.md`](MEASUREMENTS.md).
