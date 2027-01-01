@@ -535,8 +535,12 @@ test "vm memory: bounded eval/run/import growth, warm reuse, closure GC survival
             let cl_v = vm_cl.eval(r#"let k = 10; fn addk(x) => x + k; addk;"#)?
             vm_cl.retain(cl_v)?
         }
-        for _i in 0..500 {
-            assert vm_cl.to_str(vm_cl.eval(r#"let a = [1, 2, 3]; a.sum();"#)?) == "6"
+        {
+            let s = vm_cl.enter_scope()
+            defer vm_cl.exit_scope(move s)
+            for _i in 0..500 {
+                assert vm_cl.to_str(vm_cl.eval(r#"let a = [1, 2, 3]; a.sum();"#)?) == "6"
+            }
         }
         vm_cl.gc()
         {
@@ -633,7 +637,11 @@ test "lifetimes & edge cases: cycles, warm isolation, failures, limits, numeric 
             vm.retain(cyc_v)?
         }
         // Run unrelated scripts + force GC; cyclic object + closures + program must survive
-        for _i in 0..50 { assert vm.to_str(vm.eval("1 + 2;")?) == "3" }
+        {
+            let s = vm.enter_scope()
+            defer vm.exit_scope(move s)
+            for _i in 0..50 { assert vm.to_str(vm.eval("1 + 2;")?) == "3" }
+        }
         vm.gc()
         {
             let s = vm.enter_scope()
@@ -650,8 +658,12 @@ test "lifetimes & edge cases: cycles, warm isolation, failures, limits, numeric 
         assert vm.memory_used() == 0u64
 
         // Compilation failure and runtime failure leave VM clean with 0 retained program bytes
-        assert failure(try vm.eval("let x = ;")).contains("SyntaxError")
-        assert failure(try vm.eval("fn boom() { fail \"err\"; } boom();")).contains("err")
+        {
+            let s = vm.enter_scope()
+            defer vm.exit_scope(move s)
+            assert failure(try vm.eval("let x = ;")).contains("SyntaxError")
+            assert failure(try vm.eval("fn boom() { fail \"err\"; } boom();")).contains("err")
+        }
         assert vm.free_programs.len() == vm.programs.len()
         assert vm.memory_used() == 0u64
 
@@ -681,9 +693,13 @@ test "lifetimes & edge cases: cycles, warm isolation, failures, limits, numeric 
             defer vm.exit_scope(move s)
             assert vm.to_str(vm.eval(r#"let nan = 0 / 0; let inf = 1 / 0; [nan == nan, nan != nan, inf > 1000, Math.abs(-5), Math.min(3, -1, 2), Math.max(3, -1, 2)].join(",");"#)?) == "false,true,true,5,-1,3"
         }
-        assert failure(try vm.eval(r#"let s = "unterminated"#)).contains("SyntaxError")
-        assert failure(try vm.eval(r#"let s = "${1 + ";"#)).contains("SyntaxError")
-        assert failure(try vm.eval(r#"let s = "\uZZZZ";"#)).contains("SyntaxError")
+        {
+            let s = vm.enter_scope()
+            defer vm.exit_scope(move s)
+            assert failure(try vm.eval(r#"let s = "unterminated"#)).contains("SyntaxError")
+            assert failure(try vm.eval(r#"let s = "${1 + ";"#)).contains("SyntaxError")
+            assert failure(try vm.eval(r#"let s = "\uZZZZ";"#)).contains("SyntaxError")
+        }
     }
 }
 
@@ -1263,18 +1279,28 @@ test "correctness pass: mandatory scopes, root accounting, parent overwrite, slo
             assert failure(try vm.namespace("stress", ["echo"])).contains("active scope")
             assert vm.memory_used() == 0u64
 
-            // Plain scalar results and host_fn do NOT require a scope
+            // host_fn and plain scalar values do NOT require a scope, but every execution entry point does
             let hf = vm.host_fn("stress", "echo")?
             assert vm.to_str(hf) == "[HostFunction]"
-            assert vm.to_str(vm.eval("1 + 2;")?) == "3"
-            assert vm.to_str(vm.eval("true;")?) == "true"
-            assert vm.to_str(vm.eval("null;")?) == "null"
+            assert failure(try vm.eval("1 + 2;")).contains("active scope")
             let p_num = compile_with("x + 10;", ["x"])?
             let b_num = Bindings.new()
             b_num.inject("x", HostValue.num(5.0))
-            assert vm.to_str(vm.run_with(p_num, b_num)?) == "15"
+            assert failure(try vm.run_with(p_num, b_num)).contains("active scope")
             let p_plain = compile("7 * 6;")?
-            assert vm.to_str(vm.run(p_plain)?) == "42"
+            assert failure(try vm.run(p_plain)).contains("active scope")
+            assert failure(try vm.eval_with("x + 1;", b_num)).contains("active scope")
+            assert failure(try vm.call(hf, [])).contains("active scope")
+            assert vm.steps == 0u64
+            {
+                let s = vm.enter_scope()
+                defer vm.exit_scope(move s)
+                assert vm.to_str(vm.eval("1 + 2;")?) == "3"
+                assert vm.to_str(vm.eval("true;")?) == "true"
+                assert vm.to_str(vm.eval("null;")?) == "null"
+                assert vm.to_str(vm.run_with(p_num, b_num)?) == "15"
+                assert vm.to_str(vm.run(p_plain)?) == "42"
+            }
 
             // Heap-backed results from eval, run, run_with, eval_with, call, get, obj_get reject missing scope
             assert failure(try vm.eval(r#""heap-str";"#)).contains("active scope")
@@ -1469,6 +1495,96 @@ test "correctness pass: mandatory scopes, root accounting, parent overwrite, slo
             vm.release(h_live)?
             vm.gc()
             assert vm.memory_used() == 0u64
+        }
+    }
+}
+
+test "scope hardening: misuse poisons the VM without trapping, execution requires a scope" {
+    let cnt = Shared.new_mutex(Counter {})
+    defer cnt.release_mutex()
+    provide { std.sys.Clock.Fixed, ProbeHost(cnt) } {
+        // Out-of-order closure: outer scope closed while inner is still open
+        {
+            let vm = Vm.new(Limits.default())
+            let outer = vm.enter_scope()
+            let held = match try vm.str_val("outer-held") { .Ok(v) => v, .Err(_) => HostValue.null() }
+            let inner = vm.enter_scope()
+            let _ = try vm.str_val("inner-held")
+            assert vm.scope_roots.len() == 2u64
+            vm.exit_scope(move outer) // misuse: not the innermost scope; must not trap
+            assert vm.poisoned
+            // No roots stranded and their accounting refunded
+            assert vm.scope_roots.len() == 0u64
+            assert vm.scope_marks.len() == 0u64
+            vm.exit_scope(move inner) // remaining token: harmless no-op
+            assert vm.scope_roots.len() == 0u64
+            // Every later public call fails with a clear error
+            assert failure(try vm.eval("1;")).contains("VM poisoned")
+            let s = vm.enter_scope()
+            assert failure(try vm.str_val("x")).contains("VM poisoned")
+            assert failure(try vm.obj_new()).contains("VM poisoned")
+            assert (match try vm.retain(held) { .Err(e) => e.message(), .Ok(_) => "" }).contains("VM poisoned")
+            assert (match try vm.to_json(held) { .Err(e) => e.message(), .Ok(_) => "" }).contains("VM poisoned")
+            assert failure(try vm.host_fn("test", "probe")).contains("VM poisoned")
+            assert vm.fail_app(held) is .Runtime { msg, .. } && msg.contains("VM poisoned")
+            vm.exit_scope(move s)
+            // VM stays consistent: explicit GC is safe and leaves no scope roots
+            vm.gc()
+            assert vm.scope_roots.len() == 0u64
+        }
+
+        // Wrong owner: scope from vm_a closed on vm_b
+        {
+            let vm_a = Vm.new(Limits.default())
+            let vm_b = Vm.new(Limits.default())
+            let sa = vm_a.enter_scope()
+            let va = match try vm_a.str_val("belongs-to-a") { .Ok(v) => v, .Err(_) => HostValue.null() }
+            let sb = vm_b.enter_scope()
+            let _ = try vm_b.str_val("belongs-to-b")
+            vm_b.exit_scope(move sa) // misuse: foreign scope; must not trap
+            assert vm_b.poisoned
+            assert !vm_a.poisoned
+            assert vm_b.scope_roots.len() == 0u64 && vm_b.scope_marks.len() == 0u64
+            vm_b.exit_scope(move sb)
+            assert failure(try vm_b.eval("1;")).contains("VM poisoned")
+            // The owner keeps its scope open, so its roots are still protected (not stranded)
+            assert vm_a.scope_marks.len() == 1u64 && vm_a.scope_roots.len() == 1u64
+            vm_a.gc()
+            assert (match try vm_a.as_str(va) { .Ok(v) => v, .Err(e) => e.message() }) == "belongs-to-a"
+        }
+
+        // Correct LIFO closure, including nested scopes and defer, never poisons
+        {
+            let vm = Vm.new(Limits.default())
+            let s1 = vm.enter_scope()
+            let s2 = vm.enter_scope()
+            vm.exit_scope(move s2)
+            {
+                let s3 = vm.enter_scope()
+                defer vm.exit_scope(move s3)
+                let _ = try vm.eval("1;")
+            }
+            vm.exit_scope(move s1)
+            assert !vm.poisoned
+            assert vm.scope_marks.len() == 0u64
+        }
+
+        // Execution without a scope fails before compiling or running: no host side effects
+        {
+            let vm = Vm.new(Limits.default())
+            let before = cnt.with_mutex { s => s.n }
+            let pb = Bindings.new()
+            pb.inject("probe", vm.host_fn("test", "probe")?)
+            let mem_before = vm.memory_used()
+            assert failure(try vm.eval_with(r#"probe(); "heap result";"#, pb)).contains("active scope")
+            assert failure(try vm.eval("let x = ;")).contains("active scope")
+            assert cnt.with_mutex { s => s.n } == before
+            assert vm.memory_used() == mem_before
+            let s = vm.enter_scope()
+            defer vm.exit_scope(move s)
+            let hr = match try vm.eval_with(r#"probe(); "heap result";"#, pb) { .Ok(v) => v, .Err(e) => { let _ = e; HostValue.null() } }
+            assert vm.to_str(hr) == "heap result"
+            assert cnt.with_mutex { s => s.n } == before + 1u64
         }
     }
 }

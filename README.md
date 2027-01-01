@@ -98,12 +98,13 @@ Strings are stored as UTF-8. String `length`, indexing, and `slice()` count Unic
 
 ### Safe embedding contract
 
-- **Mandatory scopes (`Scope`):** An active `Scope` (`let s = vm.enter_scope(); defer vm.exit_scope(move s)`) is **required** for host-created heap values (`str_val`, `obj_new`, `arr_new`, `namespace` — rejected before allocation if missing) and for heap-backed results from `eval`, `eval_with`, `run`, `run_with`, `call`, `obj_get`, and `get`. Plain scalar values (`HostValue.null()`, `HostValue.bool(b)`, `HostValue.num(n)`) and `Vm.host_fn` require no scope. `Scope` is a `linear struct`, enforcing cleanup on every exit path; closing a scope on the wrong VM or out of LIFO order traps immediately instead of stranding roots. Ordinary script allocations in `exec_loop` never touch `Scope`.
+- **Mandatory scopes (`Scope`):** An active `Scope` (`let s = vm.enter_scope(); defer vm.exit_scope(move s)`) is **required** for host-created heap values (`str_val`, `obj_new`, `arr_new`, `namespace` — rejected before allocation if missing) and for heap-backed results from `eval`, `eval_with`, `run`, `run_with`, `call`, `obj_get`, and `get`. Plain scalar values (`HostValue.null()`, `HostValue.bool(b)`, `HostValue.num(n)`) and `Vm.host_fn` require no scope. Every public execution entry point (`eval`, `eval_with`, `run`, `run_with`, `call`) also requires an active scope, checked before compiling or executing anything, so a missing scope can never let a script run and cause host side effects before failing. `Scope` is a `linear struct`, enforcing cleanup on every exit path; closing a scope on the wrong VM or out of LIFO order does not trap: it **poisons** the VM (see below). Ordinary script allocations in `exec_loop` never touch `Scope`.
+- **Scope misuse poisons the VM:** `exit_scope` stays infallible so it can be used in `defer`. If it is called on a VM other than the one that opened the scope, or on a scope that is not the innermost open scope, the VM is marked poisoned: every scope still open on that VM is closed and its root accounting refunded, so no roots are stranded and the scope stack is left empty and consistent. Every later public VM call that can fail (including `fail_app`) then fails with `RuntimeError ... VM poisoned by scope misuse ...; discard this VM`. Tokens of scopes that were cleared become harmless no-ops when their `defer` runs. If a scope was closed on the wrong VM, the VM that opened it is not poisoned: it simply keeps that scope open, so its roots stay protected; discard it too, because that scope can no longer be closed. Never continue using a poisoned VM.
 - **Independent extraction lifetimes:** Heap values extracted via `Vm.obj_get` or `Vm.get` are independently rooted in the active `Scope`, so they remain valid until `exit_scope` even if the parent property is overwritten or the `Handle` is released.
 - **Internal protection:** `Vm.namespace`, `Vm.run_with`, `Vm.eval_with`, and `Host.call` maintain automatic internal scopes for intermediate values and binding preparation.
 - **Persistent values (`Handle`):** To keep a value alive past `exit_scope` or explicit `vm.gc()`, call `let h = vm.retain(val)?`, read it back inside a scope with `vm.get(h)?`, and release it with `vm.release(h)?`.
 - **Deterministic cross-VM & stale-reference rejection:** The host API uses `HostValue` (24 B, carrying deterministic 64-bit VM ownership + the 16-byte internal `Value`, unforgeable by hosts). Internal script execution uses the 16-byte `Value` with zero ownership checks in `exec_loop`. Collected, retired, slot-reused, released, and cross-VM references are deterministically rejected across all host APIs, and `to_str` returns `"<stale>"`. Slots reaching `MAX_LIVE_GEN` (`0xFFFFFFFD`) are permanently retired rather than wrapping or trapping.
-- **Collection & bindings guidance:** Use `vm.gc_if_grown(65536)` between invocations on warm VMs to collect conditionally once 64 KiB of new garbage accumulates above the surviving live working set. Inspect `Program.bindings` / `Program.imports` and supply only referenced bindings per invocation.
+- **Collection & bindings guidance:** Use `vm.gc_if_grown(65536)` between invocations on warm VMs to collect conditionally. It compares current VM-accounted memory with the accounted memory recorded at the end of the previous collection, so it measures **accounted-memory growth since the previous collection**, not known garbage: growth includes newly allocated live data as well as garbage. Because the baseline is what survived the last collection, a VM whose live working set exceeds 64 KiB does not collect on every call. Inspect `Program.bindings` / `Program.imports` and supply only referenced bindings per invocation.
 - **Non-reentrant:** Calling `eval`/`run`/`call` on a `Vm` from inside its own `Host.call` is rejected.
 
 ```blood
@@ -121,6 +122,26 @@ let json = vm.to_json(out)?       // safe even if GC ran
 let keep = vm.retain(out)?        // survives past exit_scope & vm.gc()
 // After exit_scope: vm.gc_if_grown(65536)
 ```
+
+### Short-lived and nested scopes
+
+Each heap value rooted in a scope costs 16 B of root storage until that scope closes, and rooting the same value twice stores it twice (there is no deduplication). A long-lived scope that processes many results therefore accumulates roots. Use a short-lived nested scope for each item: closing it releases that item's roots, while values stored in objects rooted by the outer scope (or retained) stay alive.
+
+```blood
+let batch = vm.enter_scope()
+defer vm.exit_scope(move batch)
+let summary = vm.obj_new()?          // kept for the whole batch, rooted in `batch`
+for i in 0..10000 {
+    let item = vm.enter_scope()      // nested, short-lived
+    defer vm.exit_scope(move item)
+    let row = vm.run(prog)?          // heap result plus any temporaries rooted only in `item`
+    vm.obj_set(summary, key(i), row)? // stored in `summary`, which keeps it alive
+    write(vm.to_json(row)?)
+}                                    // `item` roots released after every row
+let keep = vm.retain(summary)?       // survives `batch` and later collections
+```
+
+Close nested scopes in LIFO order (the reverse order `defer` gives automatically); closing an outer scope first poisons the VM.
 
 ### Memory cap
 
@@ -141,7 +162,7 @@ Under Blood `0.0.30` (`--release --opt z --lto full --strip-blame`, stripped), t
 Requires **Blood `0.0.30`**. Run each command from the repository root.
 
 ```bash
-# Unit tests (20 suites)
+# Unit tests (21 suites)
 (cd runnable && blood test)
 
 # Conformance suite (34 .rn cases)

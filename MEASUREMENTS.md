@@ -610,3 +610,42 @@ Toolchain: `blood 0.0.30 (#b47e811c, store vintage #0a10e4f8)` (zero code change
 - **Conformance:** **1 suite, 34/34 cases** passed.
 - **Fuzzer (normal):** **20,000/20,000 cases** (seed 1: 18,979 compiled, 18,232 completed, 0 slow).
 - **Fuzzer (`--gc-stress`):** **20,000/20,000 cases** (seed 1: 18,979 compiled, 18,232 completed, 0 slow).
+
+---
+
+## 16. Scope Hardening Follow-up
+
+Toolchain: Blood `0.0.30`. Binary sizes use `blood build --release --opt z --lto full --strip-blame` followed by `strip`, incremental over `min_host_without` (71,936 B).
+
+### 16.1 Incremental Binary Size
+
+| Step | `min_host_with_final` | `.text` | Incremental vs `min_host_without` | `min_host_with_bindings` | `.text` | Incremental vs `min_host_without` |
+|---|---:|---:|---:|---:|---:|---:|
+| `main` at `9f798ba` | 272,640 B | 200,652 B | 200,704 B (196 KiB) | 284,928 B | 214,332 B | 212,992 B (208 KiB) |
+| + poison on scope misuse, scope required before execution | **272,640 B** | 201,116 B (+464 B) | **200,704 B (196 KiB)** | **284,928 B** | 214,940 B (+608 B) | **212,992 B (208 KiB)** |
+
+`min_host_with_final` previously called `vm.eval("1 + 2;")` without a scope. It now opens a scope (`let sc = vm.enter_scope(); defer vm.exit_scope(move sc)`), which is included in its figures; without it the host prints the missing-scope error.
+
+### 16.2 `pass_bench` (`--release`, 15 interleaved runs, median of per-run minima, ns)
+
+| Workload | `9f798ba` | After | Delta |
+|---|---:|---:|---:|
+| `compile_1000` | 3,836,897 | 3,862,811 | +0.7% |
+| `cold_eval_500` | 5,124,858 | 5,156,043 | +0.6% |
+| `warm_run_1000` | 2,607,510 | 2,600,237 | -0.3% |
+| `empty_run_2000` | 116,028 | 115,839 | -0.2% |
+| `fn_call_50k` | 7,199,412 | 7,123,361 | -1.1% |
+| `host_call_10k` | 1,399,205 | 1,393,597 | -0.4% |
+| `prop_rw_50k` | 7,558,192 | 7,546,083 | -0.2% |
+| `obj_create_10k` | 3,276,766 | 3,206,136 | -2.2% |
+| `gc_cycle_200` | 13,955,197 | 13,835,507 | -0.9% |
+| `vm_lifecycle_2000` | 560,520 | 567,053 | +1.2% |
+
+The machine was noisy (individual runs varied by up to 2x), so medians of raw samples swung by several percent in both directions; per-run minima were stable. Both builds ran the same benchmark source, with `vm_lifecycle_2000` updated to open a scope per VM because execution now requires one. No consistent regression; the entry-point scope check is one comparison per call.
+
+### 16.3 Verification
+
+- **Unit tests:** **21/21 suites** passed (new suite: scope misuse poisons without trapping, out-of-order and wrong-owner, cleared roots and refunded accounting, later calls fail, execution without a scope rejected before host side effects).
+- **Conformance:** **1 suite, 34/34 cases** passed.
+- **Fuzzer (normal):** **20,000/20,000 cases** (seed 1: 18,979 compiled, 18,232 completed, 0 slow).
+- **Fuzzer (`--gc-stress`):** **20,000/20,000 cases** (seed 1: 18,979 compiled, 18,232 completed, 0 slow).

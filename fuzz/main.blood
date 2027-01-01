@@ -691,6 +691,8 @@ priv fn check_reuse(mut vm: runnable.Vm, seed: u64) needs { std.sys.Clock } {
 priv fn check_limit(seed: u64, kind: u64) needs { std.sys.Clock } {
     let vm = new_vm(runnable.Limits { max_steps: 500, max_memory_bytes: 16384, max_call_depth: 8, max_duration_ms: 1000 })
     let src = "fn fz_limit() { ${limit_source(kind)} } fz_limit() else null;"
+    let s_lim = vm.enter_scope()
+    defer vm.exit_scope(move s_lim)
     let result = provide { FuzzHost(seed) } { try vm.eval(src) }
     match result {
         .Ok(_) => broken()

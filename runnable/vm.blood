@@ -111,6 +111,7 @@ pub struct Vm {
     priv free_retained: Vec<u64>,
     priv scope_roots: Vec<Value>,
     priv scope_marks: Vec<u64>,
+    priv poisoned: bool = false,
     priv host_fns: Vec<HostFnDesc>,
     priv host_fns_bytes: u64 = 0,
     priv protos: Vec<Proto>,
@@ -180,6 +181,7 @@ priv fn Vm.is_live_host(vm: Vm, v: HostValue) -> bool {
 
 /// Interns a host function value identified by (module, name).
 pub fn Vm.host_fn(mut vm: Vm, move module: str, move name: str) -> HostValue fails { EsError } {
+    vm.check_poison()?
     let hid = vm.intern_host_fn(module, move name)?
     vm.wrap_host(Value.HostFn(hid))
 }
@@ -194,11 +196,20 @@ pub fn Vm.enter_scope(mut vm: Vm) -> Scope {
 }
 
 /// Closes a temporary host rooting scope and refunds its root storage accounting.
-/// Traps on wrong-VM or out-of-order closure so roots can never be silently stranded.
+/// Misuse (closing on the wrong VM, or out of LIFO order) does not trap: the VM is
+/// poisoned, every open scope on it is cleared so no roots are stranded, and every
+/// later public VM call fails with "VM poisoned" until the host discards the VM.
 pub fn Vm.exit_scope(mut vm: Vm, move s: Scope) {
     let Scope { owner, mark, depth } = move s
-    assert owner == vm.id
-    assert vm.scope_marks.len() > 0u64 && depth == vm.scope_marks.len()
+    if vm.poisoned { return }
+    if owner != vm.id || depth != vm.scope_marks.len() {
+        vm.poisoned = true
+        let refund = vm.scope_roots.len() * SCOPE_ROOT_COST
+        vm.scope_roots.clear()
+        vm.scope_marks.clear()
+        vm.heap.mem_bytes = if vm.heap.mem_bytes >= refund { vm.heap.mem_bytes - refund } else { 0u64 }
+        return
+    }
     let _ = vm.scope_marks.pop() catch { std.NotFound => 0u64 }
     let cur = vm.scope_roots.len()
     if cur > mark {
@@ -217,9 +228,15 @@ pub fn Vm.exit_scope(mut vm: Vm, move s: Scope) {
     }
 }
 
+priv fn Vm.check_poison(vm: Vm) fails { EsError } {
+    if vm.poisoned {
+        fail vm.rt_err("VM poisoned by scope misuse (scope closed on the wrong VM or out of order); discard this VM")
+    }
+}
+
 priv fn Vm.require_scope(vm: Vm) fails { EsError } {
     if vm.scope_marks.len() == 0u64 {
-        fail vm.rt_err("host heap value requires an active scope (call vm.enter_scope())")
+        fail vm.rt_err("an active scope is required (call vm.enter_scope())")
     }
 }
 
@@ -245,6 +262,7 @@ priv fn Vm.root_in_scope(mut vm: Vm, v: Value) fails { EsError } {
 
 /// Builds an ordinary Runnable object populated with host function values for a namespace.
 pub fn Vm.namespace(mut vm: Vm, module: str, names: Vec<str>) -> HostValue fails { EsError } {
+    vm.check_poison()?
     vm.require_scope()?
     let obj = {
         let s = vm.enter_scope()
@@ -278,6 +296,7 @@ pub fn Vm.set_limits(mut vm: Vm, limits: Limits) {
 /// Constructs a recoverable application failure carrying a script value (e.g. a
 /// structured error object) that enclosing `else` recovery blocks can inspect.
 pub fn Vm.fail_app(mut vm: Vm, val: HostValue) -> EsError {
+    if vm.poisoned { return vm.rt_err("VM poisoned by scope misuse (scope closed on the wrong VM or out of order); discard this VM") }
     if vm.is_live_host(val) {
         vm.pending_fail = .Some(val.raw)
         EsError.AppFail { msg: val.raw.to_str(vm.heap) }
@@ -289,6 +308,7 @@ pub fn Vm.fail_app(mut vm: Vm, val: HostValue) -> EsError {
 
 /// Keeps 'v' alive until the returned handle is released.
 pub fn Vm.retain(mut vm: Vm, v: HostValue) -> Handle fails { EsError } {
+    vm.check_poison()?
     let raw = vm.unwrap_host(v)?
     vm.heap.charge(RETAIN_COST)?
     if vm.free_retained.len() > 0u64 {
@@ -304,6 +324,7 @@ pub fn Vm.retain(mut vm: Vm, v: HostValue) -> Handle fails { EsError } {
 /// The value behind a live handle. Heap-backed values require an active Scope
 /// and are rooted in it so they remain valid even if the handle is later released.
 pub fn Vm.get(mut vm: Vm, h: Handle) -> HostValue fails { EsError } {
+    vm.check_poison()?
     vm.check_handle(h)?
     let v = vm.retained[h.slot].val
     vm.root_in_scope(v)?
@@ -312,6 +333,7 @@ pub fn Vm.get(mut vm: Vm, h: Handle) -> HostValue fails { EsError } {
 
 /// Lets the collector reclaim the value behind 'h'. The handle is invalid afterwards.
 pub fn Vm.release(mut vm: Vm, h: Handle) fails { EsError } {
+    vm.check_poison()?
     vm.check_handle(h)?
     vm.retained[h.slot].val = Value.Null
     vm.retained[h.slot].live = false
@@ -515,6 +537,7 @@ priv fn Vm.rt_err(vm: Vm, move msg: str) -> EsError {
 // --- Clean Host Value Helpers ---
 
 pub fn Vm.str_val(mut vm: Vm, move s: str) -> HostValue fails { EsError } {
+    vm.check_poison()?
     vm.require_scope()?
     vm.make_room(24u64 + s.len())
     let v = vm.heap.alloc_str(move s)?
@@ -523,6 +546,7 @@ pub fn Vm.str_val(mut vm: Vm, move s: str) -> HostValue fails { EsError } {
 }
 
 pub fn Vm.obj_new(mut vm: Vm) -> HostValue fails { EsError } {
+    vm.check_poison()?
     vm.require_scope()?
     vm.make_room(48u64)
     let v = vm.heap.alloc_object()?
@@ -531,6 +555,7 @@ pub fn Vm.obj_new(mut vm: Vm) -> HostValue fails { EsError } {
 }
 
 pub fn Vm.obj_set(mut vm: Vm, obj: HostValue, move key: str, val: HostValue) fails { EsError } {
+    vm.check_poison()?
     let raw_obj = vm.unwrap_host(obj)?
     if raw_obj is .Object(id, _) {
         let raw_val = vm.unwrap_host(val)?
@@ -541,6 +566,7 @@ pub fn Vm.obj_set(mut vm: Vm, obj: HostValue, move key: str, val: HostValue) fai
 }
 
 pub fn Vm.obj_get(mut vm: Vm, obj: HostValue, key: str) -> HostValue fails { EsError } {
+    vm.check_poison()?
     let raw_obj = vm.unwrap_host(obj)?
     if raw_obj is .Object(id, _) {
         let v = vm.heap.obj_get(id, key)
@@ -552,6 +578,7 @@ pub fn Vm.obj_get(mut vm: Vm, obj: HostValue, key: str) -> HostValue fails { EsE
 }
 
 pub fn Vm.arr_new(mut vm: Vm) -> HostValue fails { EsError } {
+    vm.check_poison()?
     vm.require_scope()?
     vm.make_room(32u64)
     let v = vm.heap.alloc_array([])?
@@ -560,6 +587,7 @@ pub fn Vm.arr_new(mut vm: Vm) -> HostValue fails { EsError } {
 }
 
 pub fn Vm.arr_push(mut vm: Vm, arr: HostValue, val: HostValue) fails { EsError } {
+    vm.check_poison()?
     let raw_arr = vm.unwrap_host(arr)?
     if raw_arr is .Array(id, _) {
         let raw_val = vm.unwrap_host(val)?
@@ -570,6 +598,7 @@ pub fn Vm.arr_push(mut vm: Vm, arr: HostValue, val: HostValue) fails { EsError }
 }
 
 pub fn Vm.as_str(vm: Vm, v: HostValue) -> str fails { EsError } {
+    vm.check_poison()?
     let raw = vm.unwrap_host(v)?
     if raw is .Str(id, _) {
         vm.heap.get_str(id)
@@ -584,6 +613,7 @@ pub fn Vm.to_str(vm: Vm, v: HostValue) -> str {
 }
 
 pub fn Vm.to_json(vm: Vm, v: HostValue) -> str fails { EsError } {
+    vm.check_poison()?
     let raw = vm.unwrap_host(v)?
     json_stringify_depth(raw, vm.heap, 0u64)?
 }
@@ -2290,6 +2320,8 @@ priv fn Vm.run_entry(mut vm: Vm, slot_id: u32, cacheable: bool, freshly_loaded: 
 /// Compiles and runs a script with no host bindings or dependencies.
 pub fn Vm.eval(mut vm: Vm, source: str) -> HostValue needs { std.sys.Clock, Host } fails { EsError } {
     vm.check_idle()?
+    vm.check_poison()?
+    vm.require_scope()?
     vm.steps = 0
     let prog = compile(source)?
     if prog.imports.len() > 0u64 {
@@ -2304,6 +2336,8 @@ pub fn Vm.eval(mut vm: Vm, source: str) -> HostValue needs { std.sys.Clock, Host
 /// Compiles and runs a script with injected host bindings and provided dependencies.
 pub fn Vm.eval_with(mut vm: Vm, source: str, bindings: Bindings) -> HostValue needs { std.sys.Clock, Host } fails { EsError } {
     vm.check_idle()?
+    vm.check_poison()?
+    vm.require_scope()?
     vm.steps = 0
     let env_names: Vec<str> = []
     for i in 0..bindings.values.len() {
@@ -2325,6 +2359,8 @@ pub fn Vm.eval_with(mut vm: Vm, source: str, bindings: Bindings) -> HostValue ne
 /// Runs a program compiled ahead of time with no host bindings or dependencies.
 pub fn Vm.run(mut vm: Vm, prog: Program) -> HostValue needs { std.sys.Clock, Host } fails { EsError } {
     vm.check_idle()?
+    vm.check_poison()?
+    vm.require_scope()?
     vm.steps = 0
     if prog.imports.len() > 0u64 {
         fail EsError.DependencyDenied { dependency: prog.imports[0].dependency.clone() }
@@ -2341,6 +2377,8 @@ pub fn Vm.run(mut vm: Vm, prog: Program) -> HostValue needs { std.sys.Clock, Hos
 /// Runs a program compiled ahead of time with per-invocation host bindings and dependencies.
 pub fn Vm.run_with(mut vm: Vm, prog: Program, bindings: Bindings) -> HostValue needs { std.sys.Clock, Host } fails { EsError } {
     vm.check_idle()?
+    vm.check_poison()?
+    vm.require_scope()?
     vm.steps = 0
     let val = {
         let s = vm.enter_scope()
@@ -2357,6 +2395,8 @@ pub fn Vm.run_with(mut vm: Vm, prog: Program, bindings: Bindings) -> HostValue n
 /// Calls a function value, such as an export or a callback a script registered.
 pub fn Vm.call(mut vm: Vm, callee: HostValue, move args: Vec<HostValue>) -> HostValue needs { std.sys.Clock, Host } fails { EsError } {
     vm.check_idle()?
+    vm.check_poison()?
+    vm.require_scope()?
     vm.steps = 0
     let raw_callee = vm.unwrap_host(callee)?
     let raw_args: Vec<Value> = []
