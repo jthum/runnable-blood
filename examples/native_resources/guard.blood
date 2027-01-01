@@ -4,6 +4,10 @@ namespace native_resources
 // before or during a script run, enforces host-side count & byte limits,
 // rolls back newly minted VM slots on failed registration, and revokes every
 // tracked resource on exit.
+// Every registered capability, including separately registered child views such as
+// response.headers, is revoked together. Exceeding a guard limit is an application-level
+// quota: it raises a recoverable AppFail that scripts can handle with else, unlike
+// terminal VM sandbox limits.
 pub struct ResourceGuard {
     owned: Vec<runnable.HostValue> = [],
     handles: Vec<runnable.Handle> = [],
@@ -27,12 +31,14 @@ pub fn ResourceGuard.register(
 ) -> runnable.HostValue fails { runnable.EsError } {
     // Check host-side resource & byte caps before exposing the handle.
     let v = vm.native_val(kind, id)?
-    if g.owned.len() >= g.max_resources || g.used_bytes + host_bytes > g.max_bytes {
+    // Saturating add: quota arithmetic can never overflow and trap, however large host_bytes is.
+    let next_bytes = g.used_bytes.saturating_add(host_bytes)
+    if g.owned.len() >= g.max_resources || next_bytes > g.max_bytes {
         // Roll back the VM native slot immediately so failed registration leaks nothing.
         let _ = try vm.native_revoke(v)
         fail runnable.EsError.AppFail { msg: "host resource limit exceeded" }
     }
-    g.used_bytes += host_bytes
+    g.used_bytes = next_bytes
     g.owned.push(v)
     v
 }

@@ -1635,6 +1635,13 @@ priv layer NatTestHost(st: Shared<Mutex<NatTestState>>): Host {
             if call.args.len() > 0u64 { return call.args[0] }
             return HostValue.num(50.0)
         }
+        if call.module == "test" && call.name == "close_arg" {
+            // Revokes its own (live) argument.
+            if call.args.len() > 0u64 {
+                let _ = vm.native_revoke(call.args[0])?
+            }
+            return HostValue.null()
+        }
         if call.module == "test" && call.name == "key_once" {
             st.with_mutex { s => s.key_evals += 1u64 }
             return vm.str_val("quality")?
@@ -2177,6 +2184,137 @@ test "native resources: lifetime acceptance criteria (normal and GC stress)" {
                 let s_clean = vm.enter_scope()
                 defer vm.exit_scope(move s_clean)
                 assert vm.to_str(vm.eval("40 + 2;")?) == "42"
+            }
+        }
+    }
+}
+
+test "native resources: final review (handles, escaped child views, stale arguments)" {
+    let st = Shared.new_mutex(NatTestState { imgs: [], headers: [] })
+    defer st.release_mutex()
+    provide { std.sys.Clock.Fixed, NatTestHost(st) } {
+        for stress_pass in 0..2 {
+            let stress = stress_pass == 1u64
+            st.with_mutex { s =>
+                s.imgs.clear()
+                s.headers.clear()
+                s.headers_handle = .None
+                s.close_target = .None
+                s.imgs.push(NatImg { width: 800u64, height: 600u64, quality: 75u64 })
+                s.imgs.push(NatImg { width: 10u64, height: 10u64, quality: 10u64 })
+            }
+
+            // 1. Retained handles: get fails once the resource is revoked, release still works,
+            //    and retention never extends validity or lets a stale reference touch a replacement.
+            {
+                let vm = Vm.new(Limits.default())
+                if stress { vm.set_gc_stress(true) }
+                let (h, old) = {
+                    let s = vm.enter_scope()
+                    defer vm.exit_scope(move s)
+                    let img = vm.native_val(NAT_IMAGE, 0u64)?
+                    let h = vm.retain(img)?
+                    assert vm.native_info(vm.get(h)?)? is .Some(_)
+                    (h, img)
+                }
+                assert vm.native_revoke(old)?
+                {
+                    let s = vm.enter_scope()
+                    defer vm.exit_scope(move s)
+                    assert failure(try vm.get(h)).contains("stale")
+                    // Slot reused by a replacement: the retained handle still cannot reach it.
+                    let repl = vm.native_val(NAT_IMAGE, 1u64)?
+                    assert failure(try vm.get(h)).contains("stale")
+                    assert vm.native_info(repl)? is .Some(_)
+                    assert !vm.native_revoke(old)?
+                    assert vm.native_info(repl)? is .Some(_)
+                }
+                vm.release(h)?
+                assert (try vm.release(h)) is .Err(_)
+            }
+
+            // 2. Escaped child view: revoking the parent does NOT invalidate a separately
+            //    registered child slot. The host must revoke the child itself.
+            {
+                let vm = Vm.new(Limits.default())
+                if stress { vm.set_gc_stress(true) }
+                let s = vm.enter_scope()
+                defer vm.exit_scope(move s)
+                let res = vm.native_val(NAT_RES, 0u64)?
+                let b = Bindings.new()
+                b.inject("response", res)
+                // The script keeps the headers view after the host closes the response early.
+                let escaped = vm.eval_with(r#"response.headers["X-A"] = "1"; response.headers;"#, b)?
+                let hh = st.with_mutex { x => x.headers_handle }
+                assert hh is .Some(_)
+                assert vm.native_revoke(res)?
+                assert failure(try vm.eval_with("response.status;", b)).contains("stale")
+                // Child slot is distinct, so the escaped view is still live and usable.
+                assert vm.native_info(escaped)? is .Some(nr) && nr.kind == NAT_HEADERS
+                let hb = Bindings.new()
+                hb.inject("headers", escaped)
+                assert vm.as_str(vm.eval_with(r#"headers["X-A"];"#, hb)?)? == "1"
+                if hh is .Some(h) {
+                    // Cached through a handle: get still succeeds because the child is live.
+                    assert vm.native_info(vm.get(h)?)? is .Some(_)
+                }
+                // Correct host pattern: revoke every separately registered child as well.
+                assert vm.native_revoke(escaped)?
+                assert failure(try vm.eval_with(r#"headers["X-A"];"#, hb)).contains("stale")
+                if hh is .Some(h) {
+                    assert failure(try vm.get(h)).contains("stale")
+                    vm.release(h)?
+                    st.with_mutex { x => x.headers_handle = .None }
+                }
+            }
+
+            // 3. Stale native arguments and assigned values are rejected before host dispatch.
+            {
+                let vm = Vm.new(Limits.default())
+                if stress { vm.set_gc_stress(true) }
+                let s = vm.enter_scope()
+                defer vm.exit_scope(move s)
+                let live = vm.native_val(NAT_IMAGE, 0u64)?
+                let other = vm.native_val(NAT_IMAGE, 1u64)?
+                let res = vm.native_val(NAT_RES, 0u64)?
+                st.with_mutex { x => x.close_target = .Some(other) }
+                let b = Bindings.new()
+                b.inject("live", live)
+                b.inject("other", other)
+                b.inject("response", res)
+                b.inject("close_target", vm.host_fn("test", "close_target")?)
+                b.inject("check_arg", vm.host_fn("test", "check_arg")?)
+
+                // Live native arguments pass through.
+                assert vm.to_str(vm.eval_with("live.check_other(other);", b)?) == "true"
+                assert vm.to_str(vm.eval_with("check_arg(other);", b)?) == "true"
+
+                // Each case opens a fresh image inside the script, so no binding goes stale
+                // between runs; close_arg revokes its own argument.
+                b.inject("images_open", vm.host_fn("images", "open")?)
+                b.inject("close_arg", vm.host_fn("test", "close_arg")?)
+                let stale_native_call = r#"let saved = images_open("cover"); close_arg(saved); live.check_other(saved);"#
+                let stale_host_call = r#"let saved = images_open("cover"); close_arg(saved); check_arg(saved);"#
+                let stale_index_set = r#"let saved = images_open("cover"); close_arg(saved); response.headers["X-B"] = saved;"#
+                let stale_dot_set = r#"let saved = images_open("cover"); close_arg(saved); response.status = saved;"#
+                assert failure(try vm.eval_with(stale_native_call, b)).contains("stale native resource")
+                assert failure(try vm.eval_with(stale_host_call, b)).contains("stale native resource")
+                assert failure(try vm.eval_with(stale_index_set, b)).contains("stale native resource")
+                assert vm.to_str(vm.eval_with(r#"response.headers["X-B"];"#, b)?) == "null"
+                assert failure(try vm.eval_with(stale_dot_set, b)).contains("stale native resource")
+
+                // Live native arguments and assigned values still pass through.
+                assert vm.to_str(vm.eval_with(r#"check_arg(images_open("cover"));"#, b)?) == "true"
+
+                // Receiver revocation during argument evaluation still reports the stale receiver.
+                st.with_mutex { x => x.close_target = .Some(live) }
+                assert failure(try vm.eval_with("live.resize(close_target(1), 2);", b)).contains("stale native resource")
+                st.with_mutex { x => x.close_target = .None }
+                assert vm.to_str(vm.eval("1 + 1;")?) == "2"
+                if (st.with_mutex { x => x.headers_handle }) is .Some(h) {
+                    vm.release(h)?
+                    st.with_mutex { x => x.headers_handle = .None }
+                }
             }
         }
     }

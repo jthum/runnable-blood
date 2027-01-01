@@ -163,6 +163,11 @@ Hosts can expose live, host-owned resources (images, HTTP request/response objec
 - **Examples:**
   - `examples/native_minimal/` — minimal single-match host with `images.open("cover")`, `image.quality = 85`, `image.resize(1200, 800)` returning `call.recv`, and `defer` revocation.
   - `examples/native_resources/` — multi-module host routing by kind constants (`images.blood`, `http.blood`, `guard.blood`), live nested `response.headers` view, host-owned `ResourceGuard` tracking resources created before and inside host calls with rollback on failed registration.
+- **Retained handles:** `vm.get(h)` fails once the resource behind `h` has been revoked, while `vm.release(h)` still succeeds. Retaining a resource keeps its slot reachable; it never extends the resource's validity or authority, and a stale handle can never reach a replacement that reuses the slot.
+- **Nested views are separate capabilities:** a child view such as `response.headers` is its own registered native slot. Revoking the parent does **not** invalidate separately registered child slots, so a script that kept `response.headers` can still use it after the host revokes `response`. The host must revoke each child itself (or invalidate it on the host side, e.g. by checking the parent's state in the child's operations). `examples/native_resources` registers the headers view in the same `ResourceGuard` as `request` and `response`, so invocation cleanup revokes all of them. Caching the child through a retained `Handle` is fine, because `get` fails once that child is revoked.
+- **Native values passed to the host:** the VM rejects a revoked native value before dispatch when it is a direct argument to a host function or native method, or the value assigned by a native property/index write. The run ends with the terminal error `stale native resource`, and the host is not called. Hosts therefore receive only live native values in those positions and do not need to re-check them. A native value nested inside an array or object argument is not inspected; a host that pulls natives out of containers should validate them with `vm.native_info(v)`. A revoked native returned by the host is rejected as stale.
+- **Method extraction:** there is no bound-method value. Reading a known method name as a property calls `native_get`, and the host decides whether that name is a method; both examples reject `image.resize` with `cannot extract native method 'resize'; wrap it in fn(...) => ...`.
+- **Quotas:** host resource quotas (count and bytes in `ResourceGuard`) are application-level and raise recoverable `AppFail`, which a script can handle with `else`. VM sandbox limits (steps, memory, deadline, call depth) are terminal and cannot be caught. Quota byte arithmetic uses saturating addition, so it cannot overflow.
 
 ### Binary size
 
@@ -179,7 +184,7 @@ Full breakdowns and historical `0.0.28` figures are in [`MEASUREMENTS.md`](MEASU
 Requires **Blood `0.0.30`**. Run each command from the repository root.
 
 ```bash
-# Unit tests (23 runnable suites; 26 workspace suites including examples)
+# Unit tests (24 runnable suites; 30 workspace suites including examples)
 blood test
 (cd runnable && blood test)
 

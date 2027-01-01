@@ -874,7 +874,7 @@ priv fn Vm.call_host(mut vm: Vm, hid: u32, arg_start: u64, argc: u64) -> HostOut
     let call = HostCall {
         module: vm.host_fns[hid.to_u64()].mod_name.clone(),
         name: vm.host_fns[hid.to_u64()].fn_name.clone(),
-        args: vm.stack_host_args(arg_start, argc),
+        args: vm.stack_host_args(arg_start, argc)?,
     }
     vm.in_host = true
     defer vm.leave_host()
@@ -931,6 +931,7 @@ priv fn Vm.call_native_set(mut vm: Vm, nid: u32, key: str, val: Value) -> HostOu
     vm.charge_step()?
     vm.check_deadline()?
     let slot = vm.heap.natives[nid.to_u64()]
+    vm.reject_stale_native(val)?
     let nref = NativeRef { kind: slot.kind, id: slot.host_id }
     let hv = vm.wrap_host(val)
     vm.in_host = true
@@ -964,7 +965,7 @@ priv fn Vm.call_native_method(mut vm: Vm, recv: Value, nid: u32, name: str, arg_
         recv: vm.wrap_host(recv),
         resource: NativeRef { kind: slot.kind, id: slot.host_id },
         name: name.clone(),
-        args: vm.stack_host_args(arg_start, argc),
+        args: vm.stack_host_args(arg_start, argc)?,
     }
     vm.in_host = true
     defer vm.leave_host()
@@ -1350,12 +1351,23 @@ priv fn Vm.hold(mut vm: Vm, slot: u64, v: Value) {
 }
 
 // Copies argc values from the value stack starting at arg_start into an owned Vec.
-priv fn Vm.stack_host_args(vm: Vm, arg_start: u64, argc: u64) -> Vec<HostValue> {
+// A revoked native argument is rejected here, before the host sees it.
+priv fn Vm.stack_host_args(vm: Vm, arg_start: u64, argc: u64) -> Vec<HostValue> fails { EsError } {
     let args: Vec<HostValue> = []
     for i in 0..argc {
-        args.push(vm.wrap_host(vm.stack[arg_start + i]))
+        let a = vm.stack[arg_start + i]
+        vm.reject_stale_native(a)?
+        args.push(vm.wrap_host(a))
     }
     args
+}
+
+// Native values handed to the host as call arguments or assigned values must be live.
+// Other value kinds pass through unchanged.
+priv fn Vm.reject_stale_native(vm: Vm, v: Value) fails { EsError } {
+    if v is .Native(_, _) && !vm.heap.is_live(v) {
+        fail vm.rt_err("stale native resource")
+    }
 }
 
 priv fn Vm.stack_args(vm: Vm, arg_start: u64, argc: u64) -> Vec<Value> {

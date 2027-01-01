@@ -10,6 +10,9 @@ priv struct AppState {
 priv layer AppHost(st: Shared<Mutex<AppState>>): runnable.Host {
     fn call(call: runnable.HostCall, mut vm: runnable.Vm) -> runnable.HostValue fails { runnable.EsError } {
         if call.module == "images" && call.name == "open" {
+            if call.args.len() != 1u64 {
+                fail runnable.EsError.AppFail { msg: "images.open(name) requires 1 argument" }
+            }
             let name = vm.as_str(call.args[0])?
             return st.with_mutex { s => s.images.open(mut s.guard, mut vm, name)? }
         }
@@ -133,5 +136,74 @@ test "multi-module native host: rollback on failed registration and cleanup on e
         // rolling back request cleanly via defer.
         let r_setup = try run_request(1u64, 1048576u64, "1;")
         assert r_setup is .Err(_)
+    }
+}
+
+test "multi-module host: argument checks, numeric validation, method extraction diagnostic" {
+    provide { std.sys.Clock.Fixed } {
+        let checks = r#"
+            import images;
+            let no_arg = images.open() else "no-arg";
+            let image = images.open("cover");
+            let frac = image.resize(10.5, 20) else "frac";
+            let fracq = (image.quality = 50.5) else "fracq";
+            let nan = image.resize(0.0 / 0.0, 20) else "nan";
+            let inf = image.resize(1.0 / 0.0, 20) else "inf";
+            let huge = image.resize(1.0e30, 20) else "huge";
+            let bad_status = (response.status = 201.5) else "frac-status";
+            let wrapped = fn(w, h) => image.resize(w, h);
+            wrapped(10, 20);
+            return [no_arg, frac, fracq, nan, inf, huge, bad_status, image.width].join("|");
+        "#
+        let json = run_request(16u64, 1048576u64, checks)?
+        assert json == r#""no-arg|frac|fracq|nan|inf|huge|frac-status|10""#
+        // Reading a known method as a property gives the extraction diagnostic (terminal).
+        let dot = try run_request(16u64, 1048576u64, "import images; let image = images.open(\"cover\"); let f = image.resize; f;")
+        assert (match dot { .Err(e) => e.message(), .Ok(_) => "" }).contains("cannot extract native method 'resize'")
+        let idx = try run_request(16u64, 1048576u64, r#"import images; let image = images.open("cover"); image["resize"];"#)
+        assert (match idx { .Err(e) => e.message(), .Ok(_) => "" }).contains("cannot extract native method 'resize'")
+    }
+}
+
+test "multi-module host: application quota is recoverable, sandbox limit is terminal, quota math cannot overflow" {
+    provide { std.sys.Clock.Fixed } {
+        // Application-level quota: recoverable AppFail the script can handle with else.
+        let quota = run_request(2u64, 1048576u64, r#"
+            import images;
+            let img = images.open("cover") else "quota";
+            return img;
+        "#)?
+        assert quota == r#""quota""#
+
+        // Terminal sandbox limit: the VM step budget ends the run and else cannot catch it.
+        let st = Shared.new_mutex(AppState { guard: ResourceGuard.new(16u64, 1048576u64) })
+        defer st.release_mutex()
+        provide { AppHost(st) } {
+            let vm = runnable.Vm.new(runnable.Limits { max_steps: 200, max_memory_bytes: 1048576, max_call_depth: 16, max_duration_ms: 0 })
+            let scope = vm.enter_scope()
+            defer vm.exit_scope(move scope)
+            defer st.with_mutex { s => s.guard.revoke_all(mut vm) }
+            let res_v = st.with_mutex { s => s.guard.register(mut vm, KIND_RESPONSE, 0u64, 64u64)? }
+            let b = runnable.Bindings.new()
+            b.inject("response", res_v)
+            let limited = try vm.eval_with("let i = 0; while (true) { i += 1; } i else -1;", b)
+            assert limited is .Err(_)
+            // The VM is reusable after the terminal error.
+            assert vm.to_str(vm.eval_with("response.status;", b)?) == "200"
+        }
+
+        // Overflowing byte charges saturate and are rejected as a quota error instead of trapping.
+        let g = ResourceGuard.new(16u64, 1048576u64)
+        let vm = runnable.Vm.new(runnable.Limits.default())
+        let scope = vm.enter_scope()
+        defer vm.exit_scope(move scope)
+        let first = try g.register(mut vm, KIND_RESPONSE, 0u64, 9223372036854775807u64)
+        assert first is .Err(_)
+        let ok = g.register(mut vm, KIND_RESPONSE, 0u64, 16u64)?
+        let overflow = try g.register(mut vm, KIND_RESPONSE, 1u64, 18446744073709551615u64)
+        assert overflow is .Err(_)
+        assert g.live_count() == 1u64
+        assert vm.native_info(ok)? is .Some(_)
+        g.revoke_all(mut vm)
     }
 }

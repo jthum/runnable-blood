@@ -2,6 +2,11 @@ namespace native_resources
 
 pub const KIND_IMAGE: u16 = 1
 
+priv fn whole_in_range(n: f64, lo: f64, hi: f64) -> bool {
+    std.f64.is_finite(n) && n == std.f64.trunc(n) && n >= lo && n <= hi
+}
+
+
 pub struct ImageEntry {
     name: str,
     width: u64,
@@ -49,6 +54,9 @@ pub fn ImageStore.get(store: ImageStore, id: u64, key: str, mut vm: runnable.Vm)
         "width" => runnable.HostValue.num(img.width.to_f64()),
         "height" => runnable.HostValue.num(img.height.to_f64()),
         "quality" => runnable.HostValue.num(img.quality.to_f64()),
+        // Known methods are detected here, in the host: reading one as a property
+        // is not method extraction, so say so instead of "unknown property".
+        "resize" => fail runnable.EsError.Runtime { msg: "cannot extract native method '$key'; wrap it in fn(...) => ...", line: 0u32, func: "<native>", trace: [] },
         _ => fail runnable.EsError.Runtime { msg: "unknown image property '$key'", line: 0u32, func: "<native>", trace: [] },
     }
 }
@@ -59,8 +67,8 @@ pub fn ImageStore.set(mut store: ImageStore, id: u64, key: str, val: runnable.Ho
     }
     if key == "quality" {
         if val.as_num() is .Some(n) {
-            if n < 1.0 || n > 100.0 {
-                fail runnable.EsError.AppFail { msg: "quality must be between 1 and 100" }
+            if !whole_in_range(n, 1.0, 100.0) {
+                fail runnable.EsError.AppFail { msg: "quality must be a whole number between 1 and 100" }
             }
             store.entries[id].quality = n.to_u64()
             return
@@ -82,8 +90,9 @@ pub fn ImageStore.call(mut store: ImageStore, call: runnable.NativeCall) -> runn
         let (Some(w), Some(h)) = (call.args[0].as_num(), call.args[1].as_num()) else {
             fail runnable.EsError.AppFail { msg: "resize dimensions must be numbers" }
         }
-        if w <= 0.0 || h <= 0.0 {
-            fail runnable.EsError.AppFail { msg: "resize dimensions must be positive" }
+        // Whole, finite, positive pixel counts only; fractions are not truncated silently.
+        if !whole_in_range(w, 1.0, 1000000.0) || !whole_in_range(h, 1.0, 1000000.0) {
+            fail runnable.EsError.AppFail { msg: "resize dimensions must be whole numbers from 1 to 1000000" }
         }
         store.entries[id].width = w.to_u64()
         store.entries[id].height = h.to_u64()

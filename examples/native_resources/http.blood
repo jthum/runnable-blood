@@ -36,6 +36,9 @@ pub fn HttpState.get(
             }
             // Live nested view: register with the invocation guard and pin with a Handle
             // so response.headers == response.headers stays true across reads.
+            // The view is a separately registered child slot: revoking response alone does
+            // not invalidate it. Registering it with the guard means revoke_all revokes the
+            // child too. A host that closes a parent early must revoke its children as well.
             let hv = guard.register(mut vm, KIND_HEADERS, resource.id, 64u64)?
             let h = vm.retain(hv)?
             guard.track_handle(h)
@@ -65,7 +68,7 @@ pub fn HttpState.set(
     if resource.kind == KIND_RESPONSE {
         if key == "status" {
             if val.as_num() is .Some(n) {
-                if n < 100.0 || n > 599.0 {
+                if !std.f64.is_finite(n) || n != std.f64.trunc(n) || n < 100.0 || n > 599.0 {
                     fail runnable.EsError.AppFail { msg: "invalid HTTP status code" }
                 }
                 http.res_status = n.to_u64()
