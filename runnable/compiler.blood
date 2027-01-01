@@ -1018,39 +1018,10 @@ priv fn Compiler.parse_import(mut c: Compiler) fails { EsError } {
     c.expect(TokKind.KwFrom, "expected 'from' after import specifiers")?
     c.expect(TokKind.Str, "expected module specifier string")?
     let spec = c.prev.text.clone()
-    let attr_keys: Vec<str> = []
-    let attr_vals: Vec<str> = []
-    if c.eat(TokKind.KwWith)? {
-        c.expect(TokKind.LBrace, "expected '{' after 'with'")?
-        if !c.check(TokKind.RBrace) {
-            loop () {
-                let key = if c.eat(TokKind.Ident)? || c.eat(TokKind.Str)? { c.prev.text.clone() } else {
-                    fail EsError.Syntax { msg: "expected attribute key in 'with' clause", line: c.cur.line }
-                }
-                c.expect(TokKind.Colon, "expected ':' after attribute key")?
-                c.expect(TokKind.Str, "expected string attribute value")?
-                attr_keys.push(move key)
-                attr_vals.push(c.prev.text.clone())
-                if c.eat(TokKind.Comma)? {
-                    if c.check(TokKind.RBrace) { break }
-                    continue()
-                }
-                break
-            }
-        }
-        c.expect(TokKind.RBrace, "expected '}' after 'with' clause")?
-    }
     c.expect(TokKind.Semi, "expected ';' after import statement")?
     let spec_cid = c.add_str_const(move spec)
     c.emit_u8(OP_IMPORT)
     c.emit_u16(spec_cid)
-    c.emit_u16(c.index16(attr_keys.len()))
-    for i in 0..attr_keys.len() {
-        let kcid = c.add_str_const(attr_keys[i].clone())
-        let vcid = c.add_str_const(attr_vals[i].clone())
-        c.emit_u16(kcid)
-        c.emit_u16(vcid)
-    }
     c.emit_u16(c.index16(imported.len()))
     for i in 0..imported.len() {
         let scid = c.add_str_const(imported[i].clone())
@@ -1061,21 +1032,16 @@ priv fn Compiler.parse_import(mut c: Compiler) fails { EsError } {
     }
 }
 
-priv fn Compiler.parse_let_decl(mut c: Compiler, do_export: bool) fails { EsError } {
+priv fn Compiler.parse_let_decl(mut c: Compiler) fails { EsError } {
     c.expect(TokKind.Ident, "expected variable name after 'let'")?
     let name = c.prev.text.clone()
     c.expect(TokKind.Eq, "expected '=' initializer for '$name'")?
     c.parse_expr()?
     c.expect(TokKind.Semi, "expected ';' after variable declaration")?
-    let slot = c.declare_local(name.clone(), false)?
-    if do_export {
-        let cid = c.add_str_const(move name)
-        c.emit_op_u16(OP_GET_LOCAL, slot)
-        c.emit_op_u16(OP_EXPORT, cid)
-    }
+    let _ = c.declare_local(name, false)?
 }
 
-priv fn Compiler.parse_fn_decl(mut c: Compiler, do_export: bool) fails { EsError } {
+priv fn Compiler.parse_fn_decl(mut c: Compiler) fails { EsError } {
     c.expect(TokKind.Ident, "expected function name after 'fn'")?
     let name = c.prev.text.clone()
     c.expect(TokKind.LParen, "expected '(' after function name")?
@@ -1083,43 +1049,7 @@ priv fn Compiler.parse_fn_decl(mut c: Compiler, do_export: bool) fails { EsError
     if is_expr_body {
         c.expect(TokKind.Semi, "expected ';' after expression function declaration")?
     }
-    let slot = c.declare_local(name.clone(), false)?
-    if do_export {
-        let cid = c.add_str_const(move name)
-        c.emit_op_u16(OP_GET_LOCAL, slot)
-        c.emit_op_u16(OP_EXPORT, cid)
-    }
-}
-
-priv fn Compiler.parse_export(mut c: Compiler) fails { EsError } {
-    c.expect_top_level()?
-    if c.eat(TokKind.KwLet)? { c.parse_let_decl(true)?; return }
-    if c.eat(TokKind.KwFn)? { c.parse_fn_decl(true)?; return }
-    if c.eat(TokKind.LBrace)? {
-        if !c.check(TokKind.RBrace) {
-            loop () {
-                c.expect(TokKind.Ident, "expected exported name")?
-                let local_name = c.prev.text.clone()
-                let export_name = local_name.clone()
-                if c.eat(TokKind.KwAs)? {
-                    c.expect(TokKind.Ident, "expected alias after 'as'")?
-                    export_name = c.prev.text.clone()
-                }
-                c.emit_var_get(local_name, c.prev.line)?
-                let cid = c.add_str_const(move export_name)
-                c.emit_op_u16(OP_EXPORT, cid)
-                if c.eat(TokKind.Comma)? {
-                    if c.check(TokKind.RBrace) { break }
-                    continue()
-                }
-                break
-            }
-        }
-        c.expect(TokKind.RBrace, "expected '}' after export list")?
-        c.expect(TokKind.Semi, "expected ';' after export list")?
-        return
-    }
-    fail EsError.Syntax { msg: "expected 'let', 'fn', or '{' after 'export'", line: c.cur.line }
+    let _ = c.declare_local(name, false)?
 }
 
 priv fn Compiler.parse_block(mut c: Compiler) -> bool fails { EsError } {
@@ -1145,10 +1075,9 @@ priv fn Compiler.parse_stmt(mut c: Compiler) -> bool fails { EsError } {
 }
 
 priv fn Compiler.parse_stmt_inner(mut c: Compiler) -> bool fails { EsError } {
-    if c.eat(TokKind.KwLet)? { c.parse_let_decl(false)?; return false }
-    if c.eat(TokKind.KwFn)? { c.parse_fn_decl(false)?; return false }
+    if c.eat(TokKind.KwLet)? { c.parse_let_decl()?; return false }
+    if c.eat(TokKind.KwFn)? { c.parse_fn_decl()?; return false }
     if c.eat(TokKind.KwImport)? { c.parse_import()?; return false }
-    if c.eat(TokKind.KwExport)? { c.parse_export()?; return false }
 
     if c.check(TokKind.LBrace) {
         return c.parse_block()?
@@ -1338,7 +1267,7 @@ pub fn compile(source: str) -> Program fails { EsError } {
     let result_slot = c.declare_local("", false)?
     loop () {
         if c.check(TokKind.Eof) { break }
-        if c.check(TokKind.KwLet) || c.check(TokKind.KwFn) || c.check(TokKind.KwImport) || c.check(TokKind.KwExport)
+        if c.check(TokKind.KwLet) || c.check(TokKind.KwFn) || c.check(TokKind.KwImport)
             || c.check(TokKind.KwIf) || c.check(TokKind.KwWhile) || c.check(TokKind.KwFor)
             || c.check(TokKind.KwReturn) || c.check(TokKind.KwFail) || c.check(TokKind.LBrace)
         {

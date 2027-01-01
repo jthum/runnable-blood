@@ -57,16 +57,6 @@ priv struct ExecOut {
     unwound: bool,
 }
 
-// One module instance. While a child loads, 'exports' holds its importer's exports
-// so the collector can still see them.
-priv struct Instance {
-    id: str,
-    exports: Map<str, Value>,
-    is_root: bool,
-    loading: bool,
-    failed: bool = false,
-}
-
 /// A value the host keeps alive across VM runs. Get one from Vm.retain and give
 /// it back with Vm.release. A handle is valid only in the VM that issued it and
 /// only until it is released.
@@ -90,7 +80,6 @@ pub struct Vm {
     priv limits: Limits,
     pub heap: Heap,
     pub steps: u64,
-    pub exports: Map<str, Value>,
     priv deadline_ns: u64,
     priv in_host: bool = false,
     priv gc_at: u64 = 0,
@@ -98,9 +87,6 @@ pub struct Vm {
     priv retained: Vec<Retained>,
     priv free_retained: Vec<u64>,
     priv mounted: Map<str, Vec<str>>,
-    priv scripts: Map<str, str>,
-    priv root: u32,
-    priv instances: Vec<Instance>,
     priv host_fns: Vec<HostFnDesc>,
     priv protos: Vec<Proto>,
     priv stack: Vec<Value>,
@@ -115,15 +101,11 @@ pub fn Vm.new(limits: Limits) -> Vm {
         limits: limits,
         heap: Heap.new(limits.max_memory_bytes),
         steps: 0,
-        exports: Map.new(),
         deadline_ns: 0,
         id: std.sync.next_unique_id(),
         retained: [],
         free_retained: [],
         mounted: Map.new(),
-        scripts: Map.new(),
-        root: 0,
-        instances: [Instance { id: "main", exports: Map.new(), is_root: true, loading: false }],
         host_fns: [],
         protos: [],
         stack: [],
@@ -135,10 +117,6 @@ pub fn Vm.new(limits: Limits) -> Vm {
 
 pub fn Vm.mount(mut vm: Vm, move mod_name: str, move symbols: Vec<str>) {
     vm.mounted.insert(move mod_name, move symbols)
-}
-
-pub fn Vm.add_script(mut vm: Vm, move path: str, move source: str) {
-    vm.scripts.insert(move path, move source)
 }
 
 /// Current execution limits for this VM.
@@ -157,12 +135,6 @@ pub fn Vm.set_limits(mut vm: Vm, limits: Limits) {
 
 /// Sets the instance id of entry scripts run from now on (default "main")
 /// and clears exports from the previous root.
-pub fn Vm.set_root(mut vm: Vm, move id: str) {
-    vm.exports = Map.new()
-    vm.root = vm.instances.len().to_u32()
-    vm.instances.push(Instance { id: move id, exports: Map.new(), is_root: true, loading: false })
-}
-
 /// Constructs a recoverable application failure carrying a script value (e.g. a
 /// structured error object) that enclosing `else` recovery blocks can inspect.
 pub fn Vm.fail_app(mut vm: Vm, val: Value) -> EsError {
@@ -247,8 +219,6 @@ pub fn Vm.gc(mut vm: Vm) {
         roots.push(Value.Closure(vm.frames[i].closure_id))
         continue(i + 1u64)
     }
-    push_exports(mut roots, vm.exports)
-    for i in 0..vm.instances.len() { push_exports(mut roots, vm.instances[i].exports) }
     if vm.pending_fail is .Some(pv) { roots.push(pv) }
     for i in 0..vm.iters.len() {
         let it = vm.iters[i]
@@ -266,14 +236,6 @@ pub fn Vm.gc(mut vm: Vm) {
     let headroom = if live < cap { (cap - live) / 2u64 } else { 0u64 }
     let floor = cap / 32u64
     vm.gc_at = live + if headroom > floor { headroom } else { floor }
-}
-
-priv fn push_exports(mut roots: Vec<Value>, exports: Map<str, Value>) {
-    if exports.len() == 0u64 { return }
-    let keys = exports.keys()
-    for i in 0..keys.len() {
-        if exports.get_cloned_str(keys[i]) is .Some(v) { roots.push(v) }
-    }
 }
 
 priv fn Vm.maybe_gc(mut vm: Vm) {
@@ -381,18 +343,13 @@ pub fn Vm.to_json(vm: Vm, v: Value) -> str fails { EsError } {
     json_stringify_depth(v, vm.heap, 0u64)?
 }
 
-pub fn Vm.get_export(vm: Vm, name: str) -> Option<Value> {
-    vm.exports.get_cloned_str(name)
-}
-
 // --- Internal Stack / Upvalue / Program Helpers ---
 
-priv fn Vm.append_program(mut vm: Vm, move prog: Program, module: u32) -> u32 {
+priv fn Vm.append_program(mut vm: Vm, move prog: Program) -> u32 {
     let base = vm.protos.len().to_u32()
     let entry = base + prog.entry
     for i in 0..prog.protos.len() {
         prog.protos[i].proto_base = base
-        prog.protos[i].module = module
     }
     vm.protos.append_move(move prog.protos)
     entry
@@ -404,7 +361,6 @@ priv fn Vm.append_program_ref(mut vm: Vm, prog: Program) -> u32 {
     loop (i: u64 = 0) {
         if i >= n { break }
         let p = prog.protos[i].clone_with_base(base)
-        p.module = vm.root
         vm.protos.push(move p)
         continue(i + 1u64)
     }
@@ -468,113 +424,30 @@ priv fn Vm.load_const(mut vm: Vm, proto_id: u32, cid: u16) -> Value fails { EsEr
     vm.heap.alloc_str(move s)?
 }
 
-priv fn Vm.find_instance(vm: Vm, id: str) -> Option<u64> {
-    for i in 0..vm.instances.len() {
-        if !vm.instances[i].failed && vm.instances[i].id == id { return .Some(i) }
-    }
-    .None
-}
-
-// Runs one import statement and pushes its bound values.
-priv fn Vm.resolve_import(
-    mut vm: Vm,
-    proto_id: u32,
-    at: u64,
-) -> u64 needs { std.sys.Clock, Host } fails { EsError } {
-    let owner = vm.protos[proto_id.to_u64()].module.to_u64()
-    let specifier = vm.read_const_str(proto_id, vm.read_u16(proto_id, at))
-    let nattrs = vm.read_u16(proto_id, at + 2u64).to_u64()
+// Binds mounted host capability functions for one import statement.
+priv fn Vm.bind_import(mut vm: Vm, proto_id: u32, at: u64) -> u64 fails { EsError } {
+    let mod_name = vm.read_const_str(proto_id, vm.read_u16(proto_id, at))
+    let nsyms = vm.read_u16(proto_id, at + 2u64).to_u64()
     let ip = at + 4u64
-    let attrs: Vec<ImportAttr> = []
-    for _i in 0..nattrs {
-        let key = vm.read_const_str(proto_id, vm.read_u16(proto_id, ip))
-        let value = vm.read_const_str(proto_id, vm.read_u16(proto_id, ip + 2u64))
-        attrs.push(ImportAttr { key: move key, value: move value })
-        ip += 4u64
+    if vm.mounted.get_view_str(mod_name).is_none() {
+        fail EsError.ModuleNotMounted { module: move mod_name }
     }
-    let is_mounted = vm.mounted.get_view_str(specifier).is_some()
-    let req = Import {
-        importer: vm.instances[owner].id.clone(),
-        specifier: specifier.clone(),
-        attrs: move attrs,
-        from_root: vm.instances[owner].is_root,
-        is_mounted: is_mounted,
-    }
-
-    let nsyms = vm.read_u16(proto_id, ip).to_u64()
-    ip += 2u64
-    let resolution = Host.resolve(req)
-    vm.check_deadline()?
-    match move resolution {
-        .Deny(reason) => fail EsError.ImportDenied { module: move specifier, reason: move reason },
-        .Capability(mod_name) => {
-            if vm.mounted.get_view_str(mod_name).is_none() {
-                fail EsError.ModuleNotMounted { module: move mod_name }
-            }
-            for _i in 0..nsyms {
-                let sym = vm.read_const_str(proto_id, vm.read_u16(proto_id, ip))
-                ip += 2u64
-                let found = if vm.mounted.get_view_str(mod_name) is .Some(syms) { syms.contains(sym) } else { false }
-                if !found { fail EsError.SymbolNotMounted { module: move mod_name, symbol: move sym } }
-                let hid = vm.host_fns.len().to_u32()
-                vm.host_fns.push(HostFnDesc { mod_name: mod_name.clone(), fn_name: move sym })
-                vm.push(Value.HostFn(hid))
-            }
-        }
-        .Script { id, source } => {
-            if id == vm.instances[vm.root.to_u64()].id {
-                fail EsError.ImportDenied { module: move specifier, reason: "instance id '$id' belongs to the entry script" }
-            }
-            let idx = if vm.find_instance(id) is .Some(live) {
-                if vm.instances[live].loading || vm.instances[live].is_root {
-                    if vm.instances[live].is_root {
-                        fail EsError.ImportDenied { module: move specifier, reason: "instance id '$id' belongs to the entry script" }
-                    }
-                    fail EsError.CircularImport { module: move specifier }
-                }
-                live
-            } else {
-                let src = match move source {
-                    .Some(s) => move s,
-                    .None => match vm.scripts.get_cloned_str(specifier) {
-                        .Some(s) => move s,
-                        .None => fail EsError.ModuleNotMounted { module: move specifier },
-                    },
-                }
-                let prog = compile(src)?
-                let idx = vm.instances.len()
-                let outer = std.mem.replace(mut vm.exports, Map.new())
-                vm.instances.push(Instance { id: move id, exports: move outer, is_root: false, loading: true })
-                let entry_pid = vm.append_program(move prog, idx.to_u32())
-                let entry_cl = vm.heap.alloc_closure(entry_pid, [])?
-                let _ = vm.invoke_value(entry_cl, [])?
-                std.mem.swap(mut vm.exports, mut vm.instances[idx].exports)
-                vm.instances[idx].loading = false
-                idx
-            }
-            for _i in 0..nsyms {
-                let sym = vm.read_const_str(proto_id, vm.read_u16(proto_id, ip))
-                ip += 2u64
-                if vm.instances[idx].exports.get_cloned_str(sym) is .Some(val) {
-                    vm.push(val)
-                } else {
-                    fail EsError.SymbolNotMounted { module: move specifier, symbol: move sym }
-                }
-            }
-        }
+    for _i in 0..nsyms {
+        let sym = vm.read_const_str(proto_id, vm.read_u16(proto_id, ip))
+        ip += 2u64
+        let found = if vm.mounted.get_view_str(mod_name) is .Some(syms) { syms.contains(sym) } else { false }
+        if !found { fail EsError.SymbolNotMounted { module: move mod_name, symbol: move sym } }
+        let hid = vm.host_fns.len().to_u32()
+        vm.host_fns.push(HostFnDesc { mod_name: mod_name.clone(), fn_name: move sym })
+        vm.push(Value.HostFn(hid))
     }
     ip
 }
 
-// Calls a host function, telling the host which module instance made the call.
-// The arguments stay on the value stack, where the collector sees them, for as
-// long as the host runs.
+// Calls a mounted host function. Arguments stay on the value stack for GC.
 priv fn Vm.call_host(mut vm: Vm, hid: u32, arg_start: u64, argc: u64) -> HostOut needs { std.sys.Clock, Host } fails { EsError } {
     vm.charge_step()?
-    let n = vm.frames.len()
-    let owner = if n == 0u64 { vm.root } else { vm.protos[vm.frames[n - 1u64].proto_id.to_u64()].module }
     let call = HostCall {
-        caller: vm.instances[owner.to_u64()].id.clone(),
         module: vm.host_fns[hid.to_u64()].mod_name.clone(),
         name: vm.host_fns[hid.to_u64()].fn_name.clone(),
         args: vm.stack_args(arg_start, argc),
@@ -1884,17 +1757,9 @@ priv fn Vm.exec_loop(
             continue()
         }
 
-        // Imports & exports
+        // Capability imports
         if op == OP_IMPORT {
-            vm.frames[fi].ip = vm.resolve_import(proto_id, ip + 1u64)?
-            continue()
-        }
-        if op == OP_EXPORT {
-            let cid = vm.read_u16(proto_id, ip + 1u64)
-            vm.frames[fi].ip = ip + 3u64
-            let ename = vm.read_const_str(proto_id, cid)
-            let val = vm.pop()?
-            vm.exports.insert(move ename, val)
+            vm.frames[fi].ip = vm.bind_import(proto_id, ip + 1u64)?
             continue()
         }
 
@@ -1914,17 +1779,6 @@ priv fn Vm.arm_deadline(mut vm: Vm) needs { std.sys.Clock } {
 // Clears execution state abandoned by a failed run.
 priv fn Vm.abandon(mut vm: Vm) {
     // Slots stay put because escaped closures may still refer to them.
-    let restored = false
-    for i in 0..vm.instances.len() {
-        if vm.instances[i].loading {
-            // The outermost failed module holds the entry script's exports.
-            if !restored { std.mem.swap(mut vm.exports, mut vm.instances[i].exports) }
-            restored = true
-            vm.instances[i].exports = Map.new()
-            vm.instances[i].loading = false
-            vm.instances[i].failed = true
-        }
-    }
     vm.stack.clear()
     vm.frames.clear()
     vm.recover_handlers.clear()
@@ -1953,8 +1807,7 @@ priv fn Vm.run_entry(mut vm: Vm, entry_pid: u32) -> Value needs { std.sys.Clock,
 pub fn Vm.eval(mut vm: Vm, source: str) -> Value needs { std.sys.Clock, Host } fails { EsError } {
     vm.check_idle()?
     vm.steps = 0
-    let root = vm.root
-    let entry_pid = vm.append_program(compile(source)?, root)
+    let entry_pid = vm.append_program(compile(source)?)
     vm.run_entry(entry_pid)?
 }
 

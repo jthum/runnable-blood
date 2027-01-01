@@ -29,9 +29,7 @@ pub enum TokKind {
     KwThis,
     KwImport,
     KwFrom,
-    KwExport,
     KwAs,
-    KwWith,
 
     // Delimiters
     LParen,
@@ -281,9 +279,7 @@ pub fn keyword_kind(s: str) -> TokKind {
         "this" => TokKind.KwThis,
         "import" => TokKind.KwImport,
         "from" => TokKind.KwFrom,
-        "export" => TokKind.KwExport,
         "as" => TokKind.KwAs,
-        "with" => TokKind.KwWith,
         _ => TokKind.Ident,
     }
 }

@@ -15,7 +15,6 @@ priv fn repeat_str(s: str, n: u64) -> str {
 priv struct Counter { n: u64 = 0 }
 
 priv layer ProbeHost(c: Shared<Mutex<Counter>>): Host {
-    fn resolve(req: Import) -> Resolved { req.permissive() }
     fn call(call: HostCall, mut vm: Vm) -> Value fails { EsError } {
         if call.name == "probe" {
             let cur = c.with_mutex { s => s.n += 1u64; s.n }
@@ -44,7 +43,7 @@ priv layer ProbeHost(c: Shared<Mutex<Counter>>): Host {
             fail vm.fail_app(o)
         }
         if call.name == "deny_op" {
-            fail EsError.ImportDenied { module: "sec", reason: "permission denied" }
+            fail EsError.Runtime { msg: "permission denied", line: 0, func: "<host>", trace: [] }
         }
         if call.name == "gc_now" {
             vm.gc()
@@ -228,11 +227,10 @@ priv struct GrantState {
 }
 
 priv layer TurinHost(gs: Shared<Mutex<GrantState>>): Host {
-    fn resolve(req: Import) -> Resolved { req.permissive() }
     fn call(call: HostCall, mut vm: Vm) -> Value fails { EsError } {
         if call.module == "grant" && call.name == "use_grant" {
             let ok = gs.with_mutex { s => s.active }
-            if !ok { fail EsError.ImportDenied { module: "grant", reason: "grant expired" } }
+            if !ok { fail EsError.Runtime { msg: "grant expired", line: 0, func: "<host>", trace: [] } }
             return vm.str_val("granted")?
         }
         if call.module == "db" && call.name == "read" {
@@ -240,7 +238,7 @@ priv layer TurinHost(gs: Shared<Mutex<GrantState>>): Host {
             return vm.str_val("row:$n")?
         }
         if call.module == "db" && call.name == "write" {
-            fail EsError.ImportDenied { module: "db", reason: "delegated peer has read-only db access" }
+            fail EsError.Runtime { msg: "delegated peer has read-only db access", line: 0, func: "<host>", trace: [] }
         }
         Value.Null
     }
@@ -262,8 +260,8 @@ test "probes: Turin governed expiry, delegated read-only DB, isolated journal, R
         // Turin Probe 1: Governed peer review — grant expires even when captured in a closure
         let vm1 = Vm.new(Limits.default())
         vm1.mount("grant", ["use_grant"])
-        let _ = vm1.eval(r#"import { use_grant } from "grant"; export let review = fn() => use_grant() else "bypassed";"#)?
-        let rev = vm1.retain(vm1.get_export("review") ?? Value.Null)?
+        let rev_v = vm1.eval(r#"import { use_grant } from "grant"; let review = fn() => use_grant() else "bypassed"; review;"#)?
+        let rev = vm1.retain(rev_v)?
         assert vm1.to_str(vm1.call(vm1.get(rev)?, [])?) == "granted"
         let _ = gs.with_mutex { s => s.active = false; false }
         assert failure(try vm1.call(vm1.get(rev)?, [])).contains("grant expired")
@@ -277,15 +275,15 @@ test "probes: Turin governed expiry, delegated read-only DB, isolated journal, R
         assert failure(try vm2.eval(r#"import { write } from "db"; let w = write; (fn() => w("k", "v"))() else "ignored";"#)).contains("read-only")
 
         // Turin Probe 3: Durable journal — one compiled Program serves two isolated contexts with zero leakage
-        let prog = compile(r#"export fn handle(ctx) { ctx.journal.push(ctx.entry); return ctx.journal.join(","); }"#)?
+        let prog = compile(r#"fn handle(ctx) { ctx.journal.push(ctx.entry); return ctx.journal.join(","); } handle;"#)?
         let ctxA = Vm.new(Limits.default())
         let ctxB = Vm.new(Limits.default())
-        let _ = ctxA.run(prog)?
-        let _ = ctxB.run(prog)?
+        let ha = ctxA.run(prog)?
+        let hb = ctxB.run(prog)?
         let oa = mk_ctx(mut ctxA, "A1")?
         let ob = mk_ctx(mut ctxB, "B1")?
-        assert ctxA.to_str(ctxA.call(ctxA.get_export("handle") ?? Value.Null, [oa])?) == "A1"
-        assert ctxB.to_str(ctxB.call(ctxB.get_export("handle") ?? Value.Null, [ob])?) == "B1"
+        assert ctxA.to_str(ctxA.call(ha, [oa])?) == "A1"
+        assert ctxB.to_str(ctxB.call(hb, [ob])?) == "B1"
     }
 
     // Runway route + CMS publication rule probes (pure script + host contract)
@@ -312,13 +310,6 @@ test "hardening: limits, set_limits, set_root, handles, nesting depth, GC pressu
         high.max_memory_bytes = 65536
         vm.set_limits(high)
         assert vm.str_val(repeat_str("a", 12000))? is .Str(_)
-
-        // set_root clears previous exports
-        vm.set_root("rootA")
-        let _ = vm.eval(r#"export let a = 1;"#)?
-        assert vm.get_export("a").is_some()
-        vm.set_root("rootB")
-        assert vm.get_export("a").is_none()
 
         // Preflight syntax failure resets vm.steps and abandon reclaims memory
         let _ = vm.eval(r#"let i = 0; while (i < 30) { i += 1; }"#)?

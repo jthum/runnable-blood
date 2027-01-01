@@ -211,16 +211,7 @@ priv fn make_case(seed: u64, p: Pool) -> str {
 }
 
 priv layer FuzzHost(move seed: u64, corpus: Vec<str>): runnable.Host {
-    let imports: std.cell.Cell<u64> = std.cell.Cell.new(0u64)
     let calls: std.cell.Cell<u64> = std.cell.Cell.new(0u64)
-    fn resolve(req: runnable.Import) -> runnable.Resolved {
-        let counter = imports.get() + 1u64
-        imports.set(counter)
-        if req.is_mounted { req.permissive() }
-        else if counter > 12u64 { runnable.Resolved.Deny("enough") }
-        else if req.specifier == "mod" { runnable.Resolved.Script { id: "mod", source: .Some("import { send } from 'mail'\nexport const get = send\nexport const run = (z) => ({ ...z, get })") } }
-        else { runnable.Resolved.Script { id: "${req.specifier}#${counter % 3u64}", source: .Some(corpus[(seed + counter) % corpus.len()].clone()) } }
-    }
     fn call(call: runnable.HostCall, mut vm: runnable.Vm) -> runnable.Value fails { runnable.EsError } {
         let n = calls.get() + 1u64
         calls.set(n)
@@ -228,7 +219,7 @@ priv layer FuzzHost(move seed: u64, corpus: Vec<str>): runnable.Host {
         if n <= 20u64 && (seed + n) % 3u64 == 0u64 { vm.gc() }
         if n == 40u64 && seed % 5u64 == 0u64 { fail runnable.EsError.AppFail { msg: "host gave up" } }
         let arr = vm.arr_new()?
-        let who = vm.str_val(call.caller.clone())?
+        let who = vm.str_val(call.module.clone())?
         vm.arr_push(arr, who)?
         if call.args.len() > 0u64 { vm.arr_push(arr, call.args[0])? }
         arr
@@ -268,15 +259,6 @@ priv fn run_case(seed: u64, src: str, p: Pool) -> u64 needs { std.sys.Clock } {
         }
     }
     vm.gc()
-    // Exercise exported functions after the run, as a host would.
-    let keys = vm.exports.keys()
-    for i in 0..keys.len() {
-        let exp = vm.get_export(keys[i]) ?? runnable.Value.Null
-        if exp is .Closure(_) {
-            let outcome2 = provide { FuzzHost(seed, p.corpus) } { try vm.call(exp, [runnable.Value.Num(3.0), exp]) }
-            if outcome2 is .Ok(v) { let _ = vm.to_str(v) }
-        }
-    }
     if outcome.is_ok() { 2u64 } else { 1u64 }
 }
 

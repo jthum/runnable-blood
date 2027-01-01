@@ -26,8 +26,6 @@ pub enum EsError {
     Timeout { limit_ms: u64 },
     ModuleNotMounted { module: str },
     SymbolNotMounted { module: str, symbol: str },
-    CircularImport { module: str },
-    ImportDenied { module: str, reason: str },
     // Recoverable application failure raised by a host call (caught by `else` recovery).
     AppFail { msg: str },
     // Uncaught application failure leaving the VM.
@@ -55,8 +53,6 @@ pub fn EsError.message(e: EsError) -> str {
         .Timeout { limit_ms } => "TimeoutError: exceeded $limit_ms ms",
         .ModuleNotMounted { module } => "ModuleError: module '$module' is not mounted",
         .SymbolNotMounted { module, symbol } => "ModuleError: '$symbol' is not exported by '$module'",
-        .CircularImport { module } => "ModuleError: circular import of '$module'",
-        .ImportDenied { module, reason } => "ModuleError: import of '$module' denied: $reason",
         .AppFail { msg } => "ApplicationFailure: $msg",
         .Failed { msg, line, func, trace } => "Failure at $func (line $line): $msg${format_trace(trace)}",
     }

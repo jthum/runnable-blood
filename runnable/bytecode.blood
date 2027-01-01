@@ -61,7 +61,6 @@ pub const OP_POP_RECOVER: u8 = 71
 pub const OP_FAIL: u8 = 72
 
 pub const OP_IMPORT: u8 = 80
-pub const OP_EXPORT: u8 = 81
 
 pub enum ConstVal {
     Num(f64),
@@ -200,7 +199,6 @@ pub struct Proto {
     pub chunk: Chunk,
     pub captures: Vec<CaptureDesc>,
     pub proto_base: u32,
-    pub module: u32 = 0,
 }
 
 pub struct Program {
@@ -228,6 +226,5 @@ pub fn Proto.clone_with_base(p: Proto, base: u32) -> Proto {
         chunk: Chunk { code: move code, consts: move consts, lines: move lines },
         captures: move caps,
         proto_base: base,
-        module: p.module,
     }
 }
