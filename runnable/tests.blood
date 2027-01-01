@@ -381,3 +381,39 @@ test "restored: sort, sortBy, type(), Unicode case, and string budget charging" 
         assert vm.to_str(vm.eval(r#""héllo 日本語 world".replace("日本語", "Runnable");"#)?) == "héllo Runnable world"
     }
 }
+
+test "review: host-function callbacks for array methods, recovery, and string comparison budgets" {
+    let c = Shared.new_mutex(Counter {})
+    defer c.release_mutex()
+    provide { std.sys.Clock.Fixed, ProbeHost(c) } {
+        let vm = Vm.new(Limits.default())
+        vm.mount("test", ["probe", "round", "app_fail_str", "deny_op"])
+        // Host functions imported as capabilities work as array callbacks
+        assert vm.to_str(vm.eval(r#"import { probe } from "test"; [1, 2].map(probe).join(",");"#)?) == "1,2"
+        assert vm.to_str(vm.eval(r#"import { round } from "test"; [1.26, 2.5].map(round).join(",");"#)?) == "1,3"
+        assert vm.to_str(vm.eval(r#"import { probe } from "test"; [3, 1, 2].sortBy(probe).join(",");"#)?) == "3,1,2"
+        assert vm.to_str(vm.eval(r#"import { probe } from "test"; [1, 2, 3].filter(fn (x) => [x].some(probe)).join(",");"#)?) == "1,2,3"
+        assert vm.to_str(vm.eval(r#"import { probe } from "test"; [[].map(probe).length, [1, 2].reduce(probe, 10)].join(",");"#)?) == "0,12"
+        // Recoverable host failure inside a host callback reaches the nearest else
+        assert vm.to_str(vm.eval(r#"import { app_fail_str } from "test"; [1, 2].map(app_fail_str) else "rec";"#)?) == "rec"
+        assert vm.to_str(vm.eval(r#"import { app_fail_str } from "test"; [1, 2].map(fn (x) => [1].map(app_fail_str)) else "rec2";"#)?) == "rec2"
+        assert failure(try vm.eval(r#"import { app_fail_str } from "test"; [1, 2].map(app_fail_str);"#)).contains("host_missing")
+        // Terminal host errors stay terminal
+        assert failure(try vm.eval(r#"import { deny_op } from "test"; [1, 2].map(deny_op) else "rec";"#)).contains("permission denied")
+        // The VM stays usable afterwards
+        assert vm.to_str(vm.eval(r#"import { probe } from "test"; [1, 2].every(probe);"#)?) == "true"
+
+        // String comparisons are charged by length: long equal-prefix strings exhaust a tiny budget
+        let big = repeat_str("a", 200000)
+        let eq_vm = Vm.new(Limits { max_steps: 2000 })
+        assert failure(try eq_vm.eval("let a = \"${big}x\"; let b = \"${big}y\"; let i = 0; while (i < 50) { let e = a == b; i += 1; } i;")).contains("StepLimit")
+        let lt_vm = Vm.new(Limits { max_steps: 2000 })
+        assert failure(try lt_vm.eval("let a = \"${big}x\"; let b = \"${big}y\"; let i = 0; while (i < 50) { let e = a < b; i += 1; } i;")).contains("StepLimit")
+        let in_vm = Vm.new(Limits { max_steps: 2000 })
+        assert failure(try in_vm.eval("let a = \"${big}x\"; let xs = [\"${big}y\"]; let i = 0; while (i < 50) { let e = xs.includes(a); i += 1; } i;")).contains("StepLimit")
+        let so_vm = Vm.new(Limits { max_steps: 2000 })
+        assert failure(try so_vm.eval("let a = \"${big}x\"; [\"${big}y\", a, \"${big}z\", a].sort();")).contains("StepLimit")
+        // Short strings and identical ids are unaffected
+        assert vm.to_str(vm.eval(r#"let a = "abc"; [a == "abc", a != "abd", a < "abd", ["x", "abc"].includes(a)].join(",");"#)?) == "true,true,true,true"
+    }
+}

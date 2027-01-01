@@ -41,6 +41,7 @@ priv struct CallbackIter {
     out_id: u32,
     has_out: bool,
     cb_id: u32,
+    cb_host: bool,
     idx: u64,
     len: u64,
     acc: Value,
@@ -134,8 +135,6 @@ pub fn Vm.set_limits(mut vm: Vm, limits: Limits) {
     }
 }
 
-/// Sets the instance id of entry scripts run from now on (default "main")
-/// and clears exports from the previous root.
 /// Constructs a recoverable application failure carrying a script value (e.g. a
 /// structured error object) that enclosing `else` recovery blocks can inspect.
 pub fn Vm.fail_app(mut vm: Vm, val: Value) -> EsError {
@@ -225,7 +224,7 @@ pub fn Vm.gc(mut vm: Vm) {
         let it = vm.iters[i]
         roots.push(Value.Array(it.src_id))
         if it.has_out { roots.push(Value.Array(it.out_id)) }
-        roots.push(Value.Closure(it.cb_id))
+        if !it.cb_host { roots.push(Value.Closure(it.cb_id)) }
         roots.push(it.acc)
     }
     vm.heap.mark_sweep(move roots)
@@ -344,7 +343,7 @@ pub fn Vm.to_json(vm: Vm, v: Value) -> str fails { EsError } {
     json_stringify_depth(v, vm.heap, 0u64)?
 }
 
-// --- Internal Stack / Upvalue / Program Helpers ---
+// --- Internal Stack / Program Helpers ---
 
 priv fn Vm.append_program(mut vm: Vm, move prog: Program) -> u32 {
     let base = vm.protos.len().to_u32()
@@ -565,9 +564,7 @@ priv fn Vm.invoke_value(
     }
 }
 
-// Calls a callback with one or two arguments. Script closures receive their
-// arguments straight on the value stack, so no argument Vec is allocated per call;
-// host functions and non-callables go through invoke_value unchanged.
+// Pushes the next callback invocation of the top CallbackIter onto the value stack.
 priv fn Vm.push_iter_step(mut vm: Vm) fails { EsError } {
     let idx_top = vm.iters.len() - 1u64
     let it = vm.iters[idx_top]
@@ -596,6 +593,7 @@ priv fn Vm.try_start_array_iter(
     method: str,
     aid: u32,
     cb_id: u32,
+    cb_host: bool,
     start: u64,
     argc: u64,
 ) -> bool fails { EsError } {
@@ -629,11 +627,12 @@ priv fn Vm.try_start_array_iter(
                 out_id: out_id,
                 has_out: true,
                 cb_id: cb_id,
+                cb_host: cb_host,
                 idx: 0u64,
                 len: n,
                 acc: Value.Null,
             })
-            vm.push_iter_step()?
+            if !cb_host { vm.push_iter_step()? }
             return true
         }
         .Find | .Some | .Every => {
@@ -656,11 +655,12 @@ priv fn Vm.try_start_array_iter(
                 out_id: 0u32,
                 has_out: false,
                 cb_id: cb_id,
+                cb_host: cb_host,
                 idx: 0u64,
                 len: n,
                 acc: Value.Null,
             })
-            vm.push_iter_step()?
+            if !cb_host { vm.push_iter_step()? }
             return true
         }
         .Reduce => {
@@ -687,13 +687,51 @@ priv fn Vm.try_start_array_iter(
                 out_id: 0u32,
                 has_out: false,
                 cb_id: cb_id,
+                cb_host: cb_host,
                 idx: init_idx,
                 len: n,
                 acc: init_acc,
             })
-            vm.push_iter_step()?
+            if !cb_host { vm.push_iter_step()? }
             return true
         }
+    }
+}
+
+// Drives a CallbackIter whose callback is a host function. Host calls return
+// directly, so no closure frame is pushed; the loop runs the same per-element
+// step logic as script callbacks.
+priv fn Vm.run_host_iter(mut vm: Vm) -> ExecOut needs { std.sys.Clock, Host } fails { EsError } {
+    let depth = vm.iters.len()
+    loop () {
+        let top = vm.iters.len() - 1u64
+        let it = vm.iters[top]
+        let elem = vm.heap.arr_get(it.src_id, it.idx)
+        let arg_start = vm.stack.len()
+        let argc = if it.kind is .Reduce {
+            vm.push(it.acc)
+            vm.push(elem)
+            2u64
+        } else {
+            if it.kind is .Filter || it.kind is .Find { vm.iters[top].acc = elem }
+            vm.push(elem)
+            1u64
+        }
+        let ho = vm.call_host(it.cb_id, arg_start, argc)?
+        vm.truncate_stack(arg_start)
+        if ho.failed {
+            let _ = vm.raise_failure(ho.val)?
+            // Recovery unwound this iteration (and maybe outer ones).
+            if vm.iters.len() < depth || (vm.iters.len() == depth && !(vm.iters[depth - 1u64].cb_host && vm.iters[depth - 1u64].cb_id == it.cb_id)) {
+                return ExecOut { val: Value.Null, unwound: true }
+            }
+            continue()
+        }
+        vm.step_array_iter(ho.val)?
+        if vm.iters.len() < depth {
+            return ExecOut { val: vm.peek(0u64)?, unwound: false }
+        }
+        continue()
     }
 }
 
@@ -752,7 +790,7 @@ priv fn Vm.step_array_iter(mut vm: Vm, res: Value) needs { std.sys.Clock } fails
         let next_idx = it.idx + 1u64
         if next_idx < it.len {
             vm.iters[top].idx = next_idx
-            vm.push_iter_step()?
+            if !it.cb_host { vm.push_iter_step()? }
             return
         }
         final_val = match it.kind {
@@ -769,7 +807,7 @@ priv fn Vm.step_array_iter(mut vm: Vm, res: Value) needs { std.sys.Clock } fails
     vm.push(final_val)
 }
 
-priv fn to_array_index(v: Value, h: Heap) -> Option<u64> {
+priv fn to_array_index(v: Value) -> Option<u64> {
     match v {
         .Num(n) => {
             if !std.f64.is_nan(n) && !std.f64.is_infinite(n) && n >= 0.0 && n <= 4294967294.0 && std.f64.trunc(n) == n {
@@ -895,7 +933,9 @@ priv fn Vm.call_builtin(
                 let n = vm.heap.arr_len(aid)
                 let found = loop (i: u64 = 0) {
                     if i >= n { break false }
-                    if vm.heap.arr_get(aid, i).strict_eq(target, vm.heap) { break true }
+                    let it = vm.heap.arr_get(aid, i)
+                    vm.charge_str_cmp(it, target)?
+                    if it.strict_eq(target, vm.heap) { break true }
                     continue(i + 1u64)
                 }
                 return ExecOut { val: Value.Bool(found), unwound: false }
@@ -1075,6 +1115,14 @@ priv fn Vm.check_deadline(vm: Vm) needs { std.sys.Clock } fails { EsError } {
     }
 }
 
+// Charges the bytes a structural string comparison may scan: comparing two
+// strings is O(length), so a single step would not bound the work.
+priv fn Vm.charge_str_cmp(mut vm: Vm, a: Value, b: Value) needs { std.sys.Clock } fails { EsError } {
+    if a is .Str(x) && b is .Str(y) && x != y {
+        vm.charge_work(vm.heap.str_len(x) + vm.heap.str_len(y))?
+    }
+}
+
 // Charges work done natively: one step per 256 bytes touched. Unlike the
 // interpreter's safepoint this never collects, so locals may hold values.
 priv fn Vm.charge_work(mut vm: Vm, bytes: u64) needs { std.sys.Clock } fails { EsError } {
@@ -1237,12 +1285,14 @@ priv fn Vm.exec_loop(
         if op == OP_EQ {
             let b = vm.pop()?
             let a = vm.pop()?
+            vm.charge_str_cmp(a, b)?
             vm.push(Value.Bool(a.strict_eq(b, vm.heap)))
             continue()
         }
         if op == OP_NEQ {
             let b = vm.pop()?
             let a = vm.pop()?
+            vm.charge_str_cmp(a, b)?
             vm.push(Value.Bool(!a.strict_eq(b, vm.heap)))
             continue()
         }
@@ -1256,6 +1306,7 @@ priv fn Vm.exec_loop(
                     else { x >= y }
                 vm.push(Value.Bool(r))
             } else if a is .Str(sx) && b is .Str(sy) {
+                vm.charge_work(vm.heap.str_len(sx) + vm.heap.str_len(sy))?
                 let ord = std.text.cmp(vm.heap.get_str(sx), vm.heap.get_str(sy))
                 let r = match ord {
                     .Less => op == OP_LT || op == OP_LTE,
@@ -1438,12 +1489,12 @@ priv fn Vm.exec_loop(
             let target = vm.pop()?
             let res = match target {
                 .Array(aid) => {
-                    if to_array_index(idx_v, vm.heap) is .Some(u) { vm.heap.arr_get(aid, u) }
+                    if to_array_index(idx_v) is .Some(u) { vm.heap.arr_get(aid, u) }
                     else { Value.Null }
                 }
                 .Object(oid) => vm.heap.obj_get(oid, idx_v.stringify(vm.heap)?),
                 .Str(sid) => {
-                    if to_array_index(idx_v, vm.heap) is .Some(u) {
+                    if to_array_index(idx_v) is .Some(u) {
                         if u >= 256u64 { vm.charge_work(vm.heap.str_len(sid))? }
                         let ch = if vm.heap.strings.get_view(sid.to_u64()) is .Some(s) {
                             let off = if u < s.len() { char_offset(s, u) } else { s.len() }
@@ -1463,7 +1514,7 @@ priv fn Vm.exec_loop(
             let target = vm.pop()?
             match target {
                 .Array(aid) => {
-                    if to_array_index(idx_v, vm.heap) is .Some(u) {
+                    if to_array_index(idx_v) is .Some(u) {
                         let len = vm.heap.arr_len(aid)
                         vm.heap.arr_set(aid, u, val)?
                         if vm.heap.arr_len(aid) > len + 16u64 { vm.charge_work((vm.heap.arr_len(aid) - len) * 16u64)? }
@@ -1577,7 +1628,19 @@ priv fn Vm.exec_loop(
             }
             if recv is .Array(aid) && argc >= 1u64 {
                 if vm.stack[start] is .Closure(cb_id) {
-                    if vm.try_start_array_iter(method, aid, cb_id, start, argc)? {
+                    if vm.try_start_array_iter(method, aid, cb_id, false, start, argc)? {
+                        continue()
+                    }
+                }
+                if vm.stack[start] is .HostFn(cb_hid) {
+                    let before = vm.iters.len()
+                    if vm.try_start_array_iter(method, aid, cb_hid, true, start, argc)? {
+                        if vm.iters.len() > before {
+                            let hout = vm.run_host_iter()?
+                            if hout.unwound {
+                                if vm.frames.len() <= target_depth { return hout }
+                            }
+                        }
                         continue()
                     }
                 }
@@ -1799,6 +1862,7 @@ priv fn Vm.stable_sort_by_keys(mut vm: Vm, items_id: u32, keys_id: u32) -> Value
                         let b = match kr { .Num(x) => x, _ => 0.0 }
                         a > b
                     } else {
+                        vm.charge_str_cmp(kl, kr)?
                         let sa = match kl { .Str(id) => vm.heap.get_str(id), _ => "" }
                         let sb = match kr { .Str(id) => vm.heap.get_str(id), _ => "" }
                         str_gt(sa, sb)
