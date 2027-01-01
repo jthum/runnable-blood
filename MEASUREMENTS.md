@@ -569,3 +569,44 @@ All binary sizes are measured with `blood build --release --opt z --lto full --s
 - **Conformance:** **1 suite, 34/34 cases** passed.
 - **Fuzzer (normal):** **20,000/20,000 cases** (seed 1): 18,979 compiled (94.89%), 18,232 completed (91.16%), 0 crashes, 0 slow cases.
 - **Fuzzer (`--gc-stress`):** **20,000/20,000 cases** (seed 1): 18,979 compiled (94.89%), 18,232 completed (91.16%), 0 crashes, 0 slow cases (1 s release).
+
+
+---
+
+## 15. Blood `0.0.30` Upgrade & Final Lifetime Correctness Pass
+
+Toolchain: `blood 0.0.30 (#b47e811c, store vintage #0a10e4f8)` (zero code changes required from `0.0.28`).
+
+### 15.1 Incremental Binary Size Deltas (`--release --opt z --lto full --strip-blame`, stripped)
+
+| Step | Toolchain | `min_host_without` | `min_host_with_final` (inc) | File Δ / `.text` Δ | `min_host_with_bindings` (inc) | File Δ / `.text` Δ |
+|---|---|---:|---:|---:|---:|---:|
+| Pre-upgrade (`7d83bdc`) | 0.0.28 | 59,568 B | 284,848 B (225,280 B / 220 KiB) | — | 297,136 B (237,568 B / 232 KiB) | — |
+| Step 0: Blood `0.0.30` upgrade (`3882d43`) | 0.0.30 | **71,936 B** | **272,640 B** (**200,704 B / 196 KiB**) | -12,208 B total (-24 KiB inc) | **284,928 B** (**212,992 B / 208 KiB**) | -12,208 B total (-24 KiB inc) |
+| + Items 1, 3, 4, 5 (mandatory scopes, retirement, 4a/4b/4c, `gc_if_grown`) | 0.0.30 | 71,936 B | 272,640 B (196 KiB) | **+0 B** (+304 B `.text`) | 284,928 B (208 KiB) | **+0 B** (+624 B `.text`) |
+| + Item 2 (deterministic 24 B `HostValue`, final) | 0.0.30 | 71,936 B | **272,640 B** (**196 KiB**) | **+0 B** (-272 B `.text`) | **284,928 B** (**208 KiB**) | **+0 B** (+440 B `.text`) |
+
+### 15.2 `pass_bench` Medians (ns, `--release`)
+
+| Workload | `0.0.28` (`7d83bdc`) | `0.0.30` (`3882d43`) | `0.0.30` final (`01d6cec`) | Upgrade Δ | Correctness-pass Δ |
+|---|---:|---:|---:|---:|---:|
+| `compile_1000` | 4,243,842 | 3,930,104 | 3,856,166 | -7.4% | -1.9% |
+| `warm_run_1000` | 3,687,115 | 3,437,542 | 2,718,956 | -6.8% | -20.9% |
+| `empty_run_2000` | 122,856 | 120,443 | 118,459 | -2.0% | -1.6% |
+| `fn_call_50k` | 7,221,215 | 7,240,979 | 7,205,511 | +0.3% | -0.5% |
+| `host_call_10k` | 1,539,318 | 1,365,074 | 1,430,154 | -11.3% | +4.8% (~6 ns/call) |
+| `prop_rw_50k` | 7,540,731 | 7,624,160 | 7,648,120 | +1.1% | +0.3% |
+| `arr_iter_50k` | 6,928,035 | 6,890,817 | 7,044,788 | -0.5% | +2.2% |
+| `closure_20k` | 3,975,150 | 3,990,881 | 3,867,797 | +0.4% | -3.1% |
+| `collection_hof_100` | 2,431,889 | 2,005,643 | 2,028,287 | -17.5% | +1.1% |
+| `sort_nums_100` | 1,183,884 | 1,002,988 | 1,091,133 | -15.3% | +8.8% |
+| `str_ops_500` | 913,907 | 793,434 | 799,078 | -13.2% | +0.7% |
+| `gc_cycle_200` | 13,880,633 | 13,908,611 | 14,044,332 | +0.2% | +1.0% |
+| `vm_lifecycle_2000` | 575,466 | 562,598 | 535,686 | -2.2% | -4.8% |
+
+### 15.3 Final Verification (Blood `0.0.30`)
+
+- **Unit tests:** **20/20 suites** passed (including mandatory scopes, `root_in_scope` GC accounting on success/failure, `obj_get`/`get` parent-overwrite lifetime, `MAX_LIVE_GEN` slot retirement, deterministic cross-VM rejection, and `gc_if_grown`).
+- **Conformance:** **1 suite, 34/34 cases** passed.
+- **Fuzzer (normal):** **20,000/20,000 cases** (seed 1: 18,979 compiled, 18,232 completed, 0 slow).
+- **Fuzzer (`--gc-stress`):** **20,000/20,000 cases** (seed 1: 18,979 compiled, 18,232 completed, 0 slow).

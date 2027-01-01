@@ -98,10 +98,12 @@ Strings are stored as UTF-8. String `length`, indexing, and `slice()` count Unic
 
 ### Safe embedding contract
 
-- **Temporary values (`Scope`):** Any heap-allocated `Value` (`Str`, `Array`, `Object`, `Closure`) created by the host or returned from `eval` / `eval_with` / `run` / `run_with` / `call` is only rooted for the duration of an active `Scope`. Open one with `let s = vm.enter_scope(); defer vm.exit_scope(move s)` before building inputs or inspecting outputs. `Scope` is a `linear struct`, so Blood enforces cleanup on every exit path (normal return, `?`, compile error, app failure, or terminal limit). Ordinary script allocations inside `exec_loop` are never added to `Scope`.
-- **Internal protection:** `Vm.namespace`, `Vm.run_with`, `Vm.eval_with`, and `Host.call` open internal scopes automatically so intermediate values and resolved entry arguments cannot be collected mid-construction or during program loading.
-- **Persistent values (`Handle`):** To keep a value alive past `exit_scope` (across requests or explicit `vm.gc()`), call `let h = vm.retain(val)?`, read it back inside a scope with `vm.get(h)?`, and release it with `vm.release(h)?`.
-- **Stale and cross-VM rejection:** Every heap `Value` carries a 32-bit slot generation (packed into `Value`'s 16-byte layout) seeded per VM. Collected, slot-reused, released, and cross-VM references are rejected with `EsError.Runtime` across all host APIs (`obj_get`, `obj_set`, `arr_push`, `as_str`, `to_json`, `retain`, `call`, `run_with`, `eval_with`, `Host.call`), and `to_str` returns `"<stale>"`. Never silently aliases another heap object.
+- **Mandatory scopes (`Scope`):** An active `Scope` (`let s = vm.enter_scope(); defer vm.exit_scope(move s)`) is **required** for host-created heap values (`str_val`, `obj_new`, `arr_new`, `namespace` — rejected before allocation if missing) and for heap-backed results from `eval`, `eval_with`, `run`, `run_with`, `call`, `obj_get`, and `get`. Plain scalar values (`HostValue.null()`, `HostValue.bool(b)`, `HostValue.num(n)`) and `Vm.host_fn` require no scope. `Scope` is a `linear struct`, enforcing cleanup on every exit path; closing a scope on the wrong VM or out of LIFO order traps immediately instead of stranding roots. Ordinary script allocations in `exec_loop` never touch `Scope`.
+- **Independent extraction lifetimes:** Heap values extracted via `Vm.obj_get` or `Vm.get` are independently rooted in the active `Scope`, so they remain valid until `exit_scope` even if the parent property is overwritten or the `Handle` is released.
+- **Internal protection:** `Vm.namespace`, `Vm.run_with`, `Vm.eval_with`, and `Host.call` maintain automatic internal scopes for intermediate values and binding preparation.
+- **Persistent values (`Handle`):** To keep a value alive past `exit_scope` or explicit `vm.gc()`, call `let h = vm.retain(val)?`, read it back inside a scope with `vm.get(h)?`, and release it with `vm.release(h)?`.
+- **Deterministic cross-VM & stale-reference rejection:** The host API uses `HostValue` (24 B, carrying deterministic 64-bit VM ownership + the 16-byte internal `Value`, unforgeable by hosts). Internal script execution uses the 16-byte `Value` with zero ownership checks in `exec_loop`. Collected, retired, slot-reused, released, and cross-VM references are deterministically rejected across all host APIs, and `to_str` returns `"<stale>"`. Slots reaching `MAX_LIVE_GEN` (`0xFFFFFFFD`) are permanently retired rather than wrapping or trapping.
+- **Collection & bindings guidance:** Use `vm.gc_if_grown(65536)` between invocations on warm VMs to collect conditionally once 64 KiB of new garbage accumulates above the surviving live working set. Inspect `Program.bindings` / `Program.imports` and supply only referenced bindings per invocation.
 - **Non-reentrant:** Calling `eval`/`run`/`call` on a `Vm` from inside its own `Host.call` is rejected.
 
 ```blood
@@ -117,6 +119,7 @@ b.provide("mail", vm.namespace("mail", ["send"])?)
 let out = vm.run_with(prog, b)?   // rooted in `s` until exit_scope
 let json = vm.to_json(out)?       // safe even if GC ran
 let keep = vm.retain(out)?        // survives past exit_scope & vm.gc()
+// After exit_scope: vm.gc_if_grown(65536)
 ```
 
 ### Memory cap
@@ -131,14 +134,14 @@ let keep = vm.retain(out)?        // survives past exit_scope & vm.gc()
 
 ### Binary size
 
-The stripped size-optimized plain host with Runnable (`min_host_with_final`) is **284,848 B** (**225,280 B / 220 KiB** incremental over `min_host_without` 59,568 B; **+4,096 B / +4 KiB** vs `host-bindings`). A host exercising `compile_with`, `Bindings`, `Vm.namespace`, `Vm.host_fn`, and `Vm.run_with` (`min_host_with_bindings`) is **297,136 B** (**237,568 B / 232 KiB** incremental over `min_host_without`; **+4,096 B / +4 KiB** vs `host-bindings`). Historical/alternative `host-plain` measurements are retained in [`MEASUREMENTS.md`](MEASUREMENTS.md).
+Under Blood `0.0.30` (`--release --opt z --lto full --strip-blame`, stripped), the plain host with Runnable (`min_host_with_final`) is **272,640 B** (**200,704 B / 196 KiB** incremental over `min_host_without` 71,936 B). A host exercising `compile_with`, `Bindings`, `Vm.namespace`, `Vm.host_fn`, `Scope`, and `Vm.run_with` (`min_host_with_bindings`) is **284,928 B** (**212,992 B / 208 KiB** incremental over `min_host_without`). Historical `0.0.28` and `host-plain` measurements are retained in [`MEASUREMENTS.md`](MEASUREMENTS.md).
 
 ## Building & running
 
 Requires **Blood `0.0.30`**. Run each command from the repository root.
 
 ```bash
-# Unit tests (18 suites)
+# Unit tests (20 suites)
 (cd runnable && blood test)
 
 # Conformance suite (34 .rn cases)
