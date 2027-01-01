@@ -10,15 +10,14 @@ namespace runnable_benches
 // ---------- Workload A: order.created hook (cold and warm) ----------
 
 priv fn order_hook_script() -> str {
-    "import { on } from \"hooks\";\n"
-        .concat("import { send } from \"mail\";\n\n")
-        .concat("on(\"order.created\", fn(order) {\n")
+    "import hooks, mail;\n\n"
+        .concat("hooks.on(\"order.created\", fn(order) {\n")
         .concat("  let tier = order.customer?.tier ?? \"standard\";\n")
         .concat("  let digital = order.items\n")
         .concat("    .filter(this.kind == \"digital\")\n")
         .concat("    .map(this.name);\n\n")
         .concat("  if (digital.length > 0 && tier == \"vip\") {\n")
-        .concat("    send({\n")
+        .concat("    mail.send({\n")
         .concat("      to: order.customer.email,\n")
         .concat("      subject: \"Your $${digital.length} downloads are ready\",\n")
         .concat("      body: \"Items: $${digital.join(\", \")}\",\n")
@@ -92,9 +91,10 @@ priv fn bench_order_with(iters: u64, rec: Shared<Mutex<Recorder>>) -> str needs 
     loop (i: u64 = 0) {
         if i >= iters { break }
         let vm = runnable.Vm.new(runnable.Limits.default())
-        vm.mount("hooks", ["on"])
-        vm.mount("mail", ["send"])
-        let _ = vm.eval(src)?
+        let b = runnable.Bindings.new()
+        b.provide("hooks", vm.namespace("hooks", ["on"])?)
+        b.provide("mail", vm.namespace("mail", ["send"])?)
+        let _ = vm.eval_with(src, b)?
         let cb = vm.get(recorded_cb(rec)?)?
         let order = build_order(mut vm, "ada@example.com", .Some("vip"), [
             ("digital", "Blood Pocket Guide"),
@@ -109,9 +109,10 @@ priv fn bench_order_with(iters: u64, rec: Shared<Mutex<Recorder>>) -> str needs 
 
     // Warm: compile once, invoke the hook N times in one VM.
     let vm = runnable.Vm.new(runnable.Limits { max_steps: 100000, max_memory_bytes: 65536, max_call_depth: 64, max_duration_ms: 0 })
-    vm.mount("hooks", ["on"])
-    vm.mount("mail", ["send"])
-    let _ = vm.eval(src)?
+    let b = runnable.Bindings.new()
+    b.provide("hooks", vm.namespace("hooks", ["on"])?)
+    b.provide("mail", vm.namespace("mail", ["send"])?)
+    let _ = vm.eval_with(src, b)?
     let order = build_order(mut vm, "ada@example.com", .Some("vip"), [
         ("digital", "Blood Pocket Guide"),
         ("physical", "Coffee Mug"),

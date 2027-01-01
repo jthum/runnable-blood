@@ -303,7 +303,7 @@ priv fn wrap_fn(name: str, body: str) -> str {
 priv fn gen_program(mut r: Rng) -> str {
     let count = 3u64 + r.below(6u64)
     let body = generated_body(mut r, count)
-    "import { send as emit, reject as deny } from \"mail\";\n${wrap_fn("fz_main", body)}fz_main();\n"
+    "import mail/send as emit, mail/reject as deny;\n${wrap_fn("fz_main", body)}fz_main();\n"
 }
 
 priv fn alnum(b: u8) -> bool {
@@ -417,7 +417,7 @@ priv fn mutate(mut r: Rng, p: Pool) -> str {
     let from_generated = r.below(4u64) == 0u64
     let src = if from_generated {
         let g = gen_program(mut r)
-        let prefix = "import { send as emit, reject as deny } from \"mail\";\n"
+        let prefix = "import mail/send as emit, mail/reject as deny;\n"
         g[prefix.len()..g.len()].clone()
     } else {
         r.pick(p.corpus)
@@ -428,8 +428,8 @@ priv fn mutate(mut r: Rng, p: Pool) -> str {
     }
     let extra = generated_body(mut r, 1u64 + r.below(2u64))
     let wrapped = wrap_fn("fz_extra", extra)
-    let out = "import { send as emit, reject as deny } from \"mail\";\n"
-    if r.below(3u64) == 0u64 && !src.contains("import {") {
+    let out = "import mail/send as emit, mail/reject as deny;\n"
+    if r.below(3u64) == 0u64 && !src.contains("import ") {
         out.push(wrap_fn("fz_corpus", "${src}\nreturn null;\n"))
         out.push("fz_corpus();\n")
     } else {
@@ -523,9 +523,12 @@ priv fn invalid(mut r: Rng, p: Pool) -> str {
     r.pick(["const c = 1;",
         "let x = 1; { const c = x; }",
         "let x = 1; fn change() { x = 2; } change();",
-        "{ import { send } from \"mail\"; }",
-        "import { missing } from \"mail\";",
-        "import { send } from \"unmounted\";",
+        "{ import mail; }",
+        "import { send } from \"mail\";",
+        "import mail/missing;",
+        "import unmounted;",
+        "import mail, mail;",
+        "fz_host = 1;",
         "for (x in { a: 1 }) {}",
         "for (k, v in 42) {}",
         "[1, \"2\"].sort();",
@@ -654,9 +657,16 @@ priv fn broken() {
 }
 
 priv fn new_vm(limits: runnable.Limits) -> runnable.Vm {
-    let vm = runnable.Vm.new(limits)
-    vm.mount("mail", ["send", "reject"])
-    vm
+    runnable.Vm.new(limits)
+}
+
+priv fn fuzz_bindings(mut vm: runnable.Vm) -> runnable.Bindings fails { runnable.EsError } {
+    let b = runnable.Bindings.new()
+    b.inject("fz_host", runnable.Value.Num(42.0))
+    b.provide("mail", vm.namespace("mail", ["send", "reject"])?)
+    b.provide("mail/send", vm.host_fn("mail", "send")?)
+    b.provide("mail/reject", vm.host_fn("mail", "reject")?)
+    b
 }
 
 priv fn normal_limits() -> runnable.Limits {
@@ -707,17 +717,27 @@ priv fn run_case(seed: u64, src: str) -> u64 needs { std.sys.Clock } {
         check_limit(seed, 1u64)
         check_limit(seed, 2u64)
     }
-    let prog = match try runnable.compile(src) {
+    let prog = match try runnable.compile_with(src, ["fz_host"]) {
         .Ok(prog) => move prog,
         .Err(e) => {
             let _ = e.message()
-            let failed = provide { FuzzHost(seed) } { try vm.eval(src) }
+            let failed = provide { FuzzHost(seed) } {
+                try {
+                    let fb = fuzz_bindings(mut vm)?
+                    vm.eval_with(src, fb)?
+                }
+            }
             if failed.is_ok() { broken() }
             check_reuse(mut vm, seed)
             return 0u64
         }
     }
-    let outcome = provide { FuzzHost(seed) } { try vm.run(prog) }
+    let outcome = provide { FuzzHost(seed) } {
+        try {
+            let fb = fuzz_bindings(mut vm)?
+            vm.run_with(prog, fb)?
+        }
+    }
     if vm.memory_used() > limits.max_memory_bytes { broken() }
     let timed_out = match outcome {
         .Err(e) => e.message().starts_with("TimeoutError:")

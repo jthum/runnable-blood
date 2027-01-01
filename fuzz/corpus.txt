@@ -207,7 +207,9 @@ let desc = items.sortBy(-this.p).map(this.id).join(",");
 "${asc}|${desc}";
 ////
 // expect: unicode and key-value iteration
-import { send as seed_emit } from "mail";
+import mail/send as seed_emit;
+import mail;
+let fz_v = fz_host + 1; fz_v;
 let data = { "café": "ÉCOLE", second: "日本語😀", third: "αβγ" };
 let out = [];
 for (k, v in data) { out.push(k + ":" + v.toLowerCase()); }

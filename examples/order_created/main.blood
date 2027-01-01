@@ -1,15 +1,14 @@
 namespace order_created
 
 priv fn order_hook_script() -> str {
-    "import { on } from \"hooks\";\n"
-        .concat("import { send } from \"mail\";\n\n")
-        .concat("on(\"order.created\", fn(order) {\n")
+    "import hooks, mail;\n\n"
+        .concat("hooks.on(\"order.created\", fn(order) {\n")
         .concat("  let tier = order.customer?.tier ?? \"standard\";\n")
         .concat("  let digital = order.items\n")
         .concat("    .filter(this.kind == \"digital\")\n")
         .concat("    .map(this.name);\n\n")
         .concat("  if (digital.length > 0 && tier == \"vip\") {\n")
-        .concat("    send({\n")
+        .concat("    mail.send({\n")
         .concat("      to: order.customer.email,\n")
         .concat("      subject: \"Your $${digital.length} downloads are ready\",\n")
         .concat("      body: \"Items: $${digital.join(\", \")}\",\n")
@@ -71,9 +70,10 @@ priv layer Shop.Host(shop: Shared<Mutex<Shop>>): runnable.Host {
 }
 
 priv fn order_report(mut vm: runnable.Vm, shop: Shared<Mutex<Shop>>) -> str needs { std.sys.Clock, runnable.Host } fails { runnable.EsError } {
-    vm.mount("hooks", ["on"])
-    vm.mount("mail", ["send"])
-    let _ = vm.eval(order_hook_script())?
+    let b = runnable.Bindings.new()
+    b.provide("hooks", vm.namespace("hooks", ["on"])?)
+    b.provide("mail", vm.namespace("mail", ["send"])?)
+    let _ = vm.eval_with(order_hook_script(), b)?
     let .Some(cb) = shop.with_mutex() { s => s.hooks.get_cloned_str("order.created") } else { return "no hook registered\n" }
 
     let vip_order = build_order(mut vm, "ada@example.com", .Some("vip"), [
