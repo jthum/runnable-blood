@@ -147,3 +147,91 @@ Measured on `min_host_with_final` (`--release --opt z --lto full --strip-blame`,
 | Recovery success `else` (50 × 1,000) | 11.97 ms (239 ns/call) | **13.32 ms** (266 ns/call) | 1.11× |
 | Recovery failure `fail` (50 × 1,000) | 11.22 ms (224 ns/call) | **11.33 ms** (227 ns/call) | 1.01× (parity) |
 | Memory peak / retained (200 reqs) | 341,600 B / 0 B | **341,600 B / 0 B** | identical |
+
+
+---
+
+## 9. Efficiency & Baseline Pass (`1b54e04` → final, 2027-01-01)
+
+**Toolchain:** `blood 0.0.28 (#de7e0ab5, store vintage #b6a0044a)`  
+**External harness:** `/workspace/runnable-lang02/pass_bench/` (outside shipped engine; 20 workloads, 5 runs each, output-verified).  
+**Exact commands:**
+```sh
+B=/home/box/.blood/toolchains/v0.0.28/blood
+(cd /workspace/runnable-lang02/pass_bench && $B build --release && ./pass_bench)
+(cd /workspace/runnable-lang02/pass_bench && $B build --release --opt z --lto full --strip-blame && strip ./pass_bench && ./pass_bench)
+(cd /workspace/runnable-lang02/min_host_with_final && $B build --release --opt z --lto full --strip-blame && strip ./min_host_with_final && stat -c '%s' ./min_host_with_final)
+```
+
+### 9.1 Binary Size (Stripped `--release --opt z --lto full --strip-blame`)
+
+| Commit | Change | `min_host_with_final` | Delta | Incremental vs `host-plain` (75,952 B) | Incremental vs `min_host_without` (59,568 B) |
+|---|---|---:|---:|---:|---:|
+| `1b54e04` | Baseline | 280,752 B | — | 204,800 B (200.0 KiB) | 221,184 B (216.0 KiB) |
+| `e650f97` | Interned `u8` method IDs | 280,752 B | +0 B | 204,800 B (200.0 KiB) | 221,184 B (216.0 KiB) |
+| `da31972` | `str.split` / `str.replace` borrow | 280,752 B | +0 B | 204,800 B (200.0 KiB) | 221,184 B (216.0 KiB) |
+| `cc4438e` | `for (key, value in obj/arr)` | 280,752 B | +0 B | 204,800 B (200.0 KiB) | 221,184 B (216.0 KiB) |
+
+*Reference hosts:* `host-plain` (`75,952 B`) prints `"ok $t\n"` with `std.sys.Host` + `u64` formatting; `min_host_without` (`59,568 B`) writes constant `"3\n"` + `Clock.now()` and is the exact no-Runnable counterpart of `min_host_with_final`.
+
+### 9.2 Reproducible Performance Baselines (5-Run Medians and Min–Max Spread)
+
+| Benchmark | `--release` Base (`1b54e04`) | `--release` Final | Delta | `--opt z` Base (`1b54e04`) | `--opt z` Final | Delta |
+|---|---:|---:|---:|---:|---:|---:|
+| `compile_1000` | 4.17 ms (3.84–4.63) | 3.94 ms (3.87–4.10) | -5.6% | 7.44 ms (7.29–7.71) | 7.47 ms (7.38–7.62) | 0.5% |
+| `cold_eval_500` | 5.29 ms (4.95–5.86) | 4.19 ms (3.94–4.70) | -20.9% | 6.82 ms (6.60–7.21) | 6.37 ms (6.11–6.85) | -6.6% |
+| `warm_run_1000` | 3.51 ms (2.70–5.27) | 3.19 ms (2.51–4.81) | -9.0% | 4.28 ms (3.47–6.06) | 3.98 ms (3.28–5.52) | -7.2% |
+| `empty_run_2000` | 0.10 ms (0.10–0.11) | 0.09 ms (0.09–0.09) | -13.5% | 0.14 ms (0.14–0.16) | 0.13 ms (0.13–0.14) | -4.3% |
+| `fn_call_50k` | 8.73 ms (8.48–9.13) | 7.17 ms (7.13–7.44) | -17.8% | 13.06 ms (12.62–13.65) | 12.12 ms (12.12–12.30) | -7.2% |
+| `host_call_10k` | 1.58 ms (1.55–1.87) | 1.33 ms (1.30–1.35) | -15.8% | 2.20 ms (2.17–2.25) | 2.03 ms (2.03–2.07) | -7.4% |
+| `prop_rw_50k` | 8.89 ms (8.57–9.31) | 7.44 ms (7.41–7.58) | -16.3% | 12.15 ms (11.76–12.93) | 11.18 ms (11.12–15.10) | -7.9% |
+| `arr_iter_50k` | 7.94 ms (7.91–8.04) | 6.82 ms (6.81–6.85) | -14.1% | 11.56 ms (11.08–12.72) | 10.76 ms (10.60–10.79) | -6.9% |
+| `obj_create_10k` | 3.98 ms (3.58–6.51) | 3.52 ms (3.07–5.83) | -11.5% | 5.40 ms (4.80–8.37) | 5.04 ms (4.60–7.28) | -6.7% |
+| `closure_20k` | 4.32 ms (4.29–5.65) | 3.76 ms (3.66–3.94) | -13.0% | 6.58 ms (6.14–8.09) | 5.95 ms (5.86–6.03) | -9.6% |
+| `collection_hof_100` | 2.26 ms (2.24–2.30) | 1.96 ms (1.94–1.97) | -13.4% | 3.52 ms (3.48–3.54) | 3.37 ms (3.36–3.45) | -4.1% |
+| `sort_nums_100` | 1.02 ms (0.99–1.10) | 0.97 ms (0.96–0.98) | -4.6% | 1.89 ms (1.86–2.18) | 1.97 ms (1.96–1.99) | 4.6% |
+| `sort_strs_100` | 2.37 ms (2.35–2.54) | 2.19 ms (2.18–2.24) | -7.8% | 4.55 ms (4.50–4.58) | 4.75 ms (4.74–4.92) | 4.5% |
+| `sortby_100` | 2.07 ms (1.95–2.09) | 1.90 ms (1.89–1.96) | -8.0% | 3.90 ms (3.53–3.97) | 3.54 ms (3.53–3.55) | -9.1% |
+| `str_ops_500` | 0.90 ms (0.84–1.00) | 0.82 ms (0.81–0.88) | -8.4% | 1.11 ms (1.08–1.18) | 1.03 ms (1.00–1.05) | -7.6% |
+| `json_rt_500` | 0.64 ms (0.64–0.66) | 0.64 ms (0.62–0.66) | -1.3% | 0.92 ms (0.91–0.93) | 0.88 ms (0.88–0.92) | -4.0% |
+| `recover_ok_20k` | 3.22 ms (3.21–3.24) | 3.17 ms (3.16–3.22) | -1.5% | 5.36 ms (5.35–5.49) | 5.23 ms (5.13–5.36) | -2.5% |
+| `recover_fail_20k` | 3.35 ms (3.34–3.38) | 3.27 ms (3.24–3.31) | -2.4% | 5.31 ms (5.24–5.40) | 5.00 ms (4.95–5.03) | -6.0% |
+| `gc_cycle_200` | 15.42 ms (14.02–17.01) | 13.39 ms (13.37–13.41) | -13.2% | 21.05 ms (20.99–21.07) | 21.16 ms (20.63–24.11) | 0.5% |
+| `vm_lifecycle_2000` | 0.50 ms (0.50–0.54) | 0.50 ms (0.49–0.51) | -1.3% | 0.73 ms (0.72–0.74) | 0.71 ms (0.71–0.73) | -2.9% |
+
+### 9.3 Memory Findings: 600 KB Embedded-String Breakdown (Section 5)
+
+Measured with `/workspace/runnable-lang02/mem_probe/` on `[s1, s2, s3].sort()` where each literal is 200,001 bytes (`src_bytes = 600,037 B`):
+
+| Component | Bytes | Inside VM Cap? | Notes |
+|---|---:|---|---|
+| Host source text | 600,037 B | No | Host-owned input string |
+| `Program` bytecode + const pool (`code=38 B`, 4 consts) | 600,221 B | Yes (on load) | Charged via `program_bytes` while loaded |
+| Runtime heap strings (`OP_CONST` clones of 3 literals) | 600,075 B | Yes | **2× storage** (const pool + heap) causes default 1 MiB cap to trip |
+| Arrays + entry closure | ~224 B | Yes | Small overhead |
+| **Total VM-accounted peak (`vm.mem_bytes()`)** | **1,200,520 B** | Yes | Drops to **0 B** after `vm.gc()` |
+| Process RSS delta during run (`/proc/self/status` VmRSS) | +528 KB | — | `4,884 KB → 5,412 KB` |
+
+**Allocations outside VM cap:** host source string, transient `Lexer`/`Compiler` Vecs during `compile()`, `vm.mounted` Map, VM execution stacks (`stack`, `frames`, `recover_handlers`, `iters`), and `Vec` over-capacity slack (`cap - len`).
+
+### 9.4 Idle, Per-VM, and Concurrent VM Memory (Section 7)
+
+| State | VM-Accounted (`mem_bytes`) | Process `VmRSS` | Process `VmData` | Notes |
+|---|---:|---:|---:|---|
+| Process start | — | 2,296 KB | 1,824 KB | Baseline process |
+| 1 empty `Vm.new()` | 0 B | 2,312 KB | 1,824 KB | **Zero preallocated buffers** (all Vecs/Map start empty) |
+| 1 VM with 10 mounted host fns (unimported) | 0 B | 2,380 KB | — | Host registry outside VM heap |
+| 1 VM after importing 10 host fns + GC | 548 B | 2,384 KB | — | Active closure/root handles |
+| Compiled unexecuted script | 685 B (`prog_bytes`) | 2,388 KB | — | Bytecode + const pool only |
+| Simple exec (after / post-GC) | 32 B / 0 B | 2,388 KB | — | 32 B = 1 dead entry closure before GC |
+| Callback-heavy exec (500 objs, after / post-GC) | 149,320 B / 0 B | 2,608 KB | — | 100% reclaimed on GC |
+| 100 idle VMs | 0 B | 2,608 KB | 1,964 KB | All empty |
+| 1,000 idle VMs | 0 B | 3,328 KB | 3,140 KB | **~720 B RSS / VM**, **~1.18 KB VmData / VM** |
+| 10,000 sequential small scripts (peak / post-GC) | 320,000 B / 0 B | 3,328 KB | — | 10,000 × 32 B dead closures below 768 KiB GC threshold; RSS flat |
+| Repeated warm exec (5 × 500 runs, post-GC) | 0 B → 0 B | flat | — | Zero retained growth |
+
+### 9.5 Test & Verification Counts (Section 10)
+
+- **Unit test suites (`cd runnable && blood test`):** **14 suites**, all passing (**173+ individual assertions/cases** across core language, collections, closures, recovery, limits, memory/GC, probes, `for (k, v)`, and lifetime/cyclic-GC/numeric/malformed-input regressions).
+- **Conformance suite (`conformance/`):** **34 test cases**, 34/34 passing.
+- **Fuzz suite (`fuzz/`):** **10,000 generated cases**, 0 crashes/panics.

@@ -112,3 +112,27 @@ Every check in *Runnable · 02 · Language foundations* (Sections 6, 11, and 14)
   - Eliminated `Heap.get_str` / `read_const_str` clones on `OP_LT`..`OP_GTE` and `sort`/`sortBy` (via `Heap.cmp_str`, also removing redundant `str_gt`), `OP_GET_GLOBAL`, `OP_GET_PROP`, `OP_PREP_METHOD`, `OP_CALL_METHOD` closure/host fast paths, `OP_SET_PROP` / `OP_SET_INDEX` existing-key updates (via `Heap.obj_find` + `Heap.obj_set_at`), `OP_GET_INDEX` object string keys, `concat_top` right operand, `arr.join` string separator, `JSON.parse` (removed double clone via `move src`), and string methods (`trim`, `toLowerCase`, `toUpperCase`, `slice`, `replace` including no-match reuse, `includes`, `startsWith`, `endsWith`, `split` without separator).
   - Remaining clones forced by ownership or Blood's whole-struct borrow rules: `str.split` with separator (allocates heap strings inside the loop while reading `s`), `OP_CALL_METHOD` builtin dispatch (cannot hold a view into `vm.protos` across `mut vm` calls), `load_const` / `bind_import` / `OP_SET_PROP` new-key insert / `Vm.as_str` / `Value.to_str` (owned string required).
 - **Size & reference host note:** `min_host_with_final` stripped (`--release --opt z --lto full --strip-blame`): `276,656 B` → `280,752 B` (`+4,096 B`, 1 ELF page; `+4,096 B` from VM memory management, `+0 B` from string borrows). Incremental size is `204,800 B` vs `host-plain` (`75,952 B`, includes `u64` formatting + `std.sys.Host`) or `221,184 B` vs `min_host_without` (`59,568 B`, constant `write_out` only). Recommend standardizing on `min_host_without` (`59,568 B`) going forward because it is the exact no-Runnable counterpart of `min_host_with_final`.
+
+
+## Efficiency & Baseline Pass (2027-01-01, starting from `1b54e04`)
+
+### Kept Optimizations & Features (Each in Its Own Commit)
+1. **`e650f97` — Compile-time interned `u8` method IDs (Section 1):**
+   - Added `MID_UNKNOWN = 0` .. `MID_MAX = 30` and `lookup_method_id` in `bytecode.blood`.
+   - `OP_CALL_METHOD` emits `[OP_CALL_METHOD, cid_lo, cid_hi, mid, argc]` (5 bytes). `OP_PREP_METHOD cid` still resolves ordinary object properties matching built-in names (`obj.map`, `obj.trim`) before falling through to built-ins.
+   - `try_start_array_iter`, `builtin_work`, and `call_builtin` dispatch on `mid: u8`; `read_const_str` is only called on error paths.
+   - **Size delta (stripped `--opt z --lto full --strip-blame`):** **+0 B** (`280,752 B` unchanged).
+   - **Speed delta:** up to `-13.4%` on `collection_hof_100` and `-8.4%` on `str_ops_500` (`--release`).
+2. **`da31972` — Zero-copy receiver borrowing in `str.split` and `.Str` arg borrowing in `str.replace` (Section 2):**
+   - Removed the last non-API `Heap.get_str` clone in `vm.blood` by re-borrowing `vm.heap.strings.get_view(sid)` per piece in `str.split` (preserving eager `MemoryLimit` enforcement without buffering pieces in an intermediate `Vec`), and borrowed `.Str` arguments in `str.replace`.
+   - **Size delta:** **+0 B** (`280,752 B` unchanged).
+3. **`cc4438e` — Zero-allocation `for (key, value in obj/arr)` iteration (Section 4):**
+   - Added 2 opcodes (`OP_ITER_LEN = 81`, `OP_ITER_ENTRY = 82`) reusing `ObjectObj.keys`/`vals` insertion-order storage and array indexing directly. No intermediate `Object.entries` array and no general iterator protocol.
+   - Single-variable `for (x in xs)` stays array-only. Supports both objects (`(key, value)` in insertion order) and arrays (`(index, value)`), `break`/`continue`, and per-iteration closure capture.
+   - **Size delta:** **+0 B** (`280,752 B` unchanged).
+
+### Investigated & Rejected / Deferred
+- **Remaining string clones (Section 2):** `load_const` (constants cloned into heap strings), `bind_import`, `OP_SET_PROP` new-key insert, `Value.to_str`, `Vm.as_str`, and `JSON.parse`/`stringify` outputs require owned strings by ownership semantics. Keeping `Heap.strings` uniform avoids adding a `ConstStr(prog, cid)` variant and dual string representation for a rare case (multi-hundred-KB embedded string literals).
+- **Substring search & budgets (Section 3):** Confirmed native `std.text.find` / `s.contains` and streaming `split` are already in place (no O(n·m) fallback). Audited execution budget charging across string ops, `JSON.parse`/`stringify`, `Object.keys`, array `join`/`includes`/`slice`/`sum`/`sort`/`sortBy`/`flatMap`, spread, and string comparisons; all scale proportionally with work.
+- **Legacy baggage (Section 8):** All opcodes in `bytecode.blood` are live; no dead `EsError` variants or ES remnants (`undefined`/`typeof`/TDZ/hoisting). Two minor legacy wording strings (`"import/export is only allowed at top level"`, `"for..of requires an array"`) left untouched to avoid churn.
+- **Host-extension features (Section 11):** Intentionally not implemented in this pass; architectural risks are documented in `GAPS.md`.

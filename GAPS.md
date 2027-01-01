@@ -39,3 +39,21 @@ Existing Runway site scripts were **not** modified. When migrating Runway to Run
 6. `try { ... } catch (e) { ... }` / `throw` → `expr else (e) { ... }` / `fail`
 7. `undefined` checks → `null` / `?.` / `??`
 8. Reorder any hoisted helper functions so they are declared before use.
+
+
+---
+
+## 4. Future-Architecture Readiness & Risks (Section 11)
+
+Assessed without implementing host extensions yet:
+
+| Future Capability | Current Fit | Architectural Risk / Friction | Cheap Path Forward |
+|---|---|---|---|
+| **Host-injected bindings** | Good | `OP_GET_GLOBAL` hardcodes `JSON`/`Object`/`Math`/`type`; `import` only binds `HostFn`. | Add a small rooted `globals: Map<str, Value>` on `Vm` checked in `OP_GET_GLOBAL`. |
+| **Opaque native resource values** | Good | `Value` is `@derive(Copy)`; no host-opaque variant yet. | Add `.Native(u32)` handle tag to `Value` without changing GC or `Value` size; keep resource cleanup host-managed. |
+| **Native property & method dispatch** | Good | `OP_CALL_METHOD` preserves both `cid` (name) and `mid` (builtin id), so native dispatch can inspect `consts[cid]`. Minor Blood borrow friction: `vm.protos` cannot stay borrowed across a `mut vm` host call. | Pass `read_const_str` (or host-interned id) to a `Host` method-dispatch hook when receiver is `.Native(id)`. |
+| **Host-requested script callbacks** | **Moderate risk** | `Vm.call(callee, args)` exists, but `Vm.check_idle()` sets `in_host = true` during `Host.call`, blocking synchronous re-entry from inside a host function. | Either invoke script callbacks *after* `Host.call` returns (trampoline/command return) or replace `in_host` with a re-entrant frame boundary + depth limit. |
+| **Lightweight script composition** | Good | Multiple `LoadedProgram`s coexist on one `Vm` with GC-tracked closure lifetimes, but there is no module export table yet. | Layer a small module-export map over `LoadedProgram` in Section 15. |
+| **Host-controlled suspension & resumption** | **Moderate risk** | `CallbackIter` already eliminates native `exec_loop` recursion for script callbacks. Two native-stack barriers remain: (1) `run_host_iter` loops natively across `Host.call` when a host fn is passed to `map`/`filter`/etc., and (2) `Host.call` itself is synchronous on the Blood stack. | Return `StepOut.Suspended(HostCall)` from `exec_loop` instead of calling `Host.call` directly, and fold `run_host_iter` into `exec_loop`. |
+
+**Readiness verdict:** **Ready for host-extension work.** Core semantics, bounded memory/GC, zero-preallocation VM footprint (~720 B RSS/idle VM), compiled-program/closure lifetimes, and fast method dispatch are solid; only the two moderate risks above (re-entrant host callbacks and host-call suspension) need an explicit design choice when Section 15 starts.
