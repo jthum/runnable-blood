@@ -29,6 +29,7 @@ priv enum IterKind {
     Some,
     Every,
     Reduce,
+    SortBy,
 }
 
 @derive(Copy)
@@ -605,12 +606,13 @@ priv fn Vm.try_start_array_iter(
         else if method == "some" { IterKind.Some }
         else if method == "every" { IterKind.Every }
         else if method == "reduce" { IterKind.Reduce }
+        else if method == "sortBy" { IterKind.SortBy }
         else { return false }
 
     let n = vm.heap.arr_len(aid)
     let stack_base = start - 1u64
     match kind {
-        .Filter | .Map | .FlatMap => {
+        .Filter | .Map | .FlatMap | .SortBy => {
             let out_arr = vm.heap.alloc_array([])?
             let out_id = match out_arr { .Array(id) => id, _ => 0u32 }
             if n == 0u64 {
@@ -707,7 +709,7 @@ priv fn Vm.step_array_iter(mut vm: Vm, res: Value) needs { std.sys.Clock } fails
                 vm.heap.arr_push(it.out_id, it.acc)?
             }
         }
-        .Map => {
+        .Map | .SortBy => {
             vm.heap.arr_push(it.out_id, res)?
         }
         .FlatMap => {
@@ -759,6 +761,7 @@ priv fn Vm.step_array_iter(mut vm: Vm, res: Value) needs { std.sys.Clock } fails
             .Some => Value.Bool(false),
             .Every => Value.Bool(true),
             .Reduce => vm.iters[top].acc,
+            .SortBy => vm.stable_sort_by_keys(it.src_id, it.out_id)?,
         }
     }
     let _ = vm.iters.pop() catch { std.NotFound => it }
@@ -910,7 +913,7 @@ priv fn Vm.call_builtin(
                 }
                 return ExecOut { val: out_arr, unwound: false }
             }
-            if method == "filter" || method == "map" || method == "flatMap" || method == "find" || method == "some" || method == "every" || method == "reduce" {
+            if method == "filter" || method == "map" || method == "flatMap" || method == "find" || method == "some" || method == "every" || method == "reduce" || method == "sortBy" {
                 fail vm.rt_err("array.$method requires a function callback")
             }
             if method == "sort" {

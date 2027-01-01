@@ -346,3 +346,38 @@ test "callbacks: nested in-VM iteration and else recovery inside and outside cal
         assert vm.to_str(vm.eval("[1, 2, 3].map(this + 1).sum();")?) == "9"
     }
 }
+
+test "restored: sort, sortBy, type(), Unicode case, and string budget charging" {
+    provide { std.sys.Clock.Fixed, Host.Strict } {
+        let vm = Vm.new(Limits.default())
+        // sort: homogeneous numbers and strings, non-mutating, rejects mixed/null/NaN
+        assert vm.to_str(vm.eval(r#"[10, 2, -5, 2, 1].sort().join(",");"#)?) == "-5,1,2,2,10"
+        assert vm.to_str(vm.eval(r#"["banana", "apple", "cherry"].sort().join(",");"#)?) == "apple,banana,cherry"
+        assert vm.to_str(vm.eval("[].sort().length;")?) == "0"
+        assert failure(try vm.eval(r#"[1, "2"].sort();"#)).contains("homogeneous numbers or strings")
+        assert failure(try vm.eval("[null].sort();")).contains("homogeneous numbers or strings")
+        assert failure(try vm.eval("[0 / 0, 1].sort();")).contains("NaN")
+
+        // sortBy: stable key extraction, descending via -this.p, string keys, failure unwind
+        assert vm.to_str(vm.eval(r#"let xs = [{ id: 1, k: 2 }, { id: 2, k: 1 }, { id: 3, k: 2 }]; xs.sortBy(this.k).map(this.id).join(",");"#)?) == "2,1,3"
+        assert vm.to_str(vm.eval(r#"let xs = [{ id: 1, k: "b" }, { id: 2, k: "a" }]; xs.sortBy(this.k).map(this.id).join(",");"#)?) == "2,1"
+        assert vm.to_str(vm.eval(r#"fn key(x) { if (x == 2) { fail "bad"; } return x; } ([1, 2, 3].sortBy(fn (x) => key(x))) else "recovered";"#)?) == "recovered"
+        assert failure(try vm.eval(r#"[{ k: 1 }, { k: "a" }].sortBy(this.k);"#)).contains("homogeneous numbers or strings")
+
+        // sort step budget charging (tiny step budget stops large sort)
+        let tight = Vm.new(Limits { max_steps: 200 })
+        assert failure(try tight.eval("let a = []; let i = 0; while (i < 60) { a.push(60 - i); i += 1; } a.sort();")).contains("StepLimit")
+
+        // type(value)
+        assert vm.to_str(vm.eval(r#"[type(null), type(false), type(0), type(""), type([]), type({}), type(fn() => 1), type(type), type(JSON)].join(",");"#)?) == "null,bool,number,string,array,object,function,function,object"
+
+        // Unicode-aware case conversion
+        assert vm.to_str(vm.eval(r#""café naïve ÜBER".toLowerCase();"#)?) == "café naïve über"
+        assert vm.to_str(vm.eval(r#""café naïve über".toUpperCase();"#)?) == "CAFÉ NAÏVE ÜBER"
+
+        // Unicode string search & split + linear work charging
+        assert vm.to_str(vm.eval(r#""αβγ—δεζ—ηθ".split("—").join("|");"#)?) == "αβγ|δεζ|ηθ"
+        assert vm.to_str(vm.eval(r#""héllo 日本語 world".includes("日本語");"#)?) == "true"
+        assert vm.to_str(vm.eval(r#""héllo 日本語 world".replace("日本語", "Runnable");"#)?) == "héllo Runnable world"
+    }
+}

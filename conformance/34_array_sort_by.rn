@@ -1,0 +1,5 @@
+// expect: b,a,c|a,c,b
+let items = [{ id: "a", p: 2 }, { id: "b", p: 1 }, { id: "c", p: 2 }];
+let asc = items.sortBy(this.p).map(this.id).join(",");
+let desc = items.sortBy(-this.p).map(this.id).join(",");
+"${asc}|${desc}";
