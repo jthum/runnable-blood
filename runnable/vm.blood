@@ -327,6 +327,9 @@ pub fn Vm.get(mut vm: Vm, h: Handle) -> HostValue fails { EsError } {
     vm.check_poison()?
     vm.check_handle(h)?
     let v = vm.retained[h.slot].val
+    if !vm.heap.is_live(v) {
+        fail vm.rt_err("stale value (collected or retired)")
+    }
     vm.root_in_scope(v)?
     vm.wrap_host(v)
 }
@@ -477,6 +480,10 @@ priv fn Vm.set_slot_gen_for_test(mut vm: Vm, v: HostValue, gen: u32) -> HostValu
             vm.heap.cl_gens.set(id.to_u64(), gen) catch { std.NotFound => () }
             vm.wrap_host(Value.Closure(id, gen))
         }
+        .Native(id, _) => {
+            vm.heap.native_gens.set(id.to_u64(), gen) catch { std.NotFound => () }
+            vm.wrap_host(Value.Native(id, gen))
+        }
         _ => v,
     }
 }
@@ -543,6 +550,56 @@ pub fn Vm.str_val(mut vm: Vm, move s: str) -> HostValue fails { EsError } {
     let v = vm.heap.alloc_str(move s)?
     vm.root_in_scope(v)?
     vm.wrap_host(v)
+}
+
+/// Creates an opaque native resource capability rooted in the active Scope.
+/// `kind` identifies the resource type; `id` identifies host-owned backing storage.
+pub fn Vm.native_val(mut vm: Vm, kind: u16, id: u64) -> HostValue fails { EsError } {
+    vm.check_poison()?
+    vm.require_scope()?
+    vm.make_room(NATIVE_SLOT_COST)
+    let v = vm.heap.alloc_native(kind, id)?
+    vm.root_in_scope(v)?
+    vm.wrap_host(v)
+}
+
+/// Validates `v` against this VM and returns its `NativeRef` if it is a live native
+/// resource, or `.None` for other live values. Fails for cross-VM or stale references.
+pub fn Vm.native_info(vm: Vm, v: HostValue) -> Option<NativeRef> fails { EsError } {
+    vm.check_poison()?
+    let raw = vm.unwrap_host(v)?
+    if raw is .Native(nid, _) {
+        let slot = vm.heap.natives[nid.to_u64()]
+        return .Some(NativeRef { kind: slot.kind, id: slot.host_id })
+    }
+    .None
+}
+
+/// Revokes a native resource capability immediately so all aliases, handles, closures,
+/// and nested views pointing to it fail on next use. Idempotent: if `v` was already
+/// revoked or collected (even if its slot was reused by a newer generation), this
+/// touches nothing and returns `false`. Fails on wrong-VM or non-native values.
+pub fn Vm.native_revoke(mut vm: Vm, v: HostValue) -> bool fails { EsError } {
+    vm.check_poison()?
+    if v.raw is .Native(id, g) {
+        if v.owner != vm.id {
+            fail vm.rt_err("value does not belong to this VM")
+        }
+        let u = id.to_u64()
+        if u < vm.heap.native_gens.len() && (g & 1u32) == 1u32 && vm.heap.native_gens[u] == g {
+            let next = if g >= MAX_LIVE_GEN { RETIRED_GEN } else { g + 1u32 }
+            vm.heap.native_gens.set(u, next) catch { std.NotFound => () }
+            if next != RETIRED_GEN { vm.heap.free_natives.push(id) }
+            if vm.heap.mem_bytes >= NATIVE_SLOT_COST {
+                vm.heap.mem_bytes -= NATIVE_SLOT_COST
+            } else {
+                vm.heap.mem_bytes = 0u64
+            }
+            return true
+        }
+        return false
+    }
+    fail vm.rt_err("expected native resource")
 }
 
 pub fn Vm.obj_new(mut vm: Vm) -> HostValue fails { EsError } {
@@ -824,6 +881,96 @@ priv fn Vm.call_host(mut vm: Vm, hid: u32, arg_start: u64, argc: u64) -> HostOut
     let s = vm.enter_scope()
     defer vm.exit_scope(move s)
     let res = match try Host.call(call, mut vm) {
+        .Ok(v) => v,
+        .Err(e) => {
+            if e is .AppFail { msg } {
+                let fv = match vm.pending_fail {
+                    .Some(v) => { vm.pending_fail = .None; v }
+                    .None => vm.heap.alloc_str(msg.clone())?,
+                }
+                vm.check_deadline()?
+                return HostOut { val: fv, failed: true }
+            }
+            fail e
+        }
+    }
+    let raw_res = vm.unwrap_host(res)?
+    vm.check_deadline()?
+    HostOut { val: raw_res, failed: false }
+}
+
+priv fn Vm.call_native_get(mut vm: Vm, nid: u32, key: str) -> HostOut needs { std.sys.Clock, Host } fails { EsError } {
+    vm.charge_step()?
+    vm.check_deadline()?
+    let slot = vm.heap.natives[nid.to_u64()]
+    let nref = NativeRef { kind: slot.kind, id: slot.host_id }
+    vm.in_host = true
+    defer vm.leave_host()
+    let s = vm.enter_scope()
+    defer vm.exit_scope(move s)
+    let res = match try Host.native_get(nref, key, mut vm) {
+        .Ok(v) => v,
+        .Err(e) => {
+            if e is .AppFail { msg } {
+                let fv = match vm.pending_fail {
+                    .Some(v) => { vm.pending_fail = .None; v }
+                    .None => vm.heap.alloc_str(msg.clone())?,
+                }
+                vm.check_deadline()?
+                return HostOut { val: fv, failed: true }
+            }
+            fail e
+        }
+    }
+    let raw_res = vm.unwrap_host(res)?
+    vm.check_deadline()?
+    HostOut { val: raw_res, failed: false }
+}
+
+priv fn Vm.call_native_set(mut vm: Vm, nid: u32, key: str, val: Value) -> HostOut needs { std.sys.Clock, Host } fails { EsError } {
+    vm.charge_step()?
+    vm.check_deadline()?
+    let slot = vm.heap.natives[nid.to_u64()]
+    let nref = NativeRef { kind: slot.kind, id: slot.host_id }
+    let hv = vm.wrap_host(val)
+    vm.in_host = true
+    defer vm.leave_host()
+    let s = vm.enter_scope()
+    defer vm.exit_scope(move s)
+    match try Host.native_set(nref, key, hv, mut vm) {
+        .Ok(_) => {
+            vm.check_deadline()?
+            HostOut { val: val, failed: false }
+        }
+        .Err(e) => {
+            if e is .AppFail { msg } {
+                let fv = match vm.pending_fail {
+                    .Some(v) => { vm.pending_fail = .None; v }
+                    .None => vm.heap.alloc_str(msg.clone())?,
+                }
+                vm.check_deadline()?
+                return HostOut { val: fv, failed: true }
+            }
+            fail e
+        }
+    }
+}
+
+priv fn Vm.call_native_method(mut vm: Vm, recv: Value, nid: u32, name: str, arg_start: u64, argc: u64) -> HostOut needs { std.sys.Clock, Host } fails { EsError } {
+    vm.charge_step()?
+    vm.check_deadline()?
+    let slot = vm.heap.natives[nid.to_u64()]
+    let call = NativeCall {
+        recv: vm.wrap_host(recv),
+        resource: NativeRef { kind: slot.kind, id: slot.host_id },
+        name: name.clone(),
+        args: vm.stack_host_args(arg_start, argc),
+    }
+    vm.in_host = true
+    defer vm.leave_host()
+    let s = vm.enter_scope()
+    defer vm.exit_scope(move s)
+    let res = match try Host.native_call(call, mut vm) {
         .Ok(v) => v,
         .Err(e) => {
             if e is .AppFail { msg } {
@@ -1900,6 +2047,22 @@ priv fn Vm.exec_loop(
                 let prop = vm.read_const_str(proto_id, cid)
                 fail vm.rt_err("cannot read property '$prop' of null")
             }
+            if obj is .Native(nid, _) {
+                if !vm.heap.is_live(obj) { fail vm.rt_err("stale native resource") }
+                let prop = vm.read_const_str(proto_id, cid)
+                vm.push(obj)
+                let ho = vm.call_native_get(nid, prop)?
+                let _ = vm.pop()?
+                if ho.failed {
+                    let _ = vm.raise_failure(ho.val)?
+                    if vm.frames.len() <= target_depth {
+                        return ExecOut { val: Value.Null, unwound: true }
+                    }
+                    continue()
+                }
+                vm.push(ho.val)
+                continue()
+            }
             let str_len_charge: u64 = 0u64
             let res = if vm.protos[proto_id.to_u64()].chunk.consts.get_view(cid.to_u64()) is .Some(cv) {
                 if cv is .Str(prop) {
@@ -1934,6 +2097,21 @@ priv fn Vm.exec_loop(
                     vm.heap.obj_set(oid, move prop, val)?
                 }
                 vm.push(val)
+            } else if obj is .Native(nid, _) {
+                if !vm.heap.is_live(obj) { fail vm.rt_err("stale native resource") }
+                let prop = vm.read_const_str(proto_id, cid)
+                vm.push(obj)
+                vm.push(val)
+                let ho = vm.call_native_set(nid, prop, val)?
+                vm.truncate_stack(vm.stack.len() - 2u64)
+                if ho.failed {
+                    let _ = vm.raise_failure(ho.val)?
+                    if vm.frames.len() <= target_depth {
+                        return ExecOut { val: Value.Null, unwound: true }
+                    }
+                    continue()
+                }
+                vm.push(val)
             } else {
                 let prop = vm.read_const_str(proto_id, cid)
                 fail vm.rt_err("cannot set property '$prop' on non-object")
@@ -1963,6 +2141,25 @@ priv fn Vm.exec_loop(
                         if ch.len() > 0u64 { vm.heap.alloc_str(move ch)? } else { Value.Null }
                     } else { Value.Null }
                 }
+                .Native(nid, _) => {
+                    if !vm.heap.is_live(target) { fail vm.rt_err("stale native resource") }
+                    let key = if idx_v is .Str(kid, _) {
+                        vm.heap.get_str(kid)
+                    } else {
+                        fail vm.rt_err("native resource index must be a string")
+                    }
+                    vm.push(target)
+                    let ho = vm.call_native_get(nid, key)?
+                    let _ = vm.pop()?
+                    if ho.failed {
+                        let _ = vm.raise_failure(ho.val)?
+                        if vm.frames.len() <= target_depth {
+                            return ExecOut { val: Value.Null, unwound: true }
+                        }
+                        continue()
+                    }
+                    ho.val
+                }
                 _ => fail vm.rt_err("cannot index non-collection"),
             }
             vm.push(res)
@@ -1989,6 +2186,25 @@ priv fn Vm.exec_loop(
                         vm.heap.obj_set_at(oid, pos, val)
                     } else {
                         vm.heap.obj_set(oid, idx_v.stringify(vm.heap)?, val)?
+                    }
+                }
+                .Native(nid, _) => {
+                    if !vm.heap.is_live(target) { fail vm.rt_err("stale native resource") }
+                    let key = if idx_v is .Str(kid, _) {
+                        vm.heap.get_str(kid)
+                    } else {
+                        fail vm.rt_err("native resource index must be a string")
+                    }
+                    vm.push(target)
+                    vm.push(val)
+                    let ho = vm.call_native_set(nid, key, val)?
+                    vm.truncate_stack(vm.stack.len() - 2u64)
+                    if ho.failed {
+                        let _ = vm.raise_failure(ho.val)?
+                        if vm.frames.len() <= target_depth {
+                            return ExecOut { val: Value.Null, unwound: true }
+                        }
+                        continue()
                     }
                 }
                 _ => fail vm.rt_err("cannot set index on non-collection"),
@@ -2124,6 +2340,21 @@ priv fn Vm.exec_loop(
             }
             if recv is .HostFn(hid) {
                 let ho = vm.call_host(hid, start, argc)?
+                if ho.failed {
+                    let _ = vm.raise_failure(ho.val)?
+                    if vm.frames.len() <= target_depth {
+                        return ExecOut { val: Value.Null, unwound: true }
+                    }
+                    continue()
+                }
+                vm.truncate_stack(start - 1u64)
+                vm.push(ho.val)
+                continue()
+            }
+            if recv is .Native(nid, _) {
+                if !vm.heap.is_live(recv) { fail vm.rt_err("stale native resource") }
+                let mname = vm.read_const_str(proto_id, cid)
+                let ho = vm.call_native_method(recv, nid, mname, start, argc)?
                 if ho.failed {
                     let _ = vm.raise_failure(ho.val)?
                     if vm.frames.len() <= target_depth {

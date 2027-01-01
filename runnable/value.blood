@@ -104,6 +104,7 @@ pub enum Value {
     Object(u32, u32),
     Closure(u32, u32),
     HostFn(u32),
+    Native(u32, u32),
     JsonGlobal,
     ObjectGlobal,
     MathGlobal,
@@ -167,19 +168,27 @@ priv fn ObjectObj.reindex(mut o: ObjectObj) {
 pub const DEAD_PROTO: u32 = 4294967295u32
 pub const MAX_LIVE_GEN: u32 = 4294967293u32
 pub const RETIRED_GEN: u32 = 4294967294u32
+pub const NATIVE_SLOT_COST: u64 = 24
 
 pub fn Value.is_heap(v: Value) -> bool {
     match v {
-        .Str(_, _) | .Array(_, _) | .Object(_, _) | .Closure(_, _) => true,
+        .Str(_, _) | .Array(_, _) | .Object(_, _) | .Closure(_, _) | .Native(_, _) => true,
         _ => false,
     }
 }
 
 pub fn Value.is_vm_owned(v: Value) -> bool {
     match v {
-        .Str(_, _) | .Array(_, _) | .Object(_, _) | .Closure(_, _) | .HostFn(_) => true,
+        .Str(_, _) | .Array(_, _) | .Object(_, _) | .Closure(_, _) | .HostFn(_) | .Native(_, _) => true,
         _ => false,
     }
+}
+
+@derive(Copy)
+pub struct NativeSlot {
+    pub kind: u16,
+    pub flags: u16,
+    pub host_id: u64,
 }
 
 pub struct ClosureObj {
@@ -192,14 +201,17 @@ pub struct Heap {
     pub arrays: Vec<ArrayObj>,
     pub objects: Vec<ObjectObj>,
     pub closures: Vec<ClosureObj>,
+    pub natives: Vec<NativeSlot>,
     pub str_gens: Vec<u32>,
     pub arr_gens: Vec<u32>,
     pub obj_gens: Vec<u32>,
     pub cl_gens: Vec<u32>,
+    pub native_gens: Vec<u32>,
     pub free_strings: Vec<u32>,
     pub free_arrays: Vec<u32>,
     pub free_objects: Vec<u32>,
     pub free_closures: Vec<u32>,
+    pub free_natives: Vec<u32>,
     pub mem_bytes: u64,
     pub max_memory_bytes: u64,
     pub gc_cycles: u64,
@@ -211,14 +223,17 @@ pub fn Heap.new(max_memory_bytes: u64) -> Heap {
         arrays: [],
         objects: [],
         closures: [],
+        natives: [],
         str_gens: [],
         arr_gens: [],
         obj_gens: [],
         cl_gens: [],
+        native_gens: [],
         free_strings: [],
         free_arrays: [],
         free_objects: [],
         free_closures: [],
+        free_natives: [],
         mem_bytes: 0,
         max_memory_bytes: max_memory_bytes,
         gc_cycles: 0,
@@ -231,6 +246,7 @@ pub fn Heap.is_live(h: Heap, v: Value) -> bool {
         .Array(id, g) => id.to_u64() < h.arr_gens.len() && (g & 1u32) == 1u32 && h.arr_gens[id.to_u64()] == g,
         .Object(id, g) => id.to_u64() < h.obj_gens.len() && (g & 1u32) == 1u32 && h.obj_gens[id.to_u64()] == g,
         .Closure(id, g) => id.to_u64() < h.cl_gens.len() && (g & 1u32) == 1u32 && h.cl_gens[id.to_u64()] == g && h.closures[id.to_u64()].proto_id != DEAD_PROTO,
+        .Native(id, g) => id.to_u64() < h.native_gens.len() && (g & 1u32) == 1u32 && h.native_gens[id.to_u64()] == g,
         _ => true,
     }
 }
@@ -312,6 +328,23 @@ pub fn Heap.alloc_closure(mut h: Heap, proto_id: u32, move captures: Vec<Value>)
     h.closures.push(ClosureObj { proto_id: proto_id, captures: move captures })
     h.cl_gens.push(g)
     Value.Closure(id, g)
+}
+
+pub fn Heap.alloc_native(mut h: Heap, kind: u16, host_id: u64) -> Value fails { EsError } {
+    h.charge(NATIVE_SLOT_COST)?
+    if h.free_natives.len() > 0u64 {
+        let id = h.free_natives.pop() catch { std.NotFound => 0u32 }
+        let u = id.to_u64()
+        let g = h.native_gens[u] + 1u32
+        h.native_gens.set(u, g) catch { std.NotFound => () }
+        h.natives.set(u, NativeSlot { kind: kind, flags: 0u16, host_id: host_id }) catch { std.NotFound => () }
+        return Value.Native(id, g)
+    }
+    let id = h.natives.len().to_u32()
+    let g = 1u32
+    h.natives.push(NativeSlot { kind: kind, flags: 0u16, host_id: host_id })
+    h.native_gens.push(g)
+    Value.Native(id, g)
 }
 
 pub fn Heap.get_str(h: Heap, id: u32) -> str {
@@ -415,6 +448,7 @@ pub fn Heap.mark_sweep(mut h: Heap, move roots: Vec<Value>) {
     let m_arr: Vec<bool> = Vec.filled<bool>(h.arrays.len(), false)
     let m_obj: Vec<bool> = Vec.filled<bool>(h.objects.len(), false)
     let m_cl: Vec<bool> = Vec.filled<bool>(h.closures.len(), false)
+    let m_nat: Vec<bool> = Vec.filled<bool>(h.natives.len(), false)
 
     let work: Vec<Value> = move roots
 
@@ -448,6 +482,12 @@ pub fn Heap.mark_sweep(mut h: Heap, move roots: Vec<Value>) {
                         work.push(h.objects[u].vals[i])
                         continue(i + 1u64)
                     }
+                }
+            }
+            .Native(id, g) => {
+                let u = id.to_u64()
+                if u < m_nat.len() && (g & 1u32) == 1u32 && h.native_gens[u] == g && !m_nat[u] {
+                    m_nat[u] = true
                 }
             }
             .Closure(id, _) => {
@@ -560,6 +600,24 @@ pub fn Heap.mark_sweep(mut h: Heap, move roots: Vec<Value>) {
         continue(i + 1u64)
     }
 
+    h.free_natives.clear()
+    for i in 0..h.natives.len() {
+        if m_nat[i] {
+            live_bytes += NATIVE_SLOT_COST
+        } else {
+            let g = h.native_gens[i]
+            if (g & 1u32) == 1u32 {
+                if g >= MAX_LIVE_GEN {
+                    h.native_gens.set(i, RETIRED_GEN) catch { std.NotFound => () }
+                } else {
+                    h.native_gens.set(i, g + 1u32) catch { std.NotFound => () }
+                    h.free_natives.push(i.to_u32())
+                }
+            } else if g != RETIRED_GEN {
+                h.free_natives.push(i.to_u32())
+            }
+        }
+    }
     h.mem_bytes = live_bytes
     h.gc_cycles += 1u64
 }
@@ -573,6 +631,7 @@ pub fn Value.type_name(v: Value) -> str {
         .Str(_, _) => "string",
         .Array(_, _) => "array",
         .Object(_, _) | .ObjectGlobal | .JsonGlobal | .MathGlobal => "object",
+        .Native(_, _) => "native",
         .Closure(_, _) | .HostFn(_) | .TypeFn => "function",
     }
 }
@@ -609,6 +668,7 @@ pub fn Value.strict_eq(a: Value, b: Value, h: Heap) -> bool {
         .Object(x, gx) => if b is .Object(y, gy) { x == y && gx == gy } else { false },
         .Closure(x, gx) => if b is .Closure(y, gy) { x == y && gx == gy } else { false },
         .HostFn(x) => if b is .HostFn(y) { x == y } else { false },
+        .Native(x, gx) => if b is .Native(y, gy) { x == y && gx == gy } else { false },
         .JsonGlobal => b is .JsonGlobal,
         .ObjectGlobal => b is .ObjectGlobal,
         .MathGlobal => b is .MathGlobal,
@@ -735,6 +795,7 @@ priv fn Value.scalar_str(v: Value, h: Heap) -> str {
         .Object(_, _) => "[object Object]",
         .Closure(_, _) => "[Function]",
         .HostFn(_) => "[HostFunction]",
+        .Native(_, _) => "<native>",
         .JsonGlobal => "[object JSON]",
         .ObjectGlobal => "[Function: Object]",
         .MathGlobal => "[object Math]",
@@ -815,6 +876,7 @@ priv fn TextBuf.json(mut buf: TextBuf, v: Value, h: Heap, depth: u64) fails { Es
             }
             buf.out.push("}")
         }
+        .Native(_, _) => fail EsError.Runtime { msg: "JSON.stringify: cannot serialize native resource", line: 0u32, func: "JSON.stringify", trace: [] },
         .JsonGlobal | .MathGlobal => buf.out.push("{}"),
         _ => buf.out.push("null"),
     }
