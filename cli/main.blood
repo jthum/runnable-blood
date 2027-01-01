@@ -1,6 +1,6 @@
 namespace runnable_cli
 
-priv const USAGE: str = "usage: runnable <script.js>   (or pipe a script on stdin)\n"
+priv const USAGE: str = "usage: runnable <script>   (or pipe a script on stdin)\n"
 
 priv fn write_err(msg: str) needs { std.sys.Stdio } {
     std.sys.Stdio.write_err_bytes(msg) catch { _ => () }
