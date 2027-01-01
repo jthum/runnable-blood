@@ -1,0 +1,152 @@
+namespace native_minimal
+
+priv const KIND_IMAGE: u16 = 1
+
+priv struct Image {
+    width: u64,
+    height: u64,
+    quality: u64,
+}
+
+priv struct State {
+    images: Vec<Image> = [],
+    owned: Vec<runnable.HostValue> = [],
+}
+
+priv layer MinimalHost(st: Shared<Mutex<State>>): runnable.Host {
+    fn call(call: runnable.HostCall, mut vm: runnable.Vm) -> runnable.HostValue fails { runnable.EsError } {
+        if call.module == "images" && call.name == "open" {
+            let name = vm.as_str(call.args[0])?
+            let img = if name == "cover" {
+                Image { width: 2400u64, height: 1600u64, quality: 75u64 }
+            } else {
+                fail runnable.EsError.AppFail { msg: "image not found: $name" }
+            }
+            let id = st.with_mutex { s =>
+                let idx = s.images.len()
+                s.images.push(img)
+                idx
+            }
+            let v = vm.native_val(KIND_IMAGE, id)?
+            st.with_mutex { s => s.owned.push(v) }
+            return v
+        }
+        fail runnable.EsError.Runtime { msg: "unknown host call ${call.module}.${call.name}", line: 0u32, func: "<host>", trace: [] }
+    }
+
+    fn native_get(resource: runnable.NativeRef, key: str, mut _vm: runnable.Vm) -> runnable.HostValue fails { runnable.EsError } {
+        if resource.kind != KIND_IMAGE {
+            fail runnable.EsError.Runtime { msg: "unknown native resource kind", line: 0u32, func: "<native>", trace: [] }
+        }
+        let img = st.with_mutex { s => s.images[resource.id] }
+        match key {
+            "width" => runnable.HostValue.num(img.width.to_f64()),
+            "height" => runnable.HostValue.num(img.height.to_f64()),
+            "quality" => runnable.HostValue.num(img.quality.to_f64()),
+            _ => fail runnable.EsError.Runtime { msg: "unknown image property '$key'", line: 0u32, func: "<native>", trace: [] },
+        }
+    }
+
+    fn native_set(resource: runnable.NativeRef, key: str, val: runnable.HostValue, mut _vm: runnable.Vm) fails { runnable.EsError } {
+        if resource.kind != KIND_IMAGE {
+            fail runnable.EsError.Runtime { msg: "unknown native resource kind", line: 0u32, func: "<native>", trace: [] }
+        }
+        if key == "quality" {
+            if val.as_num() is .Some(n) {
+                if n < 1.0 || n > 100.0 {
+                    fail runnable.EsError.AppFail { msg: "quality must be between 1 and 100" }
+                }
+                st.with_mutex { s => s.images[resource.id].quality = n.to_u64() }
+                return
+            }
+            fail runnable.EsError.AppFail { msg: "quality must be a number" }
+        }
+        fail runnable.EsError.Runtime { msg: "image property '$key' is read-only", line: 0u32, func: "<native>", trace: [] }
+    }
+
+    fn native_call(call: runnable.NativeCall, mut _vm: runnable.Vm) -> runnable.HostValue fails { runnable.EsError } {
+        if call.resource.kind != KIND_IMAGE {
+            fail runnable.EsError.Runtime { msg: "unknown native resource kind", line: 0u32, func: "<native>", trace: [] }
+        }
+        if call.name == "resize" {
+            if call.args.len() < 2u64 {
+                fail runnable.EsError.AppFail { msg: "resize(width, height) requires 2 arguments" }
+            }
+            let (Some(w), Some(h)) = (call.args[0].as_num(), call.args[1].as_num()) else {
+                fail runnable.EsError.AppFail { msg: "resize dimensions must be numbers" }
+            }
+            if w <= 0.0 || h <= 0.0 {
+                fail runnable.EsError.AppFail { msg: "resize dimensions must be positive" }
+            }
+            st.with_mutex { s =>
+                s.images[call.resource.id].width = w.to_u64()
+                s.images[call.resource.id].height = h.to_u64()
+            }
+            return call.recv
+        }
+        fail runnable.EsError.Runtime { msg: "unknown image method '${call.name}'", line: 0u32, func: "<native>", trace: [] }
+    }
+}
+
+priv fn image_script() -> str {
+    r#"
+        import images;
+
+        let image = images.open("cover");
+        image.quality = 85;
+        let scaled = image.resize(1200, 800);
+
+        return {
+            same: scaled == image,
+            width: image.width,
+            quality: image["quality"]
+        };
+    "#
+}
+
+priv fn run_example() -> str needs { std.sys.Clock } fails { runnable.EsError } {
+    let st = Shared.new_mutex(State {})
+    defer st.release_mutex()
+    provide { MinimalHost(st) } {
+        let vm = runnable.Vm.new(runnable.Limits.default())
+        let scope = vm.enter_scope()
+        defer vm.exit_scope(move scope)
+        defer {
+            let owned = st.with_mutex { s =>
+                let out = s.owned.clone()
+                s.owned.clear()
+                s.images.clear()
+                out
+            }
+            let i = 0u64
+            while i < owned.len() {
+                let _ = try vm.native_revoke(owned[i])
+                i += 1u64
+            }
+        }
+        let b = runnable.Bindings.new()
+        b.provide("images", vm.namespace("images", ["open"])?)
+        let result = vm.eval_with(image_script(), b)?
+        vm.to_json(result)?
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Clock } {
+    match try run_example() {
+        .Ok(json) => {
+            let _ = try std.sys.Stdio.write_out("$json\n")
+            0u8
+        }
+        .Err(e) => {
+            std.sys.Stdio.eprintln("error: ${e.message()}")
+            1u8
+        }
+    }
+}
+
+test "minimal single-match native resource host" {
+    provide { std.sys.Clock.Fixed } {
+        let json = run_example()?
+        assert json == r#"{"same":true,"width":1200,"quality":85}"#
+    }
+}

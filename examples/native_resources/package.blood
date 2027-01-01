@@ -1,0 +1,6 @@
+Package {
+    name: "native_resources"
+    version: "0.3.0"
+    entry: "native_resources.main"
+    deps: [Dep { name: "runnable", source: .Path { path: "../../runnable" }, caps: [.Clock] }]
+}

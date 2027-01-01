@@ -1,0 +1,137 @@
+namespace native_resources
+
+priv struct AppState {
+    guard: ResourceGuard = ResourceGuard.new(16u64, 1048576u64),
+    images: ImageStore = ImageStore {},
+    http: HttpState = HttpState {},
+}
+
+// Multi-module host routing by kind constants to separate modules (images.blood, http.blood).
+priv layer AppHost(st: Shared<Mutex<AppState>>): runnable.Host {
+    fn call(call: runnable.HostCall, mut vm: runnable.Vm) -> runnable.HostValue fails { runnable.EsError } {
+        if call.module == "images" && call.name == "open" {
+            let name = vm.as_str(call.args[0])?
+            return st.with_mutex { s => s.images.open(mut s.guard, mut vm, name)? }
+        }
+        fail runnable.EsError.Runtime { msg: "unknown host call ${call.module}.${call.name}", line: 0u32, func: "<host>", trace: [] }
+    }
+
+    fn native_get(resource: runnable.NativeRef, key: str, mut vm: runnable.Vm) -> runnable.HostValue fails { runnable.EsError } {
+        match resource.kind {
+            KIND_IMAGE => st.with_mutex { s => s.images.get(resource.id, key, mut vm)? },
+            KIND_REQUEST | KIND_RESPONSE | KIND_HEADERS => st.with_mutex { s => s.http.get(mut s.guard, resource, key, mut vm)? },
+            _ => fail runnable.EsError.Runtime { msg: "unknown native kind", line: 0u32, func: "<native>", trace: [] },
+        }
+    }
+
+    fn native_set(resource: runnable.NativeRef, key: str, val: runnable.HostValue, mut vm: runnable.Vm) fails { runnable.EsError } {
+        match resource.kind {
+            KIND_IMAGE => st.with_mutex { s => s.images.set(resource.id, key, val)? },
+            KIND_REQUEST | KIND_RESPONSE | KIND_HEADERS => st.with_mutex { s => s.http.set(resource, key, val, mut vm)? },
+            _ => fail runnable.EsError.Runtime { msg: "unknown native kind", line: 0u32, func: "<native>", trace: [] },
+        }
+    }
+
+    fn native_call(call: runnable.NativeCall, mut _vm: runnable.Vm) -> runnable.HostValue fails { runnable.EsError } {
+        match call.resource.kind {
+            KIND_IMAGE => st.with_mutex { s => s.images.call(call)? },
+            _ => fail runnable.EsError.Runtime { msg: "native resource has no method '${call.name}'", line: 0u32, func: "<native>", trace: [] },
+        }
+    }
+}
+
+priv fn combined_script() -> str {
+    r#"
+        import images;
+
+        let image = images.open("cover");
+        image.quality = 85;
+        let scaled = image.resize(1200, 800);
+
+        response.status = 201;
+        response.headers["X-Request-ID"] = request.id;
+        response.headers["X-Image-Width"] = "1200";
+        let headers = response.headers;
+
+        return {
+            same_image: scaled == image,
+            same_headers: headers == response.headers,
+            width: image.width,
+            quality: image["quality"],
+            status: response.status,
+            req_header: headers["X-Request-ID"],
+            missing_header: headers["X-Missing"]
+        };
+    "#
+}
+
+priv fn run_request(max_resources: u64, max_bytes: u64, script: str) -> str needs { std.sys.Clock } fails { runnable.EsError } {
+    let st = Shared.new_mutex(AppState {
+        guard: ResourceGuard.new(max_resources, max_bytes),
+    })
+    defer st.release_mutex()
+    provide { AppHost(st) } {
+        let vm = runnable.Vm.new(runnable.Limits.default())
+        let scope = vm.enter_scope()
+        defer vm.exit_scope(move scope)
+        // Invocation cleanup runs on EVERY exit path: normal return, script error,
+        // host error, or partial setup failure.
+        defer {
+            st.with_mutex { s =>
+                s.guard.revoke_all(mut vm)
+                s.images.entries.clear()
+                s.http.headers.clear()
+                s.http.headers_handle = .None
+            }
+        }
+
+        let req_v = st.with_mutex { s => s.guard.register(mut vm, KIND_REQUEST, 0u64, 64u64)? }
+        let res_v = st.with_mutex { s => s.guard.register(mut vm, KIND_RESPONSE, 0u64, 64u64)? }
+
+        let b = runnable.Bindings.new()
+        b.provide("images", vm.namespace("images", ["open"])?)
+        b.inject("request", req_v)
+        b.inject("response", res_v)
+
+        let out = vm.eval_with(script, b)?
+        vm.to_json(out)?
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Clock } {
+    match try run_request(16u64, 1048576u64, combined_script()) {
+        .Ok(json) => {
+            let _ = try std.sys.Stdio.write_out("$json\n")
+            0u8
+        }
+        .Err(e) => {
+            std.sys.Stdio.eprintln("error: ${e.message()}")
+            1u8
+        }
+    }
+}
+
+test "multi-module native host: images + request/response/headers" {
+    provide { std.sys.Clock.Fixed } {
+        let json = run_request(16u64, 1048576u64, combined_script())?
+        assert json == r#"{"same_image":true,"same_headers":true,"width":1200,"quality":85,"status":201,"req_header":"req-9001","missing_header":null}"#
+    }
+}
+
+test "multi-module native host: rollback on failed registration and cleanup on error" {
+    provide { std.sys.Clock.Fixed } {
+        // Cap of 2 resources allows request + response, so images.open("cover") fails
+        // registration and rolls back both the VM slot and host ImageStore entry.
+        let r_cap = try run_request(2u64, 1048576u64, r#"
+            import images;
+            let img = images.open("cover") else null;
+            return { opened: img != null, status: response.status };
+        "#)
+        assert (match r_cap { .Ok(j) => j == r#"{"opened":false,"status":200}"#, .Err(_) => false })
+
+        // Cap of 1 resource fails during setup (when registering response after request),
+        // rolling back request cleanly via defer.
+        let r_setup = try run_request(1u64, 1048576u64, "1;")
+        assert r_setup is .Err(_)
+    }
+}

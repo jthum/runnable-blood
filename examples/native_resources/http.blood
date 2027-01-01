@@ -1,0 +1,90 @@
+namespace native_resources
+
+pub const KIND_REQUEST: u16 = 2
+pub const KIND_RESPONSE: u16 = 3
+pub const KIND_HEADERS: u16 = 4
+
+pub struct HttpState {
+    req_id: str = "req-9001",
+    req_method: str = "POST",
+    res_status: u64 = 200,
+    headers: Vec<(str, str)> = [],
+    headers_handle: Option<runnable.Handle> = .None,
+}
+
+pub fn HttpState.get(
+    mut http: HttpState,
+    mut guard: ResourceGuard,
+    resource: runnable.NativeRef,
+    key: str,
+    mut vm: runnable.Vm,
+) -> runnable.HostValue fails { runnable.EsError } {
+    if resource.kind == KIND_REQUEST {
+        return match key {
+            "id" => vm.str_val(http.req_id.clone())?,
+            "method" => vm.str_val(http.req_method.clone())?,
+            _ => fail runnable.EsError.Runtime { msg: "unknown request property '$key'", line: 0u32, func: "<native>", trace: [] },
+        }
+    }
+    if resource.kind == KIND_RESPONSE {
+        if key == "status" {
+            return runnable.HostValue.num(http.res_status.to_f64())
+        }
+        if key == "headers" {
+            if http.headers_handle is .Some(h) {
+                return vm.get(h)?
+            }
+            // Live nested view: register with the invocation guard and pin with a Handle
+            // so response.headers == response.headers stays true across reads.
+            let hv = guard.register(mut vm, KIND_HEADERS, resource.id, 64u64)?
+            let h = vm.retain(hv)?
+            guard.track_handle(h)
+            http.headers_handle = .Some(h)
+            return hv
+        }
+        fail runnable.EsError.Runtime { msg: "unknown response property '$key'", line: 0u32, func: "<native>", trace: [] }
+    }
+    if resource.kind == KIND_HEADERS {
+        for i in 0..http.headers.len() {
+            if http.headers[i].0 == key {
+                return vm.str_val(http.headers[i].1.clone())?
+            }
+        }
+        return runnable.HostValue.null()
+    }
+    fail runnable.EsError.Runtime { msg: "unknown http resource kind", line: 0u32, func: "<native>", trace: [] }
+}
+
+pub fn HttpState.set(
+    mut http: HttpState,
+    resource: runnable.NativeRef,
+    key: str,
+    val: runnable.HostValue,
+    mut vm: runnable.Vm,
+) fails { runnable.EsError } {
+    if resource.kind == KIND_RESPONSE {
+        if key == "status" {
+            if val.as_num() is .Some(n) {
+                if n < 100.0 || n > 599.0 {
+                    fail runnable.EsError.AppFail { msg: "invalid HTTP status code" }
+                }
+                http.res_status = n.to_u64()
+                return
+            }
+            fail runnable.EsError.AppFail { msg: "status must be a number" }
+        }
+        fail runnable.EsError.Runtime { msg: "response property '$key' is read-only", line: 0u32, func: "<native>", trace: [] }
+    }
+    if resource.kind == KIND_HEADERS {
+        let vstr = vm.as_str(val)?
+        for i in 0..http.headers.len() {
+            if http.headers[i].0 == key {
+                http.headers[i].1 = move vstr
+                return
+            }
+        }
+        http.headers.push((key.clone(), move vstr))
+        return
+    }
+    fail runnable.EsError.Runtime { msg: "http resource property '$key' is read-only", line: 0u32, func: "<native>", trace: [] }
+}

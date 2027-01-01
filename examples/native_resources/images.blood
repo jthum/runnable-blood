@@ -1,0 +1,93 @@
+namespace native_resources
+
+pub const KIND_IMAGE: u16 = 1
+
+pub struct ImageEntry {
+    name: str,
+    width: u64,
+    height: u64,
+    quality: u64,
+    bytes: u64,
+}
+
+pub struct ImageStore {
+    entries: Vec<ImageEntry> = [],
+}
+
+pub fn ImageStore.open(
+    mut store: ImageStore,
+    mut guard: ResourceGuard,
+    mut vm: runnable.Vm,
+    name: str,
+) -> runnable.HostValue fails { runnable.EsError } {
+    let (w, h, bytes) = if name == "cover" {
+        (2400u64, 1600u64, 131072u64)
+    } else if name == "thumb" {
+        (400u64, 300u64, 32768u64)
+    } else {
+        fail runnable.EsError.AppFail { msg: "image not found: $name" }
+    }
+    let id = store.entries.len()
+    store.entries.push(ImageEntry { name: name.clone(), width: w, height: h, quality: 80u64, bytes: bytes })
+    match try guard.register(mut vm, KIND_IMAGE, id, bytes) {
+        .Ok(v) => v,
+        .Err(e) => {
+            // Roll back the host store entry too when guard registration fails.
+            let _ = try store.entries.pop()
+            fail e
+        }
+    }
+}
+
+pub fn ImageStore.get(store: ImageStore, id: u64, key: str, mut vm: runnable.Vm) -> runnable.HostValue fails { runnable.EsError } {
+    if id >= store.entries.len() {
+        fail runnable.EsError.Runtime { msg: "invalid image id", line: 0u32, func: "<native>", trace: [] }
+    }
+    let img = store.entries[id]
+    match key {
+        "name" => vm.str_val(img.name.clone())?,
+        "width" => runnable.HostValue.num(img.width.to_f64()),
+        "height" => runnable.HostValue.num(img.height.to_f64()),
+        "quality" => runnable.HostValue.num(img.quality.to_f64()),
+        _ => fail runnable.EsError.Runtime { msg: "unknown image property '$key'", line: 0u32, func: "<native>", trace: [] },
+    }
+}
+
+pub fn ImageStore.set(mut store: ImageStore, id: u64, key: str, val: runnable.HostValue) fails { runnable.EsError } {
+    if id >= store.entries.len() {
+        fail runnable.EsError.Runtime { msg: "invalid image id", line: 0u32, func: "<native>", trace: [] }
+    }
+    if key == "quality" {
+        if val.as_num() is .Some(n) {
+            if n < 1.0 || n > 100.0 {
+                fail runnable.EsError.AppFail { msg: "quality must be between 1 and 100" }
+            }
+            store.entries[id].quality = n.to_u64()
+            return
+        }
+        fail runnable.EsError.AppFail { msg: "quality must be a number" }
+    }
+    fail runnable.EsError.Runtime { msg: "image property '$key' is read-only", line: 0u32, func: "<native>", trace: [] }
+}
+
+pub fn ImageStore.call(mut store: ImageStore, call: runnable.NativeCall) -> runnable.HostValue fails { runnable.EsError } {
+    let id = call.resource.id
+    if id >= store.entries.len() {
+        fail runnable.EsError.Runtime { msg: "invalid image id", line: 0u32, func: "<native>", trace: [] }
+    }
+    if call.name == "resize" {
+        if call.args.len() < 2u64 {
+            fail runnable.EsError.AppFail { msg: "resize(width, height) requires 2 arguments" }
+        }
+        let (Some(w), Some(h)) = (call.args[0].as_num(), call.args[1].as_num()) else {
+            fail runnable.EsError.AppFail { msg: "resize dimensions must be numbers" }
+        }
+        if w <= 0.0 || h <= 0.0 {
+            fail runnable.EsError.AppFail { msg: "resize dimensions must be positive" }
+        }
+        store.entries[id].width = w.to_u64()
+        store.entries[id].height = h.to_u64()
+        return call.recv
+    }
+    fail runnable.EsError.Runtime { msg: "unknown image method '${call.name}'", line: 0u32, func: "<native>", trace: [] }
+}
