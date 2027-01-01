@@ -82,11 +82,11 @@ pub enum Value {
     Null,
     Bool(bool),
     Num(f64),
-    Str(u32),
-    Array(u32),
-    Object(u32),
-    Closure(u32),
-    HostFn(u32),
+    Str(u32, u32),
+    Array(u32, u32),
+    Object(u32, u32),
+    Closure(u32, u32),
+    HostFn(u32, u32),
     JsonGlobal,
     ObjectGlobal,
     MathGlobal,
@@ -159,28 +159,49 @@ pub struct Heap {
     pub arrays: Vec<ArrayObj>,
     pub objects: Vec<ObjectObj>,
     pub closures: Vec<ClosureObj>,
+    pub str_gens: Vec<u32>,
+    pub arr_gens: Vec<u32>,
+    pub obj_gens: Vec<u32>,
+    pub cl_gens: Vec<u32>,
     pub free_strings: Vec<u32>,
     pub free_arrays: Vec<u32>,
     pub free_objects: Vec<u32>,
     pub free_closures: Vec<u32>,
+    pub gen_seed: u32,
     pub mem_bytes: u64,
     pub max_memory_bytes: u64,
     pub gc_cycles: u64,
 }
 
-pub fn Heap.new(max_memory_bytes: u64) -> Heap {
+pub fn Heap.new(max_memory_bytes: u64, gen_seed: u32) -> Heap {
     Heap {
         strings: [],
         arrays: [],
         objects: [],
         closures: [],
+        str_gens: [],
+        arr_gens: [],
+        obj_gens: [],
+        cl_gens: [],
         free_strings: [],
         free_arrays: [],
         free_objects: [],
         free_closures: [],
+        gen_seed: gen_seed | 1u32,
         mem_bytes: 0,
         max_memory_bytes: max_memory_bytes,
         gc_cycles: 0,
+    }
+}
+
+pub fn Heap.is_live(h: Heap, v: Value) -> bool {
+    match v {
+        .Str(id, g) => id.to_u64() < h.str_gens.len() && (g & 1u32) == 1u32 && h.str_gens[id.to_u64()] == g,
+        .Array(id, g) => id.to_u64() < h.arr_gens.len() && (g & 1u32) == 1u32 && h.arr_gens[id.to_u64()] == g,
+        .Object(id, g) => id.to_u64() < h.obj_gens.len() && (g & 1u32) == 1u32 && h.obj_gens[id.to_u64()] == g,
+        .Closure(id, g) => id.to_u64() < h.cl_gens.len() && (g & 1u32) == 1u32 && h.cl_gens[id.to_u64()] == g && h.closures[id.to_u64()].proto_id != DEAD_PROTO,
+        .HostFn(_, g) => g == h.gen_seed,
+        _ => true,
     }
 }
 
@@ -197,12 +218,17 @@ pub fn Heap.alloc_str(mut h: Heap, move s: str) -> Value fails { EsError } {
     h.charge(cost)?
     if h.free_strings.len() > 0u64 {
         let id = h.free_strings.pop() catch { std.NotFound => 0u32 }
-        h.strings.set(id.to_u64(), move s) catch { std.NotFound => () }
-        return Value.Str(id)
+        let u = id.to_u64()
+        let g = (h.str_gens[u] + 1u32) | 1u32
+        h.str_gens.set(u, g) catch { std.NotFound => () }
+        h.strings.set(u, move s) catch { std.NotFound => () }
+        return Value.Str(id, g)
     }
     let id = h.strings.len().to_u32()
+    let g = h.gen_seed
     h.strings.push(move s)
-    Value.Str(id)
+    h.str_gens.push(g)
+    Value.Str(id, g)
 }
 
 pub fn Heap.alloc_array(mut h: Heap, move items: Vec<Value>) -> Value fails { EsError } {
@@ -210,24 +236,34 @@ pub fn Heap.alloc_array(mut h: Heap, move items: Vec<Value>) -> Value fails { Es
     h.charge(cost)?
     if h.free_arrays.len() > 0u64 {
         let id = h.free_arrays.pop() catch { std.NotFound => 0u32 }
-        h.arrays.set(id.to_u64(), ArrayObj { items: move items }) catch { std.NotFound => () }
-        return Value.Array(id)
+        let u = id.to_u64()
+        let g = (h.arr_gens[u] + 1u32) | 1u32
+        h.arr_gens.set(u, g) catch { std.NotFound => () }
+        h.arrays.set(u, ArrayObj { items: move items }) catch { std.NotFound => () }
+        return Value.Array(id, g)
     }
     let id = h.arrays.len().to_u32()
+    let g = h.gen_seed
     h.arrays.push(ArrayObj { items: move items })
-    Value.Array(id)
+    h.arr_gens.push(g)
+    Value.Array(id, g)
 }
 
 pub fn Heap.alloc_object(mut h: Heap) -> Value fails { EsError } {
     h.charge(48u64)?
     if h.free_objects.len() > 0u64 {
         let id = h.free_objects.pop() catch { std.NotFound => 0u32 }
-        h.objects.set(id.to_u64(), ObjectObj { keys: [], vals: [] }) catch { std.NotFound => () }
-        return Value.Object(id)
+        let u = id.to_u64()
+        let g = (h.obj_gens[u] + 1u32) | 1u32
+        h.obj_gens.set(u, g) catch { std.NotFound => () }
+        h.objects.set(u, ObjectObj { keys: [], vals: [] }) catch { std.NotFound => () }
+        return Value.Object(id, g)
     }
     let id = h.objects.len().to_u32()
+    let g = h.gen_seed
     h.objects.push(ObjectObj { keys: [], vals: [] })
-    Value.Object(id)
+    h.obj_gens.push(g)
+    Value.Object(id, g)
 }
 
 pub fn Heap.alloc_closure(mut h: Heap, proto_id: u32, move captures: Vec<Value>) -> Value fails { EsError } {
@@ -235,12 +271,17 @@ pub fn Heap.alloc_closure(mut h: Heap, proto_id: u32, move captures: Vec<Value>)
     h.charge(cost)?
     if h.free_closures.len() > 0u64 {
         let id = h.free_closures.pop() catch { std.NotFound => 0u32 }
-        h.closures.set(id.to_u64(), ClosureObj { proto_id: proto_id, captures: move captures }) catch { std.NotFound => () }
-        return Value.Closure(id)
+        let u = id.to_u64()
+        let g = (h.cl_gens[u] + 1u32) | 1u32
+        h.cl_gens.set(u, g) catch { std.NotFound => () }
+        h.closures.set(u, ClosureObj { proto_id: proto_id, captures: move captures }) catch { std.NotFound => () }
+        return Value.Closure(id, g)
     }
     let id = h.closures.len().to_u32()
+    let g = h.gen_seed
     h.closures.push(ClosureObj { proto_id: proto_id, captures: move captures })
-    Value.Closure(id)
+    h.cl_gens.push(g)
+    Value.Closure(id, g)
 }
 
 pub fn Heap.get_str(h: Heap, id: u32) -> str {
@@ -351,11 +392,11 @@ pub fn Heap.mark_sweep(mut h: Heap, move roots: Vec<Value>) {
     loop () {
         let v = work.pop() catch { std.NotFound => break }
         match v {
-            .Str(id) => {
+            .Str(id, _) => {
                 let u = id.to_u64()
                 if u < m_str.len() { m_str.set(u, true) catch { std.NotFound => () } }
             }
-            .Array(id) => {
+            .Array(id, _) => {
                 let u = id.to_u64()
                 if u < m_arr.len() && !m_arr[u] {
                     m_arr.set(u, true) catch { std.NotFound => () }
@@ -367,7 +408,7 @@ pub fn Heap.mark_sweep(mut h: Heap, move roots: Vec<Value>) {
                     }
                 }
             }
-            .Object(id) => {
+            .Object(id, _) => {
                 let u = id.to_u64()
                 if u < m_obj.len() && !m_obj[u] {
                     m_obj.set(u, true) catch { std.NotFound => () }
@@ -379,7 +420,7 @@ pub fn Heap.mark_sweep(mut h: Heap, move roots: Vec<Value>) {
                     }
                 }
             }
-            .Closure(id) => {
+            .Closure(id, _) => {
                 let u = id.to_u64()
                 if u < m_cl.len() && !m_cl[u] {
                     m_cl.set(u, true) catch { std.NotFound => () }
@@ -405,6 +446,9 @@ pub fn Heap.mark_sweep(mut h: Heap, move roots: Vec<Value>) {
         if m_str[i] {
             live_bytes += 24u64 + h.strings[i].len()
         } else {
+            if (h.str_gens[i] & 1u32) == 1u32 {
+                h.str_gens.set(i, h.str_gens[i] + 1u32) catch { std.NotFound => () }
+            }
             h.strings.set(i, "") catch { std.NotFound => () }
             h.free_strings.push(i.to_u32())
         }
@@ -417,6 +461,9 @@ pub fn Heap.mark_sweep(mut h: Heap, move roots: Vec<Value>) {
         if m_arr[i] {
             live_bytes += 32u64 + h.arrays[i].items.len() * 16u64
         } else {
+            if (h.arr_gens[i] & 1u32) == 1u32 {
+                h.arr_gens.set(i, h.arr_gens[i] + 1u32) catch { std.NotFound => () }
+            }
             h.arrays[i].items.clear()
             h.free_arrays.push(i.to_u32())
         }
@@ -436,6 +483,9 @@ pub fn Heap.mark_sweep(mut h: Heap, move roots: Vec<Value>) {
                 continue(k + 1u64)
             }
         } else {
+            if (h.obj_gens[i] & 1u32) == 1u32 {
+                h.obj_gens.set(i, h.obj_gens[i] + 1u32) catch { std.NotFound => () }
+            }
             h.objects[i].keys.clear()
             h.objects[i].vals.clear()
             if h.objects[i].index.len() > 0u64 { h.objects[i].index = [] }
@@ -450,6 +500,9 @@ pub fn Heap.mark_sweep(mut h: Heap, move roots: Vec<Value>) {
         if m_cl[i] {
             live_bytes += 32u64 + h.closures[i].captures.len() * 16u64
         } else {
+            if (h.cl_gens[i] & 1u32) == 1u32 {
+                h.cl_gens.set(i, h.cl_gens[i] + 1u32) catch { std.NotFound => () }
+            }
             h.closures[i].proto_id = DEAD_PROTO
             h.closures[i].captures.clear()
             h.free_closures.push(i.to_u32())
@@ -467,16 +520,16 @@ pub fn Value.type_name(v: Value) -> str {
         .Null => "null",
         .Bool(_) => "bool",
         .Num(_) => "number",
-        .Str(_) => "string",
-        .Array(_) => "array",
-        .Object(_) | .ObjectGlobal | .JsonGlobal | .MathGlobal => "object",
-        .Closure(_) | .HostFn(_) | .TypeFn => "function",
+        .Str(_, _) => "string",
+        .Array(_, _) => "array",
+        .Object(_, _) | .ObjectGlobal | .JsonGlobal | .MathGlobal => "object",
+        .Closure(_, _) | .HostFn(_, _) | .TypeFn => "function",
     }
 }
 
 pub fn Value.json_omitted(v: Value) -> bool {
     match v {
-        .Closure(_) | .HostFn(_) | .ObjectGlobal | .JsonGlobal | .MathGlobal | .TypeFn => true,
+        .Closure(_, _) | .HostFn(_, _) | .ObjectGlobal | .JsonGlobal | .MathGlobal | .TypeFn => true,
         _ => false,
     }
 }
@@ -486,7 +539,7 @@ pub fn Value.is_truthy(v: Value, h: Heap) -> bool {
         .Null => false,
         .Bool(b) => b,
         .Num(n) => n != 0.0 && !std.f64.is_nan(n),
-        .Str(id) => if h.strings.get_view(id.to_u64()) is .Some(s) { s.len() > 0u64 } else { false },
+        .Str(id, _) => if h.strings.get_view(id.to_u64()) is .Some(s) { s.len() > 0u64 } else { false },
         _ => true,
     }
 }
@@ -496,16 +549,16 @@ pub fn Value.strict_eq(a: Value, b: Value, h: Heap) -> bool {
         .Null => b is .Null,
         .Bool(x) => if b is .Bool(y) { x == y } else { false },
         .Num(x) => if b is .Num(y) { x == y } else { false },
-        .Str(x) => if b is .Str(y) {
+        .Str(x, _) => if b is .Str(y, _) {
             if x == y { true }
             else if h.strings.get_view(x.to_u64()) is .Some(sx) {
                 if h.strings.get_view(y.to_u64()) is .Some(sy) { sx == sy } else { false }
             } else { false }
         } else { false },
-        .Array(x) => if b is .Array(y) { x == y } else { false },
-        .Object(x) => if b is .Object(y) { x == y } else { false },
-        .Closure(x) => if b is .Closure(y) { x == y } else { false },
-        .HostFn(x) => if b is .HostFn(y) { x == y } else { false },
+        .Array(x, gx) => if b is .Array(y, gy) { x == y && gx == gy } else { false },
+        .Object(x, gx) => if b is .Object(y, gy) { x == y && gx == gy } else { false },
+        .Closure(x, gx) => if b is .Closure(y, gy) { x == y && gx == gy } else { false },
+        .HostFn(x, gx) => if b is .HostFn(y, gy) { x == y && gx == gy } else { false },
         .JsonGlobal => b is .JsonGlobal,
         .ObjectGlobal => b is .ObjectGlobal,
         .MathGlobal => b is .MathGlobal,
@@ -591,12 +644,12 @@ priv fn TextBuf.join(mut buf: TextBuf, h: Heap, id: u32, sep: str, depth: u64) f
             buf.out.push(sep)
         }
         let item = arr.items[i]
-        if item is .Str(sid) {
+        if item is .Str(sid, _) {
             if h.strings.get_view(sid.to_u64()) is .Some(s) {
                 buf.check(h, s.len())?
                 buf.out.push(s)
             }
-        } else if item is .Array(sub) {
+        } else if item is .Array(sub, _) {
             buf.join(h, sub, ",", depth + 1u64)?
         } else if !(item is .Null) {
             let s = item.scalar_str(h)
@@ -614,12 +667,12 @@ pub fn Heap.join(h: Heap, id: u32, sep: str) -> str fails { EsError } {
 
 // String conversion for join/stringify, failing instead of overflowing on hostile nesting.
 pub fn Value.stringify(v: Value, h: Heap) -> str fails { EsError } {
-    if v is .Array(id) { h.join(id, ",")? } else { v.scalar_str(h) }
+    if v is .Array(id, _) { h.join(id, ",")? } else { v.scalar_str(h) }
 }
 
 // Infallible rendering for hosts and messages; "..." when an array cannot be rendered.
 pub fn Value.to_str(v: Value, h: Heap) -> str {
-    if v is .Array(id) { h.join(id, ",") ?? "..." } else { v.scalar_str(h) }
+    if v is .Array(id, _) { h.join(id, ",") ?? "..." } else { v.scalar_str(h) }
 }
 
 priv fn Value.scalar_str(v: Value, h: Heap) -> str {
@@ -627,11 +680,11 @@ priv fn Value.scalar_str(v: Value, h: Heap) -> str {
         .Null => "null",
         .Bool(b) => if b { "true" } else { "false" },
         .Num(n) => format_num(n),
-        .Str(id) => h.get_str(id),
-        .Array(_) => "",
-        .Object(_) => "[object Object]",
-        .Closure(_) => "[Function]",
-        .HostFn(_) => "[HostFunction]",
+        .Str(id, _) => h.get_str(id),
+        .Array(_, _) => "",
+        .Object(_, _) => "[object Object]",
+        .Closure(_, _) => "[Function]",
+        .HostFn(_, _) => "[HostFunction]",
         .JsonGlobal => "[object JSON]",
         .ObjectGlobal => "[Function: Object]",
         .MathGlobal => "[object Math]",
@@ -683,10 +736,10 @@ priv fn TextBuf.json(mut buf: TextBuf, v: Value, h: Heap, depth: u64) fails { Es
         .Num(n) => {
             if std.f64.is_nan(n) || std.f64.is_infinite(n) { buf.out.push("null") } else { push_num(mut buf.out, n) }
         }
-        .Str(id) => {
+        .Str(id, _) => {
             if h.strings.get_view(id.to_u64()) is .Some(s) { buf.json_str(h, s)? } else { buf.out.push("\"\"") }
         }
-        .Array(id) => {
+        .Array(id, _) => {
             buf.out.push("[")
             let n = h.arr_len(id)
             for i in 0..n {
@@ -695,7 +748,7 @@ priv fn TextBuf.json(mut buf: TextBuf, v: Value, h: Heap, depth: u64) fails { Es
             }
             buf.out.push("]")
         }
-        .Object(id) => {
+        .Object(id, _) => {
             buf.out.push("{")
             if h.objects.get_view(id.to_u64()) is .Some(o) {
                 let first = true
@@ -853,7 +906,7 @@ priv fn JsonParser.parse_val(mut p: JsonParser, mut h: Heap, depth: u64) -> Valu
     if b == 91u8 {
         p.pos += 1u64
         let arr = h.alloc_array([])?
-        let aid = match arr { .Array(id) => id, _ => 0u32 }
+        let aid = match arr { .Array(id, _) => id, _ => 0u32 }
         p.skip_ws()
         if p.pos < n && p.src.byte(p.pos) == 93u8 {
             p.pos += 1u64
@@ -877,7 +930,7 @@ priv fn JsonParser.parse_val(mut p: JsonParser, mut h: Heap, depth: u64) -> Valu
     if b == 123u8 {
         p.pos += 1u64
         let obj = h.alloc_object()?
-        let oid = match obj { .Object(id) => id, _ => 0u32 }
+        let oid = match obj { .Object(id, _) => id, _ => 0u32 }
         p.skip_ws()
         if p.pos < n && p.src.byte(p.pos) == 125u8 {
             p.pos += 1u64

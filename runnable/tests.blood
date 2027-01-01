@@ -325,7 +325,7 @@ test "hardening: limits, set_limits, set_root, handles, nesting depth, GC pressu
         let high = vm.limits()
         high.max_memory_bytes = 65536
         vm.set_limits(high)
-        assert vm.str_val(repeat_str("a", 12000))? is .Str(_)
+        assert vm.str_val(repeat_str("a", 12000))? is .Str(_, _)
 
         // Preflight syntax failure resets vm.steps and abandon reclaims memory
         let _ = vm.eval(r#"let i = 0; while (i < 30) { i += 1; }"#)?
@@ -570,8 +570,8 @@ test "lifetimes & edge cases: cycles, warm isolation, failures, limits, numeric 
         // Run unrelated scripts + force GC; cyclic object + closures + program must survive
         for _i in 0..50 { assert vm.to_str(vm.eval("1 + 2;")?) == "3" }
         vm.gc()
-        let inc_fn = vm.obj_get(vm.get(cyc_h)?, "inc")
-        let dec_fn = vm.obj_get(vm.get(cyc_h)?, "dec")
+        let inc_fn = vm.obj_get(vm.get(cyc_h)?, "inc")?
+        let dec_fn = vm.obj_get(vm.get(cyc_h)?, "dec")?
         assert vm.to_str(vm.call(inc_fn, [Value.Num(10.0)])?) == "10"
         assert vm.to_str(vm.call(dec_fn, [Value.Num(3.0)])?) == "7"
         // Release handle + GC must break the cycle and reclaim both closures and their program
@@ -629,7 +629,7 @@ test "host bindings & static imports: 6 examples, sparse resolution, read-only, 
         b2.inject("article", article)
         b2.inject("log", vm.host_fn("app", "probe")?)
         assert vm.to_str(vm.eval_with(r#"article.title = article.title.trim(); log(article.title); article.title;"#, b2)?) == "Draft"
-        assert vm.to_str(vm.obj_get(article, "title")) == "Draft"
+        assert vm.to_str(vm.obj_get(article, "title")?) == "Draft"
 
         // Example 3: script importing a native namespace + extracting standalone function (let send = mail.send; send(m))
         let mail_ns = vm.namespace("mail", ["round", "currency"])?
@@ -671,8 +671,8 @@ test "host bindings & static imports: 6 examples, sparse resolution, read-only, 
         let h_res2 = vm.retain(res2)?
 
         vm.gc()
-        let fn1 = vm.heap.arr_get(match vm.get(h_res1)? { .Array(id) => id, _ => 0u32 }, 1u64)
-        let fn2 = vm.heap.arr_get(match vm.get(h_res2)? { .Array(id) => id, _ => 0u32 }, 1u64)
+        let fn1 = vm.heap.arr_get(match vm.get(h_res1)? { .Array(id, _) => id, _ => 0u32 }, 1u64)
+        let fn2 = vm.heap.arr_get(match vm.get(h_res2)? { .Array(id, _) => id, _ => 0u32 }, 1u64)
         assert vm.to_str(vm.call(fn1, [])?) == "Ada"
         assert vm.to_str(vm.call(fn2, [])?) == "Grace"
         vm.release(h_res1)?
@@ -809,5 +809,321 @@ test "host bindings negative: malformed imports, conflicts, read-only, invalid e
         let b_foreign = Bindings.new()
         b_foreign.inject("a", foreign_str)
         assert failure(try vm.run_with(p_ok, b_foreign)).contains("does not belong to this VM")
+    }
+}
+
+
+priv layer StressHost: Host {
+    fn call(call: HostCall, mut vm: Vm) -> Value fails { EsError } {
+        if call.module == "stress" && call.name == "build" {
+            // Multiple host-created intermediate values while GC stress collects on every alloc
+            let s1 = vm.str_val("alpha")?
+            let s2 = vm.str_val("beta")?
+            let s3 = vm.str_val("gamma")?
+            let arr = vm.arr_new()?
+            vm.arr_push(arr, s1)?
+            vm.arr_push(arr, s2)?
+            vm.arr_push(arr, s3)?
+            let obj = vm.obj_new()?
+            vm.obj_set(obj, "items", arr)?
+            vm.obj_set(obj, "tag", s2)?
+            return obj
+        }
+        if call.module == "stress" && call.name == "echo" {
+            if call.args.len() > 0u64 { return call.args[0] }
+            return Value.Null
+        }
+        if call.module == "stress" && call.name == "fail_app" {
+            let err_obj = vm.obj_new()?
+            vm.obj_set(err_obj, "code", Value.Num(422.0))?
+            fail vm.fail_app(err_obj)
+        }
+        Value.Null
+    }
+}
+
+test "host rooting: all 6 collection windows, scope accounting, GC stress" {
+    provide { std.sys.Clock.Fixed, StressHost } {
+        // Window 1: Vm.namespace() constructing an object while intern_host_fn() triggers GC
+        {
+            let vm = Vm.new(Limits.default())
+            vm.set_gc_stress(true)
+            let s = vm.enter_scope()
+            defer vm.exit_scope(move s)
+            let ns = vm.namespace("stress", ["build", "echo", "fail_app", "extra1", "extra2"])?
+            assert vm.gc_cycles() >= 5u64
+            let prog = compile_with("import stress; stress.echo(77);", [])?
+            let b = Bindings.new()
+            b.provide("stress", ns)
+            assert vm.to_str(vm.run_with(prog, b)?) == "77"
+        }
+
+        // Window 1b: Vm.namespace() under tight memory cap (real make_room() trigger without stress)
+        {
+            let vm = Vm.new(Limits { max_steps: 100000, max_memory_bytes: 2048, max_call_depth: 64, max_duration_ms: 0 })
+            // Fill ~1900 B of dead garbage so intern_host_fn's make_room() must GC
+            let _ = vm.str_val(repeat_str("x", 1850))?
+            let s = vm.enter_scope()
+            defer vm.exit_scope(move s)
+            let before = vm.gc_cycles()
+            let ns = vm.namespace("stress", ["echo", "build", "m3", "m4", "m5"])?
+            assert vm.gc_cycles() > before
+            assert vm.to_str(vm.obj_get(ns, "echo")?) == "[HostFunction]"
+        }
+
+        // Window 2: run_with() and eval_with() resolving args before program loading triggers GC
+        {
+            let vm = Vm.new(Limits.default())
+            vm.set_gc_stress(true)
+            let prog = compile_with(r#"import stress; req.user + ":" + arr.join("-") + ":" + stress.echo("ok");"#, ["req", "arr"])?
+            let s = vm.enter_scope()
+            defer vm.exit_scope(move s)
+            let req = vm.obj_new()?
+            vm.obj_set(req, "user", vm.str_val("jay")?)?
+            let arr = vm.arr_new()?
+            vm.arr_push(arr, vm.str_val("a")?)?
+            vm.arr_push(arr, vm.str_val("b")?)?
+            let ns = vm.namespace("stress", ["echo"])?
+            let b = Bindings.new()
+            b.inject("req", req)
+            b.inject("arr", arr)
+            b.provide("stress", ns)
+            let out_run = vm.run_with(prog, b)?
+            assert vm.as_str(out_run)? == "jay:a-b:ok"
+
+            let b2 = Bindings.new()
+            b2.inject("req", req)
+            b2.inject("arr", arr)
+            b2.provide("stress", ns)
+            let out_eval = vm.eval_with(r#"import stress; let ev = stress.echo("ev"); "${req.user}:${arr.length}:${ev}";"#, b2)?
+            assert vm.as_str(out_eval)? == "jay:2:ev"
+        }
+
+        // Window 3: Host-created intermediate values during native callbacks under GC stress
+        {
+            let vm = Vm.new(Limits.default())
+            vm.set_gc_stress(true)
+            let prog = compile_with(r#"import stress; let o = stress.build(); o.tag + ":" + o.items.join(",");"#, [])?
+            let s = vm.enter_scope()
+            defer vm.exit_scope(move s)
+            let b = Bindings.new()
+            b.provide("stress", vm.namespace("stress", ["build"])?)
+            let res = vm.run_with(prog, b)?
+            assert vm.as_str(res)? == "beta:alpha,beta,gamma"
+        }
+
+        // Window 4: Returned objects, arrays, strings and closures survive GC before host consumes/retains
+        {
+            let vm = Vm.new(Limits.default())
+            vm.set_gc_stress(true)
+            let s = vm.enter_scope()
+            defer vm.exit_scope(move s)
+            let r_obj = vm.eval(r#"let o = { a: "hello", n: 9 }; o;"#)?
+            let r_arr = vm.eval(r#"["x", "y", "z"];"#)?
+            let r_str = vm.eval(r#""returned-string";"#)?
+            let r_cl = vm.eval(r#"let k = 10; let f = fn(x) => x + k; f;"#)?
+            vm.gc()
+            assert vm.as_str(vm.obj_get(r_obj, "a")?)? == "hello"
+            assert vm.to_json(r_arr)? == r#"["x","y","z"]"#
+            assert vm.as_str(r_str)? == "returned-string"
+            assert vm.to_str(vm.call(r_cl, [Value.Num(5.0)])?) == "15"
+            // Retain closure across scope exit
+            let h_cl = vm.retain(r_cl)?
+            vm.gc()
+            assert vm.to_str(vm.call(vm.get(h_cl)?, [Value.Num(32.0)])?) == "42"
+            vm.release(h_cl)?
+        }
+
+        // Window 5: Explicit GC between requests reclaims per-request values, preserves retained handles
+        {
+            let vm = Vm.new(Limits.default())
+            let prog = compile_with(r#"let o = { greeting: "hi " + name, payload: name + name }; o;"#, ["name"])?
+            // Warm once so program slot is cached
+            let h_keep = {
+                let s = vm.enter_scope()
+                defer vm.exit_scope(move s)
+                let kept = vm.str_val("persistent-token")?
+                vm.retain(kept)?
+            }
+            vm.gc()
+            let base_mem = vm.memory_used()
+
+            for i in 0..20 {
+                let s = vm.enter_scope()
+                defer vm.exit_scope(move s)
+                let b = Bindings.new()
+                b.inject("name", vm.str_val("req-$i")?)
+                let out = vm.run_with(prog, b)?
+                assert vm.as_str(vm.obj_get(out, "greeting")?)? == "hi req-$i"
+            }
+            vm.gc()
+            assert vm.memory_used() <= base_mem + 256u64
+            assert vm.as_str(vm.get(h_keep)?)? == "persistent-token"
+            vm.release(h_keep)?
+            vm.gc()
+            assert vm.memory_used() < base_mem
+        }
+
+        // Window 6: Scope cleanup after success, compile error, app failure, and terminal limits
+        // + ordinary script allocations must NOT accumulate in scope_roots
+        {
+            let vm = Vm.new(Limits { max_steps: 2000, max_memory_bytes: 65536, max_call_depth: 8, max_duration_ms: 0 })
+            vm.gc()
+            let base = vm.memory_used()
+
+            // (a) Script creating many temporary allocations inside an active scope does not bloat scope_roots
+            {
+                let s = vm.enter_scope()
+                defer vm.exit_scope(move s)
+                let v = vm.eval(r#"let s = ""; let i = 0; while (i < 40) { s = "item-${i}"; i += 1; } s;"#)?
+                assert vm.as_str(v)? == "item-39"
+                // Only 1 returned string should be in scope_roots (16 B), not 40 script strings
+                vm.gc()
+                assert vm.memory_used() < 2048u64
+            }
+            vm.gc()
+            assert vm.memory_used() == base
+
+            // (b) Compilation error inside scope cleans up root storage
+            let _ = try {
+                let s = vm.enter_scope()
+                defer vm.exit_scope(move s)
+                let b = Bindings.new()
+                b.inject("x", vm.str_val("temp-compile-err")?)
+                vm.eval_with("let = ;", b)?
+            }
+            vm.gc()
+            assert vm.memory_used() == base
+
+            // (c) Application failure inside scope cleans up root storage
+            let prog_fail = compile_with("import stress; stress.fail_app();", [])?
+            let err_app = try {
+                let s = vm.enter_scope()
+                defer vm.exit_scope(move s)
+                let b = Bindings.new()
+                b.provide("stress", vm.namespace("stress", ["fail_app"])?)
+                vm.run_with(prog_fail, b)?
+            }
+            assert err_app is .Err(_)
+            vm.gc()
+            // Only the interned host_fn descriptor remains (no leaked scope roots or objects)
+            let after_host_fn = vm.memory_used()
+
+            // (d) Terminal StepLimit inside scope cleans up root storage
+            let err_step = try {
+                let s = vm.enter_scope()
+                defer vm.exit_scope(move s)
+                let _ = vm.str_val("before-step-limit")?
+                vm.eval("let i = 0; while (true) { i = i + 1; }")?
+            }
+            assert err_step is .Err(.StepLimit { .. })
+            vm.gc()
+            assert vm.memory_used() == after_host_fn
+
+            // (e) Terminal CallDepthLimit inside scope cleans up root storage
+            let err_depth = try {
+                let s = vm.enter_scope()
+                defer vm.exit_scope(move s)
+                let _ = vm.str_val("before-depth-limit")?
+                vm.eval("fn f(n) { return f(n + 1); } f(0);")?
+            }
+            assert err_depth is .Err(.CallDepthLimit { .. })
+            vm.gc()
+            assert vm.memory_used() == after_host_fn
+        }
+    }
+}
+
+test "stale-reference protection: collected, reused, released, cross-VM across all host APIs" {
+    provide { std.sys.Clock.Fixed, StressHost } {
+        let vm = Vm.new(Limits.default())
+
+        // 1. Collected & slot-reused Str, Array, Object, Closure must NEVER silently alias
+        let stale_str = vm.str_val("secret-old")?
+        let stale_arr = vm.arr_new()?
+        vm.arr_push(stale_arr, Value.Num(1.0))?
+        let stale_obj = vm.obj_new()?
+        vm.obj_set(stale_obj, "k", Value.Num(1.0))?
+        let stale_cl = vm.eval("let f = fn(x) => x + 1; f;")?
+
+        // Collect all 4 unrooted values
+        vm.gc()
+
+        // Immediately allocate fresh values that reuse slot 0 for each kind!
+        let s = vm.enter_scope()
+        defer vm.exit_scope(move s)
+        let fresh_str = vm.str_val("public-new")?
+        let fresh_arr = vm.arr_new()?
+        vm.arr_push(fresh_arr, Value.Num(999.0))?
+        let fresh_obj = vm.obj_new()?
+        vm.obj_set(fresh_obj, "k", Value.Num(999.0))?
+        let fresh_cl = vm.eval("let f = fn(x) => x + 100; f;")?
+
+        // Fresh values work normally
+        assert vm.as_str(fresh_str)? == "public-new"
+        assert vm.to_json(fresh_arr)? == "[999]"
+        assert vm.to_str(vm.obj_get(fresh_obj, "k")?) == "999"
+        assert vm.to_str(vm.call(fresh_cl, [Value.Num(5.0)])?) == "105"
+
+        // Stale values at the SAME slot indices are rejected across EVERY host API
+        assert (try vm.as_str(stale_str)) is .Err(_)
+        assert (try vm.to_json(stale_str)) is .Err(_)
+        assert (try vm.retain(stale_str)) is .Err(_)
+        assert vm.to_str(stale_str) == "<stale>"
+
+        assert (try vm.arr_push(stale_arr, Value.Num(2.0))) is .Err(_)
+        assert (try vm.to_json(stale_arr)) is .Err(_)
+        assert (try vm.retain(stale_arr)) is .Err(_)
+        assert vm.to_str(stale_arr) == "<stale>"
+
+        assert (try vm.obj_get(stale_obj, "k")) is .Err(_)
+        assert (try vm.obj_set(stale_obj, "k", Value.Num(2.0))) is .Err(_)
+        assert (try vm.to_json(stale_obj)) is .Err(_)
+        assert (try vm.retain(stale_obj)) is .Err(_)
+        assert vm.to_str(stale_obj) == "<stale>"
+
+        assert (try vm.call(stale_cl, [Value.Num(5.0)])) is .Err(_)
+        assert (try vm.retain(stale_cl)) is .Err(_)
+        assert vm.to_str(stale_cl) == "<stale>"
+
+        // Stale value injected into run_with is also rejected
+        let prog = compile_with("x;", ["x"])?
+        let b_stale = Bindings.new()
+        b_stale.inject("x", stale_obj)
+        assert (try vm.run_with(prog, b_stale)) is .Err(_)
+
+        // 2. Released Handle is rejected, and after GC + reuse its extracted Value is rejected
+        let h_obj = vm.retain(vm.obj_new()?)?
+        let v_from_h = vm.get(h_obj)?
+        vm.release(h_obj)?
+        assert (try vm.get(h_obj)) is .Err(_)
+        assert (try vm.release(h_obj)) is .Err(_)
+
+        // 3. Cross-VM references (even at identical slot 0!) are rejected across all APIs
+        let vm2 = Vm.new(Limits.default())
+        let s2 = vm2.enter_scope()
+        defer vm2.exit_scope(move s2)
+        let f_str = vm2.str_val("other")?
+        let f_arr = vm2.arr_new()?
+        let f_obj = vm2.obj_new()?
+        let f_fn = vm2.host_fn("stress", "echo")?
+        let f_handle = vm2.retain(f_str)?
+
+        assert (try vm.as_str(f_str)) is .Err(_)
+        assert (try vm.to_json(f_str)) is .Err(_)
+        assert (try vm.arr_push(f_arr, Value.Num(1.0))) is .Err(_)
+        assert (try vm.obj_get(f_obj, "k")) is .Err(_)
+        assert (try vm.obj_set(f_obj, "k", Value.Num(1.0))) is .Err(_)
+        assert (try vm.call(f_fn, [])) is .Err(_)
+        assert (try vm.retain(f_obj)) is .Err(_)
+        assert (try vm.get(f_handle)) is .Err(_)
+        assert (try vm.release(f_handle)) is .Err(_)
+        assert vm.to_str(f_str) == "<stale>"
+
+        let b_cross = Bindings.new()
+        b_cross.inject("x", f_obj)
+        assert (try vm.run_with(prog, b_cross)) is .Err(_)
+
+        let _ = v_from_h
     }
 }

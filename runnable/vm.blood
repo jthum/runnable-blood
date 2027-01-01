@@ -84,7 +84,17 @@ priv struct Retained {
     live: bool,
 }
 
+/// Temporary host rooting scope. Linear so every exit path (normal return, `?`,
+/// compile error, app failure, or terminal limit) must close it with
+/// `vm.exit_scope(move scope)`, typically via `defer`.
+pub linear struct Scope {
+    priv owner: u64,
+    priv mark: u64,
+    priv depth: u64,
+}
+
 priv const RETAIN_COST: u64 = 32
+priv const SCOPE_ROOT_COST: u64 = 16
 priv const HOST_FN_BASE_COST: u64 = 48
 
 pub struct Vm {
@@ -93,10 +103,13 @@ pub struct Vm {
     pub steps: u64,
     priv deadline_ns: u64,
     priv in_host: bool = false,
+    priv gc_stress: bool = false,
     priv gc_at: u64 = 0,
     priv id: u64,
     priv retained: Vec<Retained>,
     priv free_retained: Vec<u64>,
+    priv scope_roots: Vec<Value>,
+    priv scope_marks: Vec<u64>,
     priv host_fns: Vec<HostFnDesc>,
     priv host_fns_bytes: u64 = 0,
     priv protos: Vec<Proto>,
@@ -112,14 +125,18 @@ pub struct Vm {
 }
 
 pub fn Vm.new(limits: Limits) -> Vm {
+    let vid = std.sync.next_unique_id()
+    let seed = ((vid * 2654435761u64) & 0xFFFFFFFFu64).to_u32() | 1u32
     Vm {
         limits: limits,
-        heap: Heap.new(limits.max_memory_bytes),
+        heap: Heap.new(limits.max_memory_bytes, seed),
         steps: 0,
         deadline_ns: 0,
-        id: std.sync.next_unique_id(),
+        id: vid,
         retained: [],
         free_retained: [],
+        scope_roots: [],
+        scope_marks: [],
         host_fns: [],
         protos: [],
         free_protos: [],
@@ -135,17 +152,76 @@ pub fn Vm.new(limits: Limits) -> Vm {
 /// Interns a host function value identified by (module, name).
 pub fn Vm.host_fn(mut vm: Vm, move module: str, move name: str) -> Value fails { EsError } {
     let hid = vm.intern_host_fn(module, move name)?
-    Value.HostFn(hid)
+    Value.HostFn(hid, vm.heap.gen_seed)
+}
+
+/// Opens a temporary host rooting scope. Heap values constructed by the host
+/// or returned from VM entry points while a scope is active stay rooted until
+/// `vm.exit_scope(move scope)`. Ordinary script allocations are not added.
+pub fn Vm.enter_scope(mut vm: Vm) -> Scope {
+    let mark = vm.scope_roots.len()
+    vm.scope_marks.push(mark)
+    Scope { owner: vm.id, mark: mark, depth: vm.scope_marks.len() }
+}
+
+/// Closes a temporary host rooting scope and refunds its root storage accounting.
+pub fn Vm.exit_scope(mut vm: Vm, move s: Scope) {
+    let Scope { owner, mark, depth } = move s
+    if owner != vm.id || vm.scope_marks.len() == 0u64 || depth != vm.scope_marks.len() {
+        return
+    }
+    let _ = vm.scope_marks.pop() catch { std.NotFound => 0u64 }
+    let cur = vm.scope_roots.len()
+    if cur > mark {
+        let removed = cur - mark
+        loop () {
+            if vm.scope_roots.len() <= mark { break }
+            let _ = vm.scope_roots.pop() catch { std.NotFound => break }
+            continue()
+        }
+        let refund = removed * SCOPE_ROOT_COST
+        if vm.heap.mem_bytes >= refund {
+            vm.heap.mem_bytes -= refund
+        } else {
+            vm.heap.mem_bytes = 0u64
+        }
+    }
+}
+
+priv fn Vm.root_in_scope(mut vm: Vm, v: Value) fails { EsError } {
+    if vm.scope_marks.len() == 0u64 { return }
+    match v {
+        .Str(_, _) | .Array(_, _) | .Object(_, _) | .Closure(_, _) => {
+            vm.scope_roots.push(v)
+            if vm.heap.mem_bytes + SCOPE_ROOT_COST > vm.heap.max_memory_bytes {
+                vm.gc()
+            }
+            match try vm.heap.charge(SCOPE_ROOT_COST) {
+                .Ok(_) => (),
+                .Err(e) => {
+                    let _ = vm.scope_roots.pop() catch { std.NotFound => Value.Null }
+                    fail e
+                }
+            }
+        }
+        _ => (),
+    }
 }
 
 /// Builds an ordinary Runnable object populated with host function values for a namespace.
 pub fn Vm.namespace(mut vm: Vm, module: str, names: Vec<str>) -> Value fails { EsError } {
-    let obj = vm.obj_new()?
-    for i in 0..names.len() {
-        let nm = names[i].clone()
-        let f = vm.host_fn(module.clone(), nm.clone())?
-        vm.obj_set(obj, move nm, f)?
+    let obj = {
+        let s = vm.enter_scope()
+        defer vm.exit_scope(move s)
+        let o = vm.obj_new()?
+        for i in 0..names.len() {
+            let nm = names[i].clone()
+            let f = vm.host_fn(module.clone(), nm.clone())?
+            vm.obj_set(o, move nm, f)?
+        }
+        o
     }
+    vm.root_in_scope(obj)?
     obj
 }
 
@@ -166,8 +242,13 @@ pub fn Vm.set_limits(mut vm: Vm, limits: Limits) {
 /// Constructs a recoverable application failure carrying a script value (e.g. a
 /// structured error object) that enclosing `else` recovery blocks can inspect.
 pub fn Vm.fail_app(mut vm: Vm, val: Value) -> EsError {
-    vm.pending_fail = .Some(val)
-    EsError.AppFail { msg: val.to_str(vm.heap) }
+    if vm.heap.is_live(val) {
+        vm.pending_fail = .Some(val)
+        EsError.AppFail { msg: val.to_str(vm.heap) }
+    } else {
+        vm.pending_fail = .None
+        EsError.AppFail { msg: "<stale>" }
+    }
 }
 
 /// Keeps 'v' alive until the returned handle is released.
@@ -208,18 +289,13 @@ priv fn Vm.check_handle(vm: Vm, h: Handle) fails { EsError } {
     }
 }
 
-// Rejects raw values whose ids this VM never issued. Freed ids are reused, so
-// this cannot catch every stale Value; handles can.
+// Rejects stale, collected, reused, or foreign-VM values at the host boundary.
 priv fn Vm.check_value(vm: Vm, v: Value) fails { EsError } {
     let known = match v {
-        .Str(id) => id.to_u64() < vm.heap.strings.len(),
-        .Array(id) => id.to_u64() < vm.heap.arrays.len(),
-        .Object(id) => id.to_u64() < vm.heap.objects.len(),
-        .Closure(id) => id.to_u64() < vm.heap.closures.len() && vm.heap.closures[id.to_u64()].proto_id != DEAD_PROTO,
-        .HostFn(id) => id.to_u64() < vm.host_fns.len(),
-        _ => true,
+        .HostFn(id, g) => id.to_u64() < vm.host_fns.len() && g == vm.heap.gen_seed,
+        _ => vm.heap.is_live(v),
     }
-    if !known { fail vm.rt_err("value does not belong to this VM") }
+    if !known { fail vm.rt_err("stale or foreign value (collected, reused, or does not belong to this VM)") }
 }
 
 pub fn Vm.memory_used(vm: Vm) -> u64 {
@@ -241,18 +317,21 @@ pub fn Vm.gc(mut vm: Vm) {
     for i in 0..vm.retained.len() {
         if vm.retained[i].live { roots.push(vm.retained[i].val) }
     }
+    for i in 0..vm.scope_roots.len() {
+        roots.push(vm.scope_roots[i])
+    }
     let fn_n = vm.frames.len()
     loop (i: u64 = 0) {
         if i >= fn_n { break }
-        roots.push(Value.Closure(vm.frames[i].closure_id))
+        roots.push(Value.Closure(vm.frames[i].closure_id, 0u32))
         continue(i + 1u64)
     }
     if vm.pending_fail is .Some(pv) { roots.push(pv) }
     for i in 0..vm.iters.len() {
         let it = vm.iters[i]
-        roots.push(Value.Array(it.src_id))
-        if it.has_out { roots.push(Value.Array(it.out_id)) }
-        if !it.cb_host { roots.push(Value.Closure(it.cb_id)) }
+        roots.push(Value.Array(it.src_id, 0u32))
+        if it.has_out { roots.push(Value.Array(it.out_id, 0u32)) }
+        if !it.cb_host { roots.push(Value.Closure(it.cb_id, 0u32)) }
         roots.push(it.acc)
     }
     vm.heap.mark_sweep(move roots)
@@ -297,7 +376,7 @@ pub fn Vm.gc(mut vm: Vm) {
             vm.last_run_slot = .None
         }
     }
-    vm.heap.mem_bytes += live_prog_bytes + vm.host_fns_bytes + (vm.retained.len() - vm.free_retained.len()) * RETAIN_COST
+    vm.heap.mem_bytes += live_prog_bytes + vm.host_fns_bytes + (vm.retained.len() - vm.free_retained.len()) * RETAIN_COST + vm.scope_roots.len() * SCOPE_ROOT_COST
     // Leave headroom above what survived, so a mostly live heap is not rescanned
     // at every safepoint.
     let live = vm.heap.mem_bytes
@@ -307,7 +386,17 @@ pub fn Vm.gc(mut vm: Vm) {
     vm.gc_at = live + if headroom > floor { headroom } else { floor }
 }
 
+/// Test-only GC stress toggle: forces collection at permitted allocation
+/// boundaries. Dead-stripped by LTO in shipped builds that never enable it.
+pub fn Vm.set_gc_stress(mut vm: Vm, enabled: bool) {
+    vm.gc_stress = enabled
+}
+
 priv fn Vm.maybe_gc(mut vm: Vm) {
+    if vm.gc_stress {
+        vm.gc()
+        return
+    }
     let cap = vm.limits.max_memory_bytes
     if vm.heap.mem_bytes >= cap - cap / 4u64 && vm.heap.mem_bytes >= vm.gc_at {
         vm.gc()
@@ -315,10 +404,10 @@ priv fn Vm.maybe_gc(mut vm: Vm) {
 }
 
 // Collects early when an allocation of about 'bytes' would not fit. Call only
-// where every live value is on the stack.
+// where every live value is on the stack or rooted in an active Scope.
 priv fn Vm.make_room(mut vm: Vm, bytes: u64) {
     let cap = vm.heap.max_memory_bytes
-    if vm.heap.mem_bytes > cap || bytes > cap - vm.heap.mem_bytes { vm.gc() }
+    if vm.gc_stress || vm.heap.mem_bytes > cap || bytes > cap - vm.heap.mem_bytes { vm.gc() }
 }
 
 priv fn Vm.cur_loc(vm: Vm) -> (u32, str) {
@@ -359,15 +448,22 @@ priv fn Vm.rt_err(vm: Vm, move msg: str) -> EsError {
 // --- Clean Host Value Helpers ---
 
 pub fn Vm.str_val(mut vm: Vm, move s: str) -> Value fails { EsError } {
-    vm.heap.alloc_str(move s)?
+    vm.make_room(24u64 + s.len())
+    let v = vm.heap.alloc_str(move s)?
+    vm.root_in_scope(v)?
+    v
 }
 
 pub fn Vm.obj_new(mut vm: Vm) -> Value fails { EsError } {
-    vm.heap.alloc_object()?
+    vm.make_room(48u64)
+    let v = vm.heap.alloc_object()?
+    vm.root_in_scope(v)?
+    v
 }
 
 pub fn Vm.obj_set(mut vm: Vm, obj: Value, move key: str, val: Value) fails { EsError } {
-    if obj is .Object(id) {
+    vm.check_value(obj)?
+    if obj is .Object(id, _) {
         vm.check_value(val)?
         vm.heap.obj_set(id, move key, val)?
     } else {
@@ -375,20 +471,25 @@ pub fn Vm.obj_set(mut vm: Vm, obj: Value, move key: str, val: Value) fails { EsE
     }
 }
 
-pub fn Vm.obj_get(vm: Vm, obj: Value, key: str) -> Value {
-    if obj is .Object(id) {
+pub fn Vm.obj_get(vm: Vm, obj: Value, key: str) -> Value fails { EsError } {
+    vm.check_value(obj)?
+    if obj is .Object(id, _) {
         vm.heap.obj_get(id, key)
     } else {
-        Value.Null
+        fail vm.rt_err("obj_get called on non-object")
     }
 }
 
 pub fn Vm.arr_new(mut vm: Vm) -> Value fails { EsError } {
-    vm.heap.alloc_array([])?
+    vm.make_room(32u64)
+    let v = vm.heap.alloc_array([])?
+    vm.root_in_scope(v)?
+    v
 }
 
 pub fn Vm.arr_push(mut vm: Vm, arr: Value, val: Value) fails { EsError } {
-    if arr is .Array(id) {
+    vm.check_value(arr)?
+    if arr is .Array(id, _) {
         vm.check_value(val)?
         vm.heap.arr_push(id, val)?
     } else {
@@ -397,7 +498,8 @@ pub fn Vm.arr_push(mut vm: Vm, arr: Value, val: Value) fails { EsError } {
 }
 
 pub fn Vm.as_str(vm: Vm, v: Value) -> str fails { EsError } {
-    if v is .Str(id) {
+    vm.check_value(v)?
+    if v is .Str(id, _) {
         vm.heap.get_str(id)
     } else {
         fail vm.rt_err("expected string value")
@@ -405,10 +507,12 @@ pub fn Vm.as_str(vm: Vm, v: Value) -> str fails { EsError } {
 }
 
 pub fn Vm.to_str(vm: Vm, v: Value) -> str {
+    if !vm.heap.is_live(v) { return "<stale>" }
     v.to_str(vm.heap)
 }
 
 pub fn Vm.to_json(vm: Vm, v: Value) -> str fails { EsError } {
+    vm.check_value(v)?
     json_stringify_depth(v, vm.heap, 0u64)?
 }
 
@@ -615,6 +719,8 @@ priv fn Vm.call_host(mut vm: Vm, hid: u32, arg_start: u64, argc: u64) -> HostOut
     }
     vm.in_host = true
     defer vm.leave_host()
+    let s = vm.enter_scope()
+    defer vm.exit_scope(move s)
     let res = match try Host.call(call, mut vm) {
         .Ok(v) => v,
         .Err(e) => {
@@ -703,14 +809,14 @@ priv fn Vm.invoke_value(
 ) -> ExecOut needs { std.sys.Clock, Host } fails { EsError } {
     let argc = args.len()
     match callee {
-        .Closure(cid) => {
+        .Closure(cid, _) => {
             let depth = vm.frames.len()
             vm.push(callee)
             vm.stack.append_move(move args)
             vm.push_closure_frame(cid, argc)?
             vm.exec_loop(depth)?
         }
-        .HostFn(hid) => {
+        .HostFn(hid, _) => {
             let start = vm.stack.len()
             vm.stack.append_move(move args)
             let ho = vm.call_host(hid, start, argc)?
@@ -730,7 +836,7 @@ priv fn Vm.push_iter_step(mut vm: Vm) fails { EsError } {
     let idx_top = vm.iters.len() - 1u64
     let it = vm.iters[idx_top]
     let elem = vm.heap.arr_get(it.src_id, it.idx)
-    vm.push(Value.Closure(it.cb_id))
+    vm.push(Value.Closure(it.cb_id, vm.heap.cl_gens[it.cb_id.to_u64()]))
     match it.kind {
         .Reduce => {
             vm.push(it.acc)
@@ -773,7 +879,7 @@ priv fn Vm.try_start_array_iter(
     match kind {
         .Filter | .Map | .FlatMap | .SortBy => {
             let out_arr = vm.heap.alloc_array([])?
-            let out_id = match out_arr { .Array(id) => id, _ => 0u32 }
+            let out_id = match out_arr { .Array(id, _) => id, _ => 0u32 }
             if n == 0u64 {
                 vm.truncate_stack(stack_base)
                 vm.push(out_arr)
@@ -912,7 +1018,7 @@ priv fn Vm.step_array_iter(mut vm: Vm, res: Value) needs { std.sys.Clock } fails
             vm.heap.arr_push(it.out_id, res)?
         }
         .FlatMap => {
-            if res is .Array(sub_id) {
+            if res is .Array(sub_id, _) {
                 let sn = vm.heap.arr_len(sub_id)
                 vm.charge_work(sn * 16u64)?
                 loop (j: u64 = 0) {
@@ -955,7 +1061,7 @@ priv fn Vm.step_array_iter(mut vm: Vm, res: Value) needs { std.sys.Clock } fails
             return
         }
         final_val = match it.kind {
-            .Filter | .Map | .FlatMap => Value.Array(it.out_id),
+            .Filter | .Map | .FlatMap => Value.Array(it.out_id, vm.heap.arr_gens[it.out_id.to_u64()]),
             .Find => Value.Null,
             .Some => Value.Bool(false),
             .Every => Value.Bool(true),
@@ -1012,9 +1118,9 @@ priv fn Heap.str_len(h: Heap, id: u32) -> u64 {
 // Approximate bytes held directly by 'v'.
 priv fn Heap.shallow_size(h: Heap, v: Value) -> u64 {
     match v {
-        .Str(id) => h.str_len(id),
-        .Array(id) => h.arr_len(id) * 16u64,
-        .Object(id) => if h.objects.get_view(id.to_u64()) is .Some(o) { o.keys.len() * 40u64 } else { 0u64 },
+        .Str(id, _) => h.str_len(id),
+        .Array(id, _) => h.arr_len(id) * 16u64,
+        .Object(id, _) => if h.objects.get_view(id.to_u64()) is .Some(o) { o.keys.len() * 40u64 } else { 0u64 },
         _ => 0u64,
     }
 }
@@ -1023,8 +1129,8 @@ priv fn Heap.shallow_size(h: Heap, v: Value) -> u64 {
 // callback are charged through the callback's own steps.
 priv fn Vm.builtin_work(vm: Vm, recv: Value, mid: u8, arg_start: u64, argc: u64) -> u64 {
     match recv {
-        .Str(sid) => vm.heap.str_len(sid),
-        .Array(aid) => if mid == MID_JOIN || mid == MID_INCLUDES || mid == MID_SLICE || mid == MID_SUM { vm.heap.arr_len(aid) * 16u64 } else { 0u64 },
+        .Str(sid, _) => vm.heap.str_len(sid),
+        .Array(aid, _) => if mid == MID_JOIN || mid == MID_INCLUDES || mid == MID_SLICE || mid == MID_SUM { vm.heap.arr_len(aid) * 16u64 } else { 0u64 },
         .JsonGlobal => if argc > 0u64 { vm.heap.shallow_size(vm.stack[arg_start]) } else { 0u64 },
         .ObjectGlobal => if argc > 0u64 { vm.heap.shallow_size(vm.stack[arg_start]) } else { 0u64 },
         _ => 0u64,
@@ -1049,7 +1155,7 @@ priv fn Vm.concat_top(mut vm: Vm) needs { std.sys.Clock } fails { EsError } {
         vm.make_room(size + 24u64)
     }
     let text = a.stringify(vm.heap)?
-    if b is .Str(bid) {
+    if b is .Str(bid, _) {
         if vm.heap.strings.get_view(bid.to_u64()) is .Some(bs) { text.push(bs) }
     } else {
         text.push(b.stringify(vm.heap)?)
@@ -1069,7 +1175,7 @@ priv fn Vm.call_builtin(
     argc: u64,
 ) -> ExecOut needs { std.sys.Clock, Host } fails { EsError } {
     match recv {
-        .Array(aid) => {
+        .Array(aid, _) => {
             if mid == MID_PUSH {
                 let n = argc
                 loop (i: u64 = 0) {
@@ -1090,7 +1196,7 @@ priv fn Vm.call_builtin(
             }
             if mid == MID_JOIN {
                 let joined = if argc > 0u64 && !(vm.stack[arg_start + 0] is .Null) {
-                    if vm.stack[arg_start + 0] is .Str(sep_id) {
+                    if vm.stack[arg_start + 0] is .Str(sep_id, _) {
                         if vm.heap.strings.get_view(sep_id.to_u64()) is .Some(sep) {
                             vm.heap.join(aid, sep)?
                         } else {
@@ -1123,7 +1229,7 @@ priv fn Vm.call_builtin(
                 let s_idx = if argc > 0u64 && vm.stack[arg_start + 0] is .Num(x) { clamp_slice_idx(x, n) } else { 0u64 }
                 let e_idx = if argc > 1u64 && vm.stack[arg_start + 1] is .Num(y) { clamp_slice_idx(y, n) } else { n }
                 let out_arr = vm.heap.alloc_array([])?
-                let out_id = match out_arr { .Array(id) => id, _ => 0u32 }
+                let out_id = match out_arr { .Array(id, _) => id, _ => 0u32 }
                 loop (i: u64 = s_idx) {
                     if i >= e_idx { break }
                     vm.heap.arr_push(out_id, vm.heap.arr_get(aid, i))?
@@ -1142,7 +1248,7 @@ priv fn Vm.call_builtin(
             let method = vm.read_const_str(proto_id, cid)
             fail vm.rt_err("unknown array method '$method'")
         }
-        .Str(sid) => {
+        .Str(sid, _) => {
             if mid == MID_TRIM {
                 let out_s = if vm.heap.strings.get_view(sid.to_u64()) is .Some(s) { s.trim() } else { "" }
                 return ExecOut { val: vm.heap.alloc_str(move out_s)?, unwound: false }
@@ -1156,7 +1262,7 @@ priv fn Vm.call_builtin(
                 return ExecOut { val: vm.heap.alloc_str(move out_s)?, unwound: false }
             }
             if mid == MID_REPLACE {
-                let replaced: Option<str> = if argc >= 2u64 && vm.stack[arg_start + 0] is .Str(fid) && vm.stack[arg_start + 1] is .Str(tid) {
+                let replaced: Option<str> = if argc >= 2u64 && vm.stack[arg_start + 0] is .Str(fid, _) && vm.stack[arg_start + 1] is .Str(tid, _) {
                     if vm.heap.strings.get_view(sid.to_u64()) is .Some(s) {
                         if vm.heap.strings.get_view(fid.to_u64()) is .Some(from) {
                             let pos_opt: Option<u64> = try { .Some(s.find(from)?) } catch { std.NotFound => .None }
@@ -1199,7 +1305,7 @@ priv fn Vm.call_builtin(
             }
             if mid == MID_SPLIT {
                 let out_arr = vm.heap.alloc_array([])?
-                let out_id = match out_arr { .Array(id) => id, _ => 0u32 }
+                let out_id = match out_arr { .Array(id, _) => id, _ => 0u32 }
                 // Without a separator the whole string is the only part.
                 if argc == 0u64 || vm.stack[arg_start] is .Null {
                     vm.heap.arr_push(out_id, recv)?
@@ -1240,7 +1346,7 @@ priv fn Vm.call_builtin(
                 return ExecOut { val: out_arr, unwound: false }
             }
             if mid == MID_INCLUDES || mid == MID_STARTS_WITH || mid == MID_ENDS_WITH {
-                let matched = if argc > 0u64 && vm.stack[arg_start + 0] is .Str(arg_id) {
+                let matched = if argc > 0u64 && vm.stack[arg_start + 0] is .Str(arg_id, _) {
                     if vm.heap.strings.get_view(sid.to_u64()) is .Some(s) {
                         if vm.heap.strings.get_view(arg_id.to_u64()) is .Some(arg_s) {
                             if mid == MID_INCLUDES { s.contains(arg_s) }
@@ -1279,13 +1385,13 @@ priv fn Vm.call_builtin(
         }
         .ObjectGlobal => {
             let target = if argc > 0u64 { vm.stack[arg_start + 0] } else { Value.Null }
-            if !(target is .Object(_)) {
+            if !(target is .Object(_, _)) {
                 let method = vm.read_const_str(proto_id, cid)
                 fail vm.rt_err("Object.$method requires an object")
             }
-            let oid = match target { .Object(id) => id.to_u64(), _ => 0u64 }
+            let oid = match target { .Object(id, _) => id.to_u64(), _ => 0u64 }
             let out_arr = vm.heap.alloc_array([])?
-            let out_id = match out_arr { .Array(id) => id, _ => 0u32 }
+            let out_id = match out_arr { .Array(id, _) => id, _ => 0u32 }
             let n = vm.heap.objects[oid].keys.len()
             if mid == MID_KEYS {
                 loop (i: u64 = 0) {
@@ -1339,7 +1445,7 @@ priv fn Vm.check_deadline(vm: Vm) needs { std.sys.Clock } fails { EsError } {
 // Charges the bytes a structural string comparison may scan: comparing two
 // strings is O(length), so a single step would not bound the work.
 priv fn Vm.charge_str_cmp(mut vm: Vm, a: Value, b: Value) needs { std.sys.Clock } fails { EsError } {
-    if a is .Str(x) && b is .Str(y) && x != y {
+    if a is .Str(x, _) && b is .Str(y, _) && x != y {
         vm.charge_work(vm.heap.str_len(x) + vm.heap.str_len(y))?
     }
 }
@@ -1467,7 +1573,7 @@ priv fn Vm.exec_loop(
             let a = vm.pop()?
             if a is .Num(x) && b is .Num(y) {
                 vm.push(Value.Num(x + y))
-            } else if a is .Str(_) && b is .Str(_) {
+            } else if a is .Str(_, _) && b is .Str(_, _) {
                 vm.push(a)
                 vm.push(b)
                 vm.concat_top()?
@@ -1535,7 +1641,7 @@ priv fn Vm.exec_loop(
                     else if op == OP_GT { x > y }
                     else { x >= y }
                 vm.push(Value.Bool(r))
-            } else if a is .Str(sx) && b is .Str(sy) {
+            } else if a is .Str(sx, _) && b is .Str(sy, _) {
                 vm.charge_work(vm.heap.str_len(sx) + vm.heap.str_len(sy))?
                 let ord = vm.heap.cmp_str(sx, sy)
                 let r = match ord {
@@ -1604,7 +1710,7 @@ priv fn Vm.exec_loop(
         if op == OP_ARRAY_APPEND {
             let val = vm.pop()?
             let arr = vm.peek(0u64)?
-            if arr is .Array(aid) {
+            if arr is .Array(aid, _) {
                 vm.heap.arr_push(aid, val)?
             } else {
                 fail vm.rt_err("internal: OP_ARRAY_APPEND on non-array")
@@ -1615,7 +1721,7 @@ priv fn Vm.exec_loop(
             vm.prepare_spread()?
             let src = vm.pop()?
             let dst = vm.peek(0u64)?
-            if dst is .Array(did) && src is .Array(sid) {
+            if dst is .Array(did, _) && src is .Array(sid, _) {
                 let n = vm.heap.arr_len(sid)
                 loop (i: u64 = 0) {
                     if i >= n { break }
@@ -1632,7 +1738,7 @@ priv fn Vm.exec_loop(
             vm.frames[fi].ip = ip + 3u64
             let start = vm.stack.len() - count * 2u64
             let obj = vm.heap.alloc_object()?
-            let oid = match obj { .Object(id) => id, _ => 0u32 }
+            let oid = match obj { .Object(id, _) => id, _ => 0u32 }
             loop (i: u64 = 0) {
                 if i >= count { break }
                 let kv = vm.stack[start + i * 2u64]
@@ -1648,7 +1754,7 @@ priv fn Vm.exec_loop(
             let val = vm.pop()?
             let kv = vm.pop()?
             let dst = vm.peek(0u64)?
-            if dst is .Object(oid) {
+            if dst is .Object(oid, _) {
                 vm.heap.obj_set(oid, kv.to_str(vm.heap), val)?
             } else {
                 fail vm.rt_err("internal: OP_OBJ_PUT on non-object")
@@ -1659,7 +1765,7 @@ priv fn Vm.exec_loop(
             vm.prepare_spread()?
             let src = vm.pop()?
             let dst = vm.peek(0u64)?
-            if dst is .Object(did) && src is .Object(sid) {
+            if dst is .Object(did, _) && src is .Object(sid, _) {
                 let s_u = sid.to_u64()
                 let n = vm.heap.objects[s_u].keys.len()
                 loop (i: u64 = 0) {
@@ -1688,9 +1794,9 @@ priv fn Vm.exec_loop(
             let res = if vm.protos[proto_id.to_u64()].chunk.consts.get_view(cid.to_u64()) is .Some(cv) {
                 if cv is .Str(prop) {
                     match obj {
-                        .Object(oid) => vm.heap.obj_get(oid, prop),
-                        .Array(aid) => if prop == "length" { Value.Num(vm.heap.arr_len(aid).to_f64()) } else { Value.Null },
-                        .Str(sid) => if prop == "length" {
+                        .Object(oid, _) => vm.heap.obj_get(oid, prop),
+                        .Array(aid, _) => if prop == "length" { Value.Num(vm.heap.arr_len(aid).to_f64()) } else { Value.Null },
+                        .Str(sid, _) => if prop == "length" {
                             str_len_charge = vm.heap.str_len(sid)
                             Value.Num(if vm.heap.strings.get_view(sid.to_u64()) is .Some(s) { s.char_count().to_f64() } else { 0.0 })
                         } else { Value.Null },
@@ -1707,7 +1813,7 @@ priv fn Vm.exec_loop(
             vm.frames[fi].ip = ip + 3u64
             let val = vm.pop()?
             let obj = vm.pop()?
-            if obj is .Object(oid) {
+            if obj is .Object(oid, _) {
                 let existing: Option<u64> = if vm.protos[proto_id.to_u64()].chunk.consts.get_view(cid.to_u64()) is .Some(cv) {
                     if cv is .Str(prop) { vm.heap.obj_find(oid, prop) } else { .None }
                 } else { .None }
@@ -1728,16 +1834,16 @@ priv fn Vm.exec_loop(
             let idx_v = vm.pop()?
             let target = vm.pop()?
             let res = match target {
-                .Array(aid) => {
+                .Array(aid, _) => {
                     if to_array_index(idx_v) is .Some(u) { vm.heap.arr_get(aid, u) }
                     else { Value.Null }
                 }
-                .Object(oid) => if idx_v is .Str(kid) {
+                .Object(oid, _) => if idx_v is .Str(kid, _) {
                     if vm.heap.strings.get_view(kid.to_u64()) is .Some(k) { vm.heap.obj_get(oid, k) } else { Value.Null }
                 } else {
                     vm.heap.obj_get(oid, idx_v.stringify(vm.heap)?)
                 },
-                .Str(sid) => {
+                .Str(sid, _) => {
                     if to_array_index(idx_v) is .Some(u) {
                         if u >= 256u64 { vm.charge_work(vm.heap.str_len(sid))? }
                         let ch = if vm.heap.strings.get_view(sid.to_u64()) is .Some(s) {
@@ -1757,7 +1863,7 @@ priv fn Vm.exec_loop(
             let idx_v = vm.pop()?
             let target = vm.pop()?
             match target {
-                .Array(aid) => {
+                .Array(aid, _) => {
                     if to_array_index(idx_v) is .Some(u) {
                         let len = vm.heap.arr_len(aid)
                         vm.heap.arr_set(aid, u, val)?
@@ -1765,8 +1871,8 @@ priv fn Vm.exec_loop(
                     }
                     else { fail vm.rt_err("array index must be a non-negative integer") }
                 }
-                .Object(oid) => {
-                    let existing: Option<u64> = if idx_v is .Str(kid) {
+                .Object(oid, _) => {
+                    let existing: Option<u64> = if idx_v is .Str(kid, _) {
                         if vm.heap.strings.get_view(kid.to_u64()) is .Some(k) { vm.heap.obj_find(oid, k) } else { .None }
                     } else { .None }
                     if existing is .Some(pos) {
@@ -1782,7 +1888,7 @@ priv fn Vm.exec_loop(
         }
         if op == OP_ARRAY_LEN {
             let target = vm.pop()?
-            if target is .Array(aid) {
+            if target is .Array(aid, _) {
                 vm.push(Value.Num(vm.heap.arr_len(aid).to_f64()))
             } else {
                 fail vm.rt_err("for (x in xs) requires an array; for (k, v in ...) accepts an array or object")
@@ -1792,8 +1898,8 @@ priv fn Vm.exec_loop(
         if op == OP_ITER_LEN {
             let target = vm.pop()?
             match target {
-                .Array(aid) => vm.push(Value.Num(vm.heap.arr_len(aid).to_f64())),
-                .Object(oid) => {
+                .Array(aid, _) => vm.push(Value.Num(vm.heap.arr_len(aid).to_f64())),
+                .Object(oid, _) => {
                     let n = if vm.heap.objects.get_view(oid.to_u64()) is .Some(o) { o.keys.len() } else { 0u64 }
                     vm.push(Value.Num(n.to_f64()))
                 }
@@ -1806,11 +1912,11 @@ priv fn Vm.exec_loop(
             let target = vm.pop()?
             let idx = if idx_v is .Num(n) && n >= 0.0 { n.to_u64() } else { 0u64 }
             match target {
-                .Array(aid) => {
+                .Array(aid, _) => {
                     vm.push(Value.Num(idx.to_f64()))
                     vm.push(vm.heap.arr_get(aid, idx))
                 }
-                .Object(oid) => {
+                .Object(oid, _) => {
                     let k = if vm.heap.objects.get_view(oid.to_u64()) is .Some(o) {
                         if idx < o.keys.len() { o.keys[idx].clone() } else { "" }
                     } else { "" }
@@ -1854,7 +1960,7 @@ priv fn Vm.exec_loop(
             vm.frames[fi].ip = ip + 2u64
             let callee = vm.peek(argc)?
             match callee {
-                .Closure(cid) => { vm.push_closure_frame(cid, argc)? }
+                .Closure(cid, _) => { vm.push_closure_frame(cid, argc)? }
                 .TypeFn => {
                     let start = vm.stack.len() - argc
                     let arg = if argc > 0u64 { vm.stack[start] } else { Value.Null }
@@ -1862,7 +1968,7 @@ priv fn Vm.exec_loop(
                     vm.truncate_stack(start - 1u64)
                     vm.push(s)
                 }
-                .HostFn(hid) => {
+                .HostFn(hid, _) => {
                     let start = vm.stack.len() - argc
                     let ho = vm.call_host(hid, start, argc)?
                     if ho.failed {
@@ -1883,11 +1989,11 @@ priv fn Vm.exec_loop(
             let cid = vm.read_u16(proto_id, ip + 1u64)
             vm.frames[fi].ip = ip + 3u64
             let recv = vm.peek(0u64)?
-            if recv is .Object(oid) {
+            if recv is .Object(oid, _) {
                 let resolved = if vm.protos[proto_id.to_u64()].chunk.consts.get_view(cid.to_u64()) is .Some(cv) {
                     if cv is .Str(method) {
                         let fn_val = vm.heap.obj_get(oid, method)
-                        if fn_val is .Closure(_) || fn_val is .HostFn(_) { fn_val } else { Value.Null }
+                        if fn_val is .Closure(_, _) || fn_val is .HostFn(_, _) { fn_val } else { Value.Null }
                     } else { Value.Null }
                 } else { Value.Null }
                 vm.hold(vm.stack.len() - 1u64, resolved)
@@ -1902,11 +2008,11 @@ priv fn Vm.exec_loop(
             let start = vm.stack.len() - argc
             let recv = vm.stack[start - 1u64]
             // Object methods were resolved before arguments by OP_PREP_METHOD.
-            if recv is .Closure(clid) {
+            if recv is .Closure(clid, _) {
                 vm.push_closure_frame(clid, argc)?
                 continue()
             }
-            if recv is .HostFn(hid) {
+            if recv is .HostFn(hid, _) {
                 let ho = vm.call_host(hid, start, argc)?
                 if ho.failed {
                     let _ = vm.raise_failure(ho.val)?
@@ -1919,13 +2025,13 @@ priv fn Vm.exec_loop(
                 vm.push(ho.val)
                 continue()
             }
-            if recv is .Array(aid) && argc >= 1u64 {
-                if vm.stack[start] is .Closure(cb_id) {
+            if recv is .Array(aid, _) && argc >= 1u64 {
+                if vm.stack[start] is .Closure(cb_id, _) {
                     if vm.try_start_array_iter(mid, aid, cb_id, false, start, argc)? {
                         continue()
                     }
                 }
-                if vm.stack[start] is .HostFn(cb_hid) {
+                if vm.stack[start] is .HostFn(cb_hid, _) {
                     let before = vm.iters.len()
                     if vm.try_start_array_iter(mid, aid, cb_hid, true, start, argc)? {
                         if vm.iters.len() > before {
@@ -1947,7 +2053,7 @@ priv fn Vm.exec_loop(
             }
             let out = vm.call_builtin(recv, mid, proto_id, cid, start, argc)?
             // Output can be far larger than its input, as with joins of shared parts.
-            if out.val is .Str(sid) && !(recv is .Object(_)) {
+            if out.val is .Str(sid, _) && !(recv is .Object(_, _)) {
                 let made = vm.heap.str_len(sid)
                 if made > work { vm.charge_work(made - work)? }
             }
@@ -2083,8 +2189,9 @@ priv fn Vm.run_entry(mut vm: Vm, slot_id: u32, cacheable: bool, freshly_loaded: 
     let val = vm.run_top(entry_cl, move args)?
     let single_proto = vm.programs[slot_id.to_u64()].proto_ids.len() <= 1u64
     let no_retained = vm.retained.len() == vm.free_retained.len()
-    let scalar_ret = !(val is .Closure(_) || val is .Array(_) || val is .Object(_))
-    let can_drop = single_proto || (!has_args && no_retained && scalar_ret)
+    let no_scoped = vm.scope_roots.len() == 0u64
+    let scalar_ret = !(val is .Closure(_, _) || val is .Array(_, _) || val is .Object(_, _))
+    let can_drop = single_proto || (!has_args && no_retained && no_scoped && scalar_ret)
     if cacheable {
         if !can_drop {
             if vm.last_run_slot is .Some(ls) && ls == slot_id {
@@ -2108,7 +2215,9 @@ pub fn Vm.eval(mut vm: Vm, source: str) -> Value needs { std.sys.Clock, Host } f
         fail EsError.DependencyDenied { dependency: prog.imports[0].dependency.clone() }
     }
     let slot_id = vm.load_program_owned(move prog)?
-    vm.run_entry(slot_id, false, true, [])?
+    let val = vm.run_entry(slot_id, false, true, [])?
+    vm.root_in_scope(val)?
+    val
 }
 
 /// Compiles and runs a script with injected host bindings and provided dependencies.
@@ -2120,9 +2229,16 @@ pub fn Vm.eval_with(mut vm: Vm, source: str, bindings: Bindings) -> Value needs 
         env_names.push(bindings.values[i].0.clone())
     }
     let prog = compile_env(source, env_names, true)?
-    let args = vm.resolve_entry_args(prog, bindings)?
-    let slot_id = vm.load_program_owned(move prog)?
-    vm.run_entry(slot_id, false, true, move args)?
+    let val = {
+        let s = vm.enter_scope()
+        defer vm.exit_scope(move s)
+        let args = vm.resolve_entry_args(prog, bindings)?
+        for i in 0..args.len() { vm.root_in_scope(args[i])? }
+        let slot_id = vm.load_program_owned(move prog)?
+        vm.run_entry(slot_id, false, true, move args)?
+    }
+    vm.root_in_scope(val)?
+    val
 }
 
 /// Runs a program compiled ahead of time with no host bindings or dependencies.
@@ -2136,16 +2252,25 @@ pub fn Vm.run(mut vm: Vm, prog: Program) -> Value needs { std.sys.Clock, Host } 
         fail EsError.MissingBinding { name: prog.bindings[0].clone() }
     }
     let loaded = vm.load_program_ref(prog)?
-    vm.run_entry(loaded.0, true, loaded.1, [])?
+    let val = vm.run_entry(loaded.0, true, loaded.1, [])?
+    vm.root_in_scope(val)?
+    val
 }
 
 /// Runs a program compiled ahead of time with per-invocation host bindings and dependencies.
 pub fn Vm.run_with(mut vm: Vm, prog: Program, bindings: Bindings) -> Value needs { std.sys.Clock, Host } fails { EsError } {
     vm.check_idle()?
     vm.steps = 0
-    let args = vm.resolve_entry_args(prog, bindings)?
-    let loaded = vm.load_program_ref(prog)?
-    vm.run_entry(loaded.0, true, loaded.1, move args)?
+    let val = {
+        let s = vm.enter_scope()
+        defer vm.exit_scope(move s)
+        let args = vm.resolve_entry_args(prog, bindings)?
+        for i in 0..args.len() { vm.root_in_scope(args[i])? }
+        let loaded = vm.load_program_ref(prog)?
+        vm.run_entry(loaded.0, true, loaded.1, move args)?
+    }
+    vm.root_in_scope(val)?
+    val
 }
 
 /// Calls a function value, such as an export or a callback a script registered.
@@ -2159,6 +2284,7 @@ pub fn Vm.call(mut vm: Vm, callee: Value, move args: Vec<Value>) -> Value needs 
     vm.push(val)
     vm.maybe_gc()
     vm.stack.clear()
+    vm.root_in_scope(val)?
     val
 }
 
@@ -2175,7 +2301,7 @@ priv fn Vm.stable_sort_by_keys(mut vm: Vm, items_id: u32, keys_id: u32) -> Value
             if x != x { fail vm.rt_err("sort keys cannot contain NaN") }
             true
         }
-        .Str(_) => false,
+        .Str(_, _) => false,
         _ => fail vm.rt_err("sort requires homogeneous numbers or strings"),
     }
     // Validate all keys before sorting
@@ -2190,7 +2316,7 @@ priv fn Vm.stable_sort_by_keys(mut vm: Vm, items_id: u32, keys_id: u32) -> Value
                 fail vm.rt_err("sort requires homogeneous numbers or strings")
             }
         } else {
-            if !(k is .Str(_)) {
+            if !(k is .Str(_, _)) {
                 fail vm.rt_err("sort requires homogeneous numbers or strings")
             }
         }
@@ -2226,8 +2352,8 @@ priv fn Vm.stable_sort_by_keys(mut vm: Vm, items_id: u32, keys_id: u32) -> Value
                     } else {
                         vm.charge_str_cmp(kl, kr)?
                         match kl {
-                            .Str(id_a) => match kr {
-                                .Str(id_b) => vm.heap.cmp_str(id_a, id_b) is .Greater,
+                            .Str(id_a, _) => match kr {
+                                .Str(id_b, _) => vm.heap.cmp_str(id_a, id_b) is .Greater,
                                 _ => false,
                             }
                             _ => false,
