@@ -97,7 +97,6 @@ pub struct Vm {
     priv id: u64,
     priv retained: Vec<Retained>,
     priv free_retained: Vec<u64>,
-    priv mounted: Map<str, Vec<str>>,
     priv host_fns: Vec<HostFnDesc>,
     priv host_fns_bytes: u64 = 0,
     priv protos: Vec<Proto>,
@@ -121,7 +120,6 @@ pub fn Vm.new(limits: Limits) -> Vm {
         id: std.sync.next_unique_id(),
         retained: [],
         free_retained: [],
-        mounted: Map.new(),
         host_fns: [],
         protos: [],
         free_protos: [],
@@ -134,8 +132,21 @@ pub fn Vm.new(limits: Limits) -> Vm {
     }
 }
 
-pub fn Vm.mount(mut vm: Vm, move mod_name: str, move symbols: Vec<str>) {
-    vm.mounted.insert(move mod_name, move symbols)
+/// Interns a host function value identified by (module, name).
+pub fn Vm.host_fn(mut vm: Vm, move module: str, move name: str) -> Value fails { EsError } {
+    let hid = vm.intern_host_fn(module, move name)?
+    Value.HostFn(hid)
+}
+
+/// Builds an ordinary Runnable object populated with host function values for a namespace.
+pub fn Vm.namespace(mut vm: Vm, module: str, names: Vec<str>) -> Value fails { EsError } {
+    let obj = vm.obj_new()?
+    for i in 0..names.len() {
+        let nm = names[i].clone()
+        let f = vm.host_fn(module.clone(), nm.clone())?
+        vm.obj_set(obj, move nm, f)?
+    }
+    obj
 }
 
 /// Current execution limits for this VM.
@@ -592,25 +603,6 @@ priv fn Vm.intern_host_fn(mut vm: Vm, mod_name: str, move sym: str) -> u32 fails
     let hid = vm.host_fns.len().to_u32()
     vm.host_fns.push(HostFnDesc { mod_name: mod_name.clone(), fn_name: move sym })
     hid
-}
-
-// Binds mounted host capability functions for one import statement.
-priv fn Vm.bind_import(mut vm: Vm, proto_id: u32, at: u64) -> u64 fails { EsError } {
-    let mod_name = vm.read_const_str(proto_id, vm.read_u16(proto_id, at))
-    let nsyms = vm.read_u16(proto_id, at + 2u64).to_u64()
-    let ip = at + 4u64
-    if vm.mounted.get_view_str(mod_name).is_none() {
-        fail EsError.ModuleNotMounted { module: move mod_name }
-    }
-    for _i in 0..nsyms {
-        let sym = vm.read_const_str(proto_id, vm.read_u16(proto_id, ip))
-        ip += 2u64
-        let found = if vm.mounted.get_view_str(mod_name) is .Some(syms) { syms.contains(sym) } else { false }
-        if !found { fail EsError.SymbolNotMounted { module: move mod_name, symbol: move sym } }
-        let hid = vm.intern_host_fn(mod_name, move sym)?
-        vm.push(Value.HostFn(hid))
-    }
-    ip
 }
 
 // Calls a mounted host function. Arguments stay on the value stack for GC.
@@ -2012,12 +2004,6 @@ priv fn Vm.exec_loop(
             continue()
         }
 
-        // Capability imports
-        if op == OP_IMPORT {
-            vm.frames[fi].ip = vm.bind_import(proto_id, ip + 1u64)?
-            continue()
-        }
-
         fail vm.rt_err("unknown opcode $op")
     }
 }
@@ -2053,7 +2039,66 @@ priv fn Vm.run_top(mut vm: Vm, callee: Value, move args: Vec<Value>) -> Value ne
     out.val
 }
 
-priv fn Vm.run_entry(mut vm: Vm, slot_id: u32, cacheable: bool, freshly_loaded: bool) -> Value needs { std.sys.Clock, Host } fails { EsError } {
+priv fn Vm.resolve_entry_args(vm: Vm, prog: Program, bindings: Bindings) -> Vec<Value> fails { EsError } {
+    // Validate no duplicate names or dependencies in the provided Bindings.
+    for i in 0..bindings.values.len() {
+        let nm = bindings.values[i].0
+        if nm.len() == 0u64 {
+            fail EsError.InvalidEnv { msg: "host binding name cannot be empty" }
+        }
+        for j in 0..i {
+            if bindings.values[j].0 == nm {
+                fail EsError.InvalidEnv { msg: "duplicate host binding value for '$nm'" }
+            }
+        }
+    }
+    for i in 0..bindings.deps.len() {
+        let dp = bindings.deps[i].0
+        if dp.len() == 0u64 {
+            fail EsError.InvalidEnv { msg: "dependency name cannot be empty" }
+        }
+        for j in 0..i {
+            if bindings.deps[j].0 == dp {
+                fail EsError.InvalidEnv { msg: "duplicate dependency value for '$dp'" }
+            }
+        }
+    }
+    let args: Vec<Value> = []
+    for i in 0..prog.imports.len() {
+        let dep = prog.imports[i].dependency
+        let found: Option<Value> = .None
+        for j in 0..bindings.deps.len() {
+            if bindings.deps[j].0 == dep {
+                found = .Some(bindings.deps[j].1)
+                break
+            }
+        }
+        let .Some(v) = found else {
+            fail EsError.DependencyDenied { dependency: dep.clone() }
+        }
+        vm.check_value(v)?
+        args.push(v)
+    }
+    for i in 0..prog.bindings.len() {
+        let name = prog.bindings[i]
+        let found: Option<Value> = .None
+        for j in 0..bindings.values.len() {
+            if bindings.values[j].0 == name {
+                found = .Some(bindings.values[j].1)
+                break
+            }
+        }
+        let .Some(v) = found else {
+            fail EsError.MissingBinding { name: name.clone() }
+        }
+        vm.check_value(v)?
+        args.push(v)
+    }
+    args
+}
+
+priv fn Vm.run_entry(mut vm: Vm, slot_id: u32, cacheable: bool, freshly_loaded: bool, move args: Vec<Value>) -> Value needs { std.sys.Clock, Host } fails { EsError } {
+    let has_args = args.len() > 0u64
     let entry_pid = vm.programs[slot_id.to_u64()].entry_pid
     let entry_cl = match try vm.heap.alloc_closure(entry_pid, []) {
         .Ok(c) => c,
@@ -2062,11 +2107,11 @@ priv fn Vm.run_entry(mut vm: Vm, slot_id: u32, cacheable: bool, freshly_loaded: 
             fail e
         }
     }
-    let val = vm.run_top(entry_cl, [])?
+    let val = vm.run_top(entry_cl, move args)?
     let single_proto = vm.programs[slot_id.to_u64()].proto_ids.len() <= 1u64
     let no_retained = vm.retained.len() == vm.free_retained.len()
     let scalar_ret = !(val is .Closure(_) || val is .Array(_) || val is .Object(_))
-    let can_drop = single_proto || (no_retained && scalar_ret)
+    let can_drop = single_proto || (!has_args && no_retained && scalar_ret)
     if cacheable {
         if !can_drop {
             if vm.last_run_slot is .Some(ls) && ls == slot_id {
@@ -2081,20 +2126,53 @@ priv fn Vm.run_entry(mut vm: Vm, slot_id: u32, cacheable: bool, freshly_loaded: 
     val
 }
 
-/// Compiles and runs a script.
+/// Compiles and runs a script with no host bindings or dependencies.
 pub fn Vm.eval(mut vm: Vm, source: str) -> Value needs { std.sys.Clock, Host } fails { EsError } {
     vm.check_idle()?
     vm.steps = 0
-    let slot_id = vm.load_program_owned(compile(source)?)?
-    vm.run_entry(slot_id, false, true)?
+    let prog = compile(source)?
+    if prog.imports.len() > 0u64 {
+        fail EsError.DependencyDenied { dependency: prog.imports[0].dependency.clone() }
+    }
+    let slot_id = vm.load_program_owned(move prog)?
+    vm.run_entry(slot_id, false, true, [])?
 }
 
-/// Runs a program compiled ahead of time. The same Program can serve many VMs.
+/// Compiles and runs a script with injected host bindings and provided dependencies.
+pub fn Vm.eval_with(mut vm: Vm, source: str, bindings: Bindings) -> Value needs { std.sys.Clock, Host } fails { EsError } {
+    vm.check_idle()?
+    vm.steps = 0
+    let env_names: Vec<str> = []
+    for i in 0..bindings.values.len() {
+        env_names.push(bindings.values[i].0.clone())
+    }
+    let prog = compile_with(source, env_names)?
+    let args = vm.resolve_entry_args(prog, bindings)?
+    let slot_id = vm.load_program_owned(move prog)?
+    vm.run_entry(slot_id, false, true, move args)?
+}
+
+/// Runs a program compiled ahead of time with no host bindings or dependencies.
 pub fn Vm.run(mut vm: Vm, prog: Program) -> Value needs { std.sys.Clock, Host } fails { EsError } {
     vm.check_idle()?
     vm.steps = 0
+    if prog.imports.len() > 0u64 {
+        fail EsError.DependencyDenied { dependency: prog.imports[0].dependency.clone() }
+    }
+    if prog.bindings.len() > 0u64 {
+        fail EsError.MissingBinding { name: prog.bindings[0].clone() }
+    }
     let loaded = vm.load_program_ref(prog)?
-    vm.run_entry(loaded.0, true, loaded.1)?
+    vm.run_entry(loaded.0, true, loaded.1, [])?
+}
+
+/// Runs a program compiled ahead of time with per-invocation host bindings and dependencies.
+pub fn Vm.run_with(mut vm: Vm, prog: Program, bindings: Bindings) -> Value needs { std.sys.Clock, Host } fails { EsError } {
+    vm.check_idle()?
+    vm.steps = 0
+    let args = vm.resolve_entry_args(prog, bindings)?
+    let loaded = vm.load_program_ref(prog)?
+    vm.run_entry(loaded.0, true, loaded.1, move args)?
 }
 
 /// Calls a function value, such as an export or a callback a script registered.

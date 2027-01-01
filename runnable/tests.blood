@@ -4,6 +4,10 @@ priv fn failure(r: Result<Value, EsError>) -> str {
     match r { .Err(e) => e.message(), .Ok(_) => "<ok>" }
 }
 
+priv fn compile_failure(r: Result<Program, EsError>) -> str {
+    match r { .Err(e) => e.message(), .Ok(_) => "<ok>" }
+}
+
 priv fn repeat_str(s: str, n: u64) -> str {
     let out = ""
     for _i in 0..n { out.push(s) }
@@ -13,6 +17,18 @@ priv fn repeat_str(s: str, n: u64) -> str {
 // ==================== SHARED TEST HOST LAYERS ====================
 
 priv struct Counter { n: u64 = 0 }
+
+priv fn test_bindings(mut vm: Vm) -> Bindings fails { EsError } {
+    let b = Bindings.new()
+    b.inject("probe", vm.host_fn("test", "probe")?)
+    b.inject("round", vm.host_fn("test", "round")?)
+    b.inject("currency", vm.host_fn("test", "currency")?)
+    b.inject("gc_now", vm.host_fn("test", "gc_now")?)
+    b.inject("app_fail_str", vm.host_fn("test", "app_fail_str")?)
+    b.inject("app_fail_obj", vm.host_fn("test", "app_fail_obj")?)
+    b.inject("deny_op", vm.host_fn("test", "deny_op")?)
+    b
+}
 
 priv layer ProbeHost(c: Shared<Mutex<Counter>>): Host {
     fn call(call: HostCall, mut vm: Vm) -> Value fails { EsError } {
@@ -60,7 +76,6 @@ test "sec06: values, bindings, scope, semicolons, braces, equality, addition, ab
     defer cnt.release_mutex()
     provide { std.sys.Clock.Fixed, ProbeHost(cnt) } {
         let vm = Vm.new(Limits.default())
-        vm.mount("test", ["probe"])
         // 6.1: dynamic reassignment
         assert vm.to_str(vm.eval(r#"let a = 23; a = "ok"; a;"#)?) == "ok"
         // 6.2: missing initializer
@@ -85,7 +100,7 @@ test "sec06: values, bindings, scope, semicolons, braces, equality, addition, ab
         // 6.11: missing property & out-of-bounds read yield null
         assert vm.to_str(vm.eval(r#"let a = {}; let b = []; [a.missing == null, b[3] == null].join(",");"#)?) == "true,true"
         // 6.12: short-circuit &&, ||, ?? skip RHS
-        let _ = vm.eval(r#"import { probe } from "test"; let r1 = false && probe(); let r2 = true || probe(); let r3 = 0 ?? probe(); [r1, r2, r3].join(",");"#)?
+        let b = Bindings.new(); b.inject("probe", vm.host_fn("test", "probe")?); let _ = vm.eval_with(r#"let r1 = false && probe(); let r2 = true || probe(); let r3 = 0 ?? probe(); [r1, r2, r3].join(",");"#, b)?
         assert cnt.with_mutex { s => s.n } == 0u64
     }
 }
@@ -118,13 +133,12 @@ test "sec11: functions, defaults, value-capture closures, GC survival, compositi
     defer cnt.release_mutex()
     provide { std.sys.Clock.Fixed, ProbeHost(cnt) } {
         let vm = Vm.new(Limits.default())
-        vm.mount("test", ["probe", "round", "currency", "gc_now"])
         // 11.1: block returning x*2 vs expression body => x*2
         assert vm.to_str(vm.eval(r#"fn b(x) { return x * 2; } fn e(x) => x * 2; b(21) == e(21) && b(21) == 42;"#)?) == "true"
         // 11.2: empty block returns null
         assert vm.to_str(vm.eval(r#"fn empty() {} empty() == null;"#)?) == "true"
         // 11.3: counting default with omitted, null, 0, false, empty string -> runs exactly twice
-        let def_r = vm.eval(r#"import { probe } from "test"; fn f(x = probe()) => x; [f(), f(null), f(0), f(false), f("")].join("|");"#)?
+        let def_r = vm.eval_with(r#"fn f(x = probe()) => x; [f(), f(null), f(0), f(false), f("")].join("|");"#, test_bindings(mut vm)?)?
         assert vm.to_str(def_r) == "1|2|0|false|"
         assert cnt.with_mutex { s => s.n } == 2u64
         // Left-to-right dependent defaults (section 8 window example)
@@ -137,17 +151,17 @@ test "sec11: functions, defaults, value-capture closures, GC survival, compositi
         assert failure(try vm.eval(r#"let domain = "a"; let f = fn() { domain = "b"; };"#)).contains("captured")
         assert failure(try vm.eval(r#"let n = 1; let f = fn() { n += 1; };"#)).contains("captured")
         // 11.7: modify captured collection, rebind outer local, force GC -> closure sees modified original
-        let c7 = vm.eval(r#"import { gc_now } from "test"; let box = { v: 1 }; let read = fn() => box.v; box.v = 42; box = { v: 999 }; gc_now(); read();"#)?
+        let c7 = vm.eval_with(r#"let box = { v: 1 }; let read = fn() => box.v; box.v = 42; box = { v: 999 }; gc_now(); read();"#, test_bindings(mut vm)?)?
         assert vm.to_str(c7) == "42"
         // 11.8: two independent counters surviving GC between calls
-        let c8 = vm.eval(r#"import { gc_now } from "test"; fn counter() { let state = { count: 0 }; return fn() { state.count += 1; return state.count; }; } let next = counter(); let a = next(); gc_now(); let b = next(); let other = counter(); gc_now(); let c = other(); "${a},${b},${c}";"#)?
+        let c8 = vm.eval_with(r#"fn counter() { let state = { count: 0 }; return fn() { state.count += 1; return state.count; }; } let next = counter(); let a = next(); gc_now(); let b = next(); let other = counter(); gc_now(); let c = other(); "${a},${b},${c}";"#, test_bindings(mut vm)?)?
         assert vm.to_str(c8) == "1,2,1"
         // 11.9: revenue chain (implicit this + pipeline) vs explicit callbacks & nested calls
         let _ = cnt.with_mutex { s => s.n = 0u64; 0u64 }
-        let r_chain = vm.eval(r#"import { round, currency } from "test"; let orders = [{ paid: true, total: 100.126, tax: 10 }, { paid: false, total: 50, tax: 5 }, { paid: true, total: 40.5, tax: 4 }]; orders.filter(this.paid).map(this.total - this.tax).sum() -> round(2) -> currency("INR");"#)?
+        let r_chain = vm.eval_with(r#"let orders = [{ paid: true, total: 100.126, tax: 10 }, { paid: false, total: 50, tax: 5 }, { paid: true, total: 40.5, tax: 4 }]; orders.filter(this.paid).map(this.total - this.tax).sum() -> round(2) -> currency("INR");"#, test_bindings(mut vm)?)?
         let calls_chain = cnt.with_mutex { s => s.n }
         let _ = cnt.with_mutex { s => s.n = 0u64; 0u64 }
-        let r_expl = vm.eval(r#"import { round, currency } from "test"; let orders = [{ paid: true, total: 100.126, tax: 10 }, { paid: false, total: 50, tax: 5 }, { paid: true, total: 40.5, tax: 4 }]; currency(round(orders.filter(fn(o) => o.paid).map(fn(o) => o.total - o.tax).sum(), 2), "INR");"#)?
+        let r_expl = vm.eval_with(r#"let orders = [{ paid: true, total: 100.126, tax: 10 }, { paid: false, total: 50, tax: 5 }, { paid: true, total: 40.5, tax: 4 }]; currency(round(orders.filter(fn(o) => o.paid).map(fn(o) => o.total - o.tax).sum(), 2), "INR");"#, test_bindings(mut vm)?)?
         let calls_expl = cnt.with_mutex { s => s.n }
         assert vm.to_str(r_chain) == vm.to_str(r_expl)
         assert calls_chain == calls_expl
@@ -178,7 +192,6 @@ test "sec14: control flow, match, loops, failure propagation, all 3 recovery for
     defer cnt.release_mutex()
     provide { std.sys.Clock.Fixed, ProbeHost(cnt) } {
         let vm = Vm.new(Limits.default())
-        vm.mount("test", ["probe", "app_fail_str", "app_fail_obj", "deny_op"])
         // 14.1: braced vs unbraced if
         assert vm.to_str(vm.eval(r#"fn f(x) { if (x) { return false; } return true; } f(true);"#)?) == "false"
         assert failure(try vm.eval(r#"fn f(x) { if (x) return false; return true; }"#)).contains("'{'")
@@ -196,7 +209,7 @@ test "sec14: control flow, match, loops, failure propagation, all 3 recovery for
         assert failure(try vm.eval(r#"fn c() { fail "deep"; } fn b() { return c(); } b();"#)).contains("deep")
         // 14.6: successful false or null with counting fallback -> fallback never runs
         let _ = cnt.with_mutex { s => s.n = 0u64; 0u64 }
-        let r6 = vm.eval(r#"import { probe } from "test"; fn retF() => false; fn retN() => null; let a = retF() else probe(); let b = retN() else probe(); "${a},${b == null}";"#)?
+        let r6 = vm.eval_with(r#"fn retF() => false; fn retN() => null; let a = retF() else probe(); let b = retN() else probe(); "${a},${b == null}";"#, test_bindings(mut vm)?)?
         assert vm.to_str(r6) == "false,true"
         assert cnt.with_mutex { s => s.n } == 0u64
         // 14.7: false fallback reaches next statement; early false return skips next statement
@@ -206,12 +219,12 @@ test "sec14: control flow, match, loops, failure propagation, all 3 recovery for
         assert failure(try vm.eval(r#"fn f() { let x = 1 else { let y = 2; }; return x; }"#)).contains("recovery block must exit")
         assert failure(try vm.eval(r#"fn f() { let x = 1 else (e) { if (e) { return 1; } }; return x; }"#)).contains("recovery block must exit")
         // Error binding + host recoverable AppFail (string & structured object)
-        assert vm.to_str(vm.eval(r#"import { app_fail_str, app_fail_obj } from "test"; fn f1() { let x = app_fail_str() else (e) { return "str:${e}"; }; return x; } fn f2() { let x = app_fail_obj() else (e) { return "obj:${e.code}"; }; return x; } "${f1()}|${f2()}";"#)?) == "str:host_missing|obj:NOT_FOUND"
+        assert vm.to_str(vm.eval_with(r#"fn f1() { let x = app_fail_str() else (e) { return "str:${e}"; }; return x; } fn f2() { let x = app_fail_obj() else (e) { return "obj:${e.code}"; }; return x; } "${f1()}|${f2()}";"#, test_bindings(mut vm)?)?) == "str:host_missing|obj:NOT_FOUND"
         // Expression-position `|| fail` and `?? fail`
         assert vm.to_str(vm.eval(r#"fn need(x) => x ?? fail "null_arg"; fn truthy(x) => x || fail "falsy_arg"; [need(0), need(null) else "N", truthy("") else "F"].join(",");"#)?) == "0,N,F"
         // 14.9: runtime error, denied capability, and step budget inside recovery expression bypass else and reach host; host can start clean run after
         assert failure(try vm.eval(r#"("42" + 1) else "swallowed";"#)).contains("two numbers or two strings")
-        assert failure(try vm.eval(r#"import { deny_op } from "test"; deny_op() else "swallowed";"#)).contains("permission denied")
+        assert failure(try vm.eval_with(r#"deny_op() else "swallowed";"#, test_bindings(mut vm)?)).contains("permission denied")
         let lim_vm = Vm.new(Limits { max_steps: 200 })
         assert failure(try lim_vm.eval(r#"(fn() { while (true) {} })() else "swallowed";"#)).starts_with("StepLimitError")
         // Host can start a clean run after a terminal error
@@ -259,8 +272,9 @@ test "probes: Turin governed expiry, delegated read-only DB, isolated journal, R
     provide { std.sys.Clock.Fixed, TurinHost(gs) } {
         // Turin Probe 1: Governed peer review — grant expires even when captured in a closure
         let vm1 = Vm.new(Limits.default())
-        vm1.mount("grant", ["use_grant"])
-        let rev_v = vm1.eval(r#"import { use_grant } from "grant"; let review = fn() => use_grant() else "bypassed"; review;"#)?
+        let b1 = Bindings.new()
+        b1.provide("grant", vm1.namespace("grant", ["use_grant"])?)
+        let rev_v = vm1.eval_with(r#"import grant; let review = fn() => grant.use_grant() else "bypassed"; review;"#, b1)?
         let rev = vm1.retain(rev_v)?
         assert vm1.to_str(vm1.call(vm1.get(rev)?, [])?) == "granted"
         let _ = gs.with_mutex { s => s.active = false; false }
@@ -269,10 +283,12 @@ test "probes: Turin governed expiry, delegated read-only DB, isolated journal, R
 
         // Turin Probe 2: Delegated peer capabilities — aliases/closures read OK, write is terminal and uncatchable
         let vm2 = Vm.new(Limits.default())
-        vm2.mount("db", ["read", "write"])
-        let r2 = vm2.eval(r#"import { read } from "db"; let alias = read; let f = fn() => alias("k"); [read("a"), alias("b"), f()].join(",");"#)?
+        let db_ns = vm2.namespace("db", ["read", "write"])?
+        let b2 = Bindings.new(); b2.provide("db", db_ns)
+        let r2 = vm2.eval_with(r#"import db; let alias = db.read; let f = fn() => alias("k"); [db.read("a"), alias("b"), f()].join(",");"#, b2)?
         assert vm2.to_str(r2) == "row:1,row:2,row:3"
-        assert failure(try vm2.eval(r#"import { write } from "db"; let w = write; (fn() => w("k", "v"))() else "ignored";"#)).contains("read-only")
+        let b2w = Bindings.new(); b2w.provide("db", db_ns)
+        assert failure(try vm2.eval_with(r#"import db; let w = db.write; (fn() => w("k", "v"))() else "ignored";"#, b2w)).contains("read-only")
 
         // Turin Probe 3: Durable journal — one compiled Program serves two isolated contexts with zero leakage
         let prog = compile(r#"fn handle(ctx) { ctx.journal.push(ctx.entry); return ctx.journal.join(","); } handle;"#)?
@@ -387,21 +403,20 @@ test "review: host-function callbacks for array methods, recovery, and string co
     defer c.release_mutex()
     provide { std.sys.Clock.Fixed, ProbeHost(c) } {
         let vm = Vm.new(Limits.default())
-        vm.mount("test", ["probe", "round", "app_fail_str", "deny_op"])
-        // Host functions imported as capabilities work as array callbacks
-        assert vm.to_str(vm.eval(r#"import { probe } from "test"; [1, 2].map(probe).join(",");"#)?) == "1,2"
-        assert vm.to_str(vm.eval(r#"import { round } from "test"; [1.26, 2.5].map(round).join(",");"#)?) == "1,3"
-        assert vm.to_str(vm.eval(r#"import { probe } from "test"; [3, 1, 2].sortBy(probe).join(",");"#)?) == "3,1,2"
-        assert vm.to_str(vm.eval(r#"import { probe } from "test"; [1, 2, 3].filter(fn (x) => [x].some(probe)).join(",");"#)?) == "1,2,3"
-        assert vm.to_str(vm.eval(r#"import { probe } from "test"; [[].map(probe).length, [1, 2].reduce(probe, 10)].join(",");"#)?) == "0,12"
+        // Host functions supplied via bindings work as array callbacks
+        assert vm.to_str(vm.eval_with(r#"[1, 2].map(probe).join(",");"#, test_bindings(mut vm)?)?) == "1,2"
+        assert vm.to_str(vm.eval_with(r#"[1.26, 2.5].map(round).join(",");"#, test_bindings(mut vm)?)?) == "1,3"
+        assert vm.to_str(vm.eval_with(r#"[3, 1, 2].sortBy(probe).join(",");"#, test_bindings(mut vm)?)?) == "3,1,2"
+        assert vm.to_str(vm.eval_with(r#"[1, 2, 3].filter(fn (x) => [x].some(probe)).join(",");"#, test_bindings(mut vm)?)?) == "1,2,3"
+        assert vm.to_str(vm.eval_with(r#"[[].map(probe).length, [1, 2].reduce(probe, 10)].join(",");"#, test_bindings(mut vm)?)?) == "0,12"
         // Recoverable host failure inside a host callback reaches the nearest else
-        assert vm.to_str(vm.eval(r#"import { app_fail_str } from "test"; [1, 2].map(app_fail_str) else "rec";"#)?) == "rec"
-        assert vm.to_str(vm.eval(r#"import { app_fail_str } from "test"; [1, 2].map(fn (x) => [1].map(app_fail_str)) else "rec2";"#)?) == "rec2"
-        assert failure(try vm.eval(r#"import { app_fail_str } from "test"; [1, 2].map(app_fail_str);"#)).contains("host_missing")
+        assert vm.to_str(vm.eval_with(r#"[1, 2].map(app_fail_str) else "rec";"#, test_bindings(mut vm)?)?) == "rec"
+        assert vm.to_str(vm.eval_with(r#"[1, 2].map(fn (x) => [1].map(app_fail_str)) else "rec2";"#, test_bindings(mut vm)?)?) == "rec2"
+        assert failure(try vm.eval_with(r#"[1, 2].map(app_fail_str);"#, test_bindings(mut vm)?)).contains("host_missing")
         // Terminal host errors stay terminal
-        assert failure(try vm.eval(r#"import { deny_op } from "test"; [1, 2].map(deny_op) else "rec";"#)).contains("permission denied")
+        assert failure(try vm.eval_with(r#"[1, 2].map(deny_op) else "rec";"#, test_bindings(mut vm)?)).contains("permission denied")
         // The VM stays usable afterwards
-        assert vm.to_str(vm.eval(r#"import { probe } from "test"; [1, 2].every(probe);"#)?) == "true"
+        assert vm.to_str(vm.eval_with(r#"[1, 2].every(probe);"#, test_bindings(mut vm)?)?) == "true"
 
         // String comparisons are charged by length: long equal-prefix strings exhaust a tiny budget
         let big = repeat_str("a", 200000)
@@ -423,23 +438,27 @@ test "vm memory: bounded eval/run/import growth, warm reuse, closure GC survival
     defer c.release_mutex()
     provide { std.sys.Clock.Fixed, ProbeHost(c) } {
         let vm = Vm.new(Limits.default())
-        vm.mount("test", ["probe", "round"])
-
-        // 1. 2,000 evals (single-proto and multi-proto with inner fns) + repeated imports stay O(1)
-        for i in 0..1000 {
-            let v1 = vm.eval(r#"import { probe } from "test"; probe();"#)?
+        // 1. 2,000 evals (single-proto and multi-proto with inner fns) + repeated host_fn bindings stay O(1)
+        for _i in 0..1000 {
+            let b1 = Bindings.new()
+            b1.inject("probe", vm.host_fn("test", "probe")?)
+            let v1 = vm.eval_with(r#"probe();"#, b1)?
             assert vm.to_str(v1) != ""
-            let v2 = vm.eval(r#"import { probe, round } from "test"; fn add1(x) => x + 1; add1(round(1.4));"#)?
+            let b2 = Bindings.new()
+            b2.inject("probe", vm.host_fn("test", "probe")?)
+            b2.inject("round", vm.host_fn("test", "round")?)
+            let v2 = vm.eval_with(r#"fn add1(x) => x + 1; add1(round(1.4));"#, b2)?
             assert vm.to_str(v2) == "2"
+            vm.gc()
         }
         assert vm.host_fns.len() == 2u64
         assert vm.programs.len() <= 2u64
         assert vm.free_programs.len() == vm.programs.len()
 
         // Host function deduplication: same (module, name) shares one id and compares equal
-        let h1 = vm.eval(r#"import { probe } from "test"; probe;"#)?
-        let h2 = vm.eval(r#"import { probe } from "test"; probe;"#)?
-        let h3 = vm.eval(r#"import { round } from "test"; round;"#)?
+        let h1 = vm.host_fn("test", "probe")?
+        let h2 = vm.host_fn("test", "probe")?
+        let h3 = vm.host_fn("test", "round")?
         assert h1.strict_eq(h2, vm.heap)
         assert !h1.strict_eq(h3, vm.heap)
 
@@ -588,5 +607,181 @@ test "lifetimes & edge cases: cycles, warm isolation, failures, limits, numeric 
         assert failure(try vm.eval(r#"let s = "unterminated"#)).contains("SyntaxError")
         assert failure(try vm.eval(r#"let s = "${1 + ";"#)).contains("SyntaxError")
         assert failure(try vm.eval(r#"let s = "\uZZZZ";"#)).contains("SyntaxError")
+    }
+}
+
+
+test "host bindings & static imports: 6 examples, sparse resolution, read-only, snapshot closures, contextual as" {
+    let cnt = Shared.new_mutex(Counter {})
+    defer cnt.release_mutex()
+    provide { std.sys.Clock.Fixed, ProbeHost(cnt) } {
+        let vm = Vm.new(Limits.default())
+
+        // Example 1: host supplying one string
+        let b1 = Bindings.new()
+        b1.inject("greeting", vm.str_val("hello")?)
+        assert vm.to_str(vm.eval_with(r#"greeting.toUpperCase() + "!";"#, b1)?) == "HELLO!"
+
+        // Example 2: host supplying an object and a function
+        let article = vm.obj_new()?
+        vm.obj_set(article, "title", vm.str_val("  Draft  ")?)?
+        let b2 = Bindings.new()
+        b2.inject("article", article)
+        b2.inject("log", vm.host_fn("app", "probe")?)
+        assert vm.to_str(vm.eval_with(r#"article.title = article.title.trim(); log(article.title); article.title;"#, b2)?) == "Draft"
+        assert vm.to_str(vm.obj_get(article, "title")) == "Draft"
+
+        // Example 3: script importing a native namespace + extracting standalone function (let send = mail.send; send(m))
+        let mail_ns = vm.namespace("mail", ["round", "currency"])?
+        let b3 = Bindings.new()
+        b3.provide("mail", mail_ns)
+        assert vm.to_str(vm.eval_with(r#"import mail; let fmt = mail.currency; [mail.round(3.1415, 2), fmt(42, "USD")].join("|");"#, b3)?) == "3.14|USD 42"
+
+        // Example 4: script importing qualified dependencies with and without alias + comma-separated list
+        let prog4 = compile_with(
+            r#"import db, commerce/discounts, commerce/payments/stripe as gateway;
+               [db.probe(), discounts.round(1.6), gateway.currency(10, "EUR")].join("|");"#,
+            ["unused_host"]
+        )?
+        assert prog4.imports.len() == 3u64
+        assert prog4.imports[0].dependency == "db" && prog4.imports[0].local == "db"
+        assert prog4.imports[1].dependency == "commerce/discounts" && prog4.imports[1].local == "discounts"
+        assert prog4.imports[2].dependency == "commerce/payments/stripe" && prog4.imports[2].local == "gateway"
+        assert prog4.bindings.len() == 0u64
+        let b4 = Bindings.new()
+        b4.provide("db", vm.namespace("db", ["probe"])?)
+        b4.provide("commerce/discounts", vm.namespace("disc", ["round"])?)
+        b4.provide("commerce/payments/stripe", vm.namespace("stripe", ["currency"])?)
+        let r4 = vm.run_with(prog4, b4)?
+        assert vm.to_str(r4).ends_with("|2|EUR 10")
+
+        // Example 5: reusing the same compiled Program with different request data + snapshot closures
+        let req_prog = compile_with(r#"fn getName() => user.name; [request.id, getName];"#, ["request", "user"])?
+        assert req_prog.bindings.len() == 2u64
+        let u1 = vm.obj_new()?; vm.obj_set(u1, "name", vm.str_val("Ada")?)?
+        let q1 = vm.obj_new()?; vm.obj_set(q1, "id", Value.Num(1.0))?
+        let br1 = Bindings.new(); br1.inject("request", q1); br1.inject("user", u1)
+        let res1 = vm.run_with(req_prog, br1)?
+        let h_res1 = vm.retain(res1)?
+
+        let u2 = vm.obj_new()?; vm.obj_set(u2, "name", vm.str_val("Grace")?)?
+        let q2 = vm.obj_new()?; vm.obj_set(q2, "id", Value.Num(2.0))?
+        let br2 = Bindings.new(); br2.inject("request", q2); br2.inject("user", u2)
+        let res2 = vm.run_with(req_prog, br2)?
+        let h_res2 = vm.retain(res2)?
+
+        vm.gc()
+        let fn1 = vm.heap.arr_get(match vm.get(h_res1)? { .Array(id) => id, _ => 0u32 }, 1u64)
+        let fn2 = vm.heap.arr_get(match vm.get(h_res2)? { .Array(id) => id, _ => 0u32 }, 1u64)
+        assert vm.to_str(vm.call(fn1, [])?) == "Ada"
+        assert vm.to_str(vm.call(fn2, [])?) == "Grace"
+        vm.release(h_res1)?
+        vm.release(h_res2)?
+        vm.gc()
+        assert vm.memory_used() == vm.host_fns_bytes
+
+        // Sparse resolution: 500 available bindings, only 5 referenced (including inside nested & double-nested closures)
+        let big_env: Vec<str> = []
+        for i in 0..500 { big_env.push("b${i}") }
+        let sparse_prog = compile_with(
+            r#"import util/math as m;
+               let x = b3;
+               fn outer() {
+                   let y = b17;
+                   fn inner() => b499 + y;
+                   return inner() + b250;
+               }
+               let z = b0 + x + outer();
+               z;"#,
+            big_env
+        )?
+        assert sparse_prog.imports.len() == 1u64
+        assert sparse_prog.imports[0].dependency == "util/math"
+        assert sparse_prog.bindings.len() == 5u64
+        let bs = Bindings.new()
+        bs.provide("util/math", Value.Null) // unused import still required & discoverable
+        bs.inject("b0", Value.Num(1.0))
+        bs.inject("b3", Value.Num(2.0))
+        bs.inject("b17", Value.Num(10.0))
+        bs.inject("b250", Value.Num(20.0))
+        bs.inject("b499", Value.Num(100.0))
+        assert vm.to_str(vm.run_with(sparse_prog, bs)?) == "133"
+
+        // Contextual 'as' and 'from' remain valid identifiers + nested lexical shadowing allowed
+        let ctx_prog = compile_with(r#"let as = 10; let from = 5; let shadowed = 0; { let user = 99; user = 100; shadowed = user; } "${as + from},${shadowed},${user}";"#, ["user"])?
+        let bc = Bindings.new(); bc.inject("user", vm.str_val("orig")?)
+        assert vm.to_str(vm.run_with(ctx_prog, bc)?) == "15,100,orig"
+    }
+}
+
+test "host bindings negative: malformed imports, conflicts, read-only, invalid env, unauthorized before exec" {
+    let cnt = Shared.new_mutex(Counter {})
+    defer cnt.release_mutex()
+    provide { std.sys.Clock.Fixed, ProbeHost(cnt) } {
+        let vm = Vm.new(Limits.default())
+
+        // Example 6: unauthorized / missing dependency rejected BEFORE execution (host side effect never runs)
+        let _ = cnt.with_mutex { s => s.n = 0u64; 0u64 }
+        let unauth = compile_with(r#"import secret/vault; probe(); vault;"#, ["probe"])?
+        let b_no_dep = Bindings.new()
+        b_no_dep.inject("probe", vm.host_fn("test", "probe")?)
+        assert failure(try vm.run_with(unauth, b_no_dep)).contains("DependencyError")
+        assert cnt.with_mutex { s => s.n } == 0u64
+
+        // Missing required host binding rejected BEFORE execution
+        let need_bind = compile_with(r#"probe(); user;"#, ["probe", "user"])?
+        let b_no_user = Bindings.new()
+        b_no_user.inject("probe", vm.host_fn("test", "probe")?)
+        assert failure(try vm.run_with(need_bind, b_no_user)).contains("BindingError")
+        assert cnt.with_mutex { s => s.n } == 0u64
+
+        // Read-only enforcement on host bindings and imports (reassignment & compound assignment rejected)
+        assert compile_failure(try compile_with(r#"user = {};"#, ["user"])).contains("read-only")
+        assert compile_failure(try compile_with(r#"user += 1;"#, ["user"])).contains("read-only")
+        assert compile_failure(try compile_with(r#"import mail; mail = null;"#, [])).contains("read-only")
+        assert compile_failure(try compile_with(r#"fn f() { user = 1; }"#, ["user"])).contains("captured")
+
+        // Malformed imports & removed ES syntax rejected
+        assert compile_failure(try compile(r#"import { send } from "mail";"#)).contains("SyntaxError")
+        assert compile_failure(try compile(r#"import "mail";"#)).contains("SyntaxError")
+        assert compile_failure(try compile(r#"import mail"#)).contains("';'")
+        assert compile_failure(try compile(r#"import mail/;"#)).contains("SyntaxError")
+        assert compile_failure(try compile(r#"import /mail;"#)).contains("SyntaxError")
+        assert compile_failure(try compile(r#"import mail as;"#)).contains("SyntaxError")
+        assert compile_failure(try compile(r#"let x = 1; import mail;"#)).contains("before other statements")
+        assert compile_failure(try compile(r#"{ import mail; }"#)).contains("before other statements")
+        assert compile_failure(try compile(r#"fn f() { import mail; }"#)).contains("before other statements")
+
+        // Duplicate local bindings & conflicts with automatic host bindings
+        assert compile_failure(try compile(r#"import mail, mail;"#)).contains("redeclaration")
+        assert compile_failure(try compile(r#"import a/x, b/x;"#)).contains("redeclaration")
+        assert compile_failure(try compile(r#"import mail as x, db as x;"#)).contains("redeclaration")
+        assert compile_failure(try compile_with(r#"import mail as user;"#, ["user"])).contains("conflicts with host binding")
+        assert compile_failure(try compile_with(r#"import user;"#, ["user"])).contains("conflicts with host binding")
+        assert compile_failure(try compile_with(r#"let user = 1;"#, ["user"])).contains("conflicts with host binding")
+        assert compile_failure(try compile_with(r#"fn user() => 1;"#, ["user"])).contains("conflicts with host binding")
+
+        // Undeclared binding rejected
+        assert compile_failure(try compile_with(r#"unknown_var;"#, ["user"])).contains("undeclared")
+
+        // Invalid environment layouts (empty/duplicate env_names, duplicate Bindings, cross-VM value)
+        assert compile_failure(try compile_with(r#"1;"#, [""])).contains("EnvError")
+        assert compile_failure(try compile_with(r#"1;"#, ["a", "a"])).contains("EnvError")
+        let p_ok = compile_with(r#"a;"#, ["a"])?
+        let b_dup = Bindings.new()
+        b_dup.inject("a", Value.Num(1.0))
+        b_dup.inject("a", Value.Num(2.0))
+        assert failure(try vm.run_with(p_ok, b_dup)).contains("EnvError")
+        let b_dup_dep = Bindings.new()
+        b_dup_dep.inject("a", Value.Num(1.0))
+        b_dup_dep.provide("m", Value.Null)
+        b_dup_dep.provide("m", Value.Null)
+        assert failure(try vm.run_with(p_ok, b_dup_dep)).contains("EnvError")
+
+        let other_vm = Vm.new(Limits.default())
+        let foreign_str = other_vm.str_val("foreign")?
+        let b_foreign = Bindings.new()
+        b_foreign.inject("a", foreign_str)
+        assert failure(try vm.run_with(p_ok, b_foreign)).contains("does not belong to this VM")
     }
 }

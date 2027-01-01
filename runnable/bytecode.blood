@@ -60,7 +60,6 @@ pub const OP_PUSH_RECOVER: u8 = 70
 pub const OP_POP_RECOVER: u8 = 71
 pub const OP_FAIL: u8 = 72
 
-pub const OP_IMPORT: u8 = 80
 pub const OP_ITER_LEN: u8 = 81
 pub const OP_ITER_ENTRY: u8 = 82
 
@@ -203,10 +202,17 @@ pub struct Proto {
     pub prog_id: u32 = 0,
 }
 
+pub struct ImportSpec {
+    pub dependency: str,
+    pub local: str,
+}
+
 pub struct Program {
     pub id: u64,
     pub protos: Vec<Proto>,
     pub entry: u32,
+    pub imports: Vec<ImportSpec>,
+    pub bindings: Vec<str>,
 }
 
 pub fn Proto.byte_size(p: Proto) -> u64 {

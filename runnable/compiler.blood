@@ -15,6 +15,7 @@ priv const PREC_UNARY: u8 = 11
 priv const PREC_CALL: u8 = 12
 
 pub const MAX_NESTING: u32 = 256
+priv const HOST_SLOT_BASE: u16 = 32768u16
 
 priv struct Local {
     name: str,
@@ -60,7 +61,12 @@ priv struct Compiler {
     cur: Token,
     prev: Token,
     protos: Vec<Proto>,
+    proto_is_top_child: Vec<bool>,
     fns: Vec<FnState>,
+    env_names: Vec<str>,
+    imports: Vec<ImportSpec>,
+    used_bindings: Vec<str>,
+    entry_local_ops: Vec<u64>,
     nesting: u32 = 0,
     overflow: bool = false,
 }
@@ -114,6 +120,9 @@ priv fn Compiler.emit_u16(mut c: Compiler, v: u16) {
 priv fn Compiler.emit_op_u16(mut c: Compiler, op: u8, v: u16) {
     let idx = c.cur_fn_idx()
     let ln = c.line()
+    if idx == 0u64 && (op == OP_GET_LOCAL || op == OP_SET_LOCAL) {
+        c.entry_local_ops.push(c.fns[0].chunk.code.len() + 1u64)
+    }
     c.fns[idx].chunk.emit_op_u16(op, v, ln)
 }
 
@@ -192,12 +201,36 @@ priv fn Compiler.unwind_to_depth(mut c: Compiler, target_depth: u32) {
     }
 }
 
+priv fn Compiler.env_has(c: Compiler, name: str) -> bool {
+    for i in 0..c.env_names.len() {
+        if c.env_names[i] == name { return true }
+    }
+    false
+}
+
+priv fn Compiler.use_host_binding(mut c: Compiler, name: str) -> u16 fails { EsError } {
+    for i in 0..c.used_bindings.len() {
+        if c.used_bindings[i] == name {
+            return HOST_SLOT_BASE + i.to_u16()
+        }
+    }
+    let idx = c.used_bindings.len()
+    if idx >= 32767u64 {
+        fail EsError.Syntax { msg: "too many referenced host bindings (max 32767)", line: c.prev.line }
+    }
+    c.used_bindings.push(name.clone())
+    HOST_SLOT_BASE + idx.to_u16()
+}
+
 priv fn Compiler.declare_local(mut c: Compiler, move name: str, readonly: bool) -> u16 fails { EsError } {
     let idx = c.cur_fn_idx()
     let depth = c.fns[idx].scope_depth
     let n = c.fns[idx].locals.len()
-    if n >= 65535u64 {
+    if n >= 32767u64 {
         fail EsError.Syntax { msg: "too many local variables", line: c.prev.line }
+    }
+    if idx == 0u64 && depth == 0u32 && name.len() > 0u64 && c.env_has(name) {
+        fail EsError.Syntax { msg: "binding '$name' conflicts with host binding", line: c.prev.line }
     }
     if name.len() > 0u64 {
         loop (i: u64 = n) {
@@ -249,7 +282,7 @@ priv fn Compiler.add_capture(mut c: Compiler, fn_idx: u64, is_local: bool, index
     slot
 }
 
-priv fn Compiler.resolve_capture_in(mut c: Compiler, fn_idx: u64, name: str) -> VarLoc {
+priv fn Compiler.resolve_capture_in(mut c: Compiler, fn_idx: u64, name: str) -> VarLoc fails { EsError } {
     if fn_idx == 0u64 { return VarLoc.NotFound }
     let parent = fn_idx - 1u64
     let loc = c.resolve_local_in(parent, name)
@@ -257,7 +290,12 @@ priv fn Compiler.resolve_capture_in(mut c: Compiler, fn_idx: u64, name: str) -> 
         let cap = c.add_capture(fn_idx, true, slot)
         return VarLoc.Capture { slot: cap }
     }
-    let up = c.resolve_capture_in(parent, name)
+    if parent == 0u64 && c.env_has(name) {
+        let hslot = c.use_host_binding(name)?
+        let cap = c.add_capture(fn_idx, true, hslot)
+        return VarLoc.Capture { slot: cap }
+    }
+    let up = c.resolve_capture_in(parent, name)?
     if up is .Capture { slot } {
         let cap = c.add_capture(fn_idx, false, slot)
         return VarLoc.Capture { slot: cap }
@@ -265,11 +303,15 @@ priv fn Compiler.resolve_capture_in(mut c: Compiler, fn_idx: u64, name: str) -> 
     VarLoc.NotFound
 }
 
-priv fn Compiler.resolve_var(mut c: Compiler, name: str) -> VarLoc {
+priv fn Compiler.resolve_var(mut c: Compiler, name: str) -> VarLoc fails { EsError } {
     let fi = c.cur_fn_idx()
     let loc = c.resolve_local_in(fi, name)
     if !(loc is .NotFound) { return loc }
-    c.resolve_capture_in(fi, name)
+    if fi == 0u64 && c.env_has(name) {
+        let hslot = c.use_host_binding(name)?
+        return VarLoc.Local { slot: hslot, readonly: true }
+    }
+    c.resolve_capture_in(fi, name)?
 }
 
 priv fn copy_depths(d: Vec<u32>) -> Vec<u32> {
@@ -369,6 +411,7 @@ priv fn Compiler.compile_fn(mut c: Compiler, move name: str, self_bind: bool) ->
         std.NotFound => fail EsError.Syntax { msg: "internal compiler error", line: c.prev.line }
     }
     let pid = c.index16(c.protos.len())
+    c.proto_is_top_child.push(c.cur_fn_idx() == 0u64)
     c.protos.push(Proto {
         name: move finished.name,
         arity: finished.arity,
@@ -389,6 +432,7 @@ priv fn Compiler.compile_implicit_callback(mut c: Compiler) fails { EsError } {
         std.NotFound => fail EsError.Syntax { msg: "internal compiler error", line: c.prev.line }
     }
     let pid = c.index16(c.protos.len())
+    c.proto_is_top_child.push(c.cur_fn_idx() == 0u64)
     c.protos.push(Proto {
         name: move finished.name,
         arity: 1u16,
@@ -456,7 +500,7 @@ priv fn infix_prec(k: TokKind) -> u8 {
 }
 
 priv fn Compiler.emit_var_get(mut c: Compiler, name: str, line: u32) fails { EsError } {
-    let loc = c.resolve_var(name)
+    let loc = c.resolve_var(name)?
     match loc {
         .Local { slot, .. } => c.emit_op_u16(OP_GET_LOCAL, slot),
         .Capture { slot } => c.emit_op_u16(OP_GET_CAPTURE, slot),
@@ -680,7 +724,7 @@ priv fn Compiler.parse_prefix(mut c: Compiler, can_assign: bool) fails { EsError
         return
     }
     if kind == TokKind.KwThis {
-        let loc = c.resolve_var("this")
+        let loc = c.resolve_var("this")?
         match loc {
             .Local { slot, .. } => c.emit_op_u16(OP_GET_LOCAL, slot),
             .Capture { slot } => c.emit_op_u16(OP_GET_CAPTURE, slot),
@@ -693,7 +737,7 @@ priv fn Compiler.parse_prefix(mut c: Compiler, can_assign: bool) fails { EsError
         if can_assign && is_assign_op(c.cur.kind) {
             let op_kind = c.cur.kind
             c.advance()?
-            let loc = c.resolve_var(name)
+            let loc = c.resolve_var(name)?
             match loc {
                 .Local { slot, readonly } => {
                     if readonly {
@@ -937,6 +981,13 @@ priv fn Compiler.parse_expr(mut c: Compiler) fails { EsError } {
         let else_line = c.prev.line
         let fi2 = c.cur_fn_idx()
         c.fns[fi2].chunk.insert_op_u16(start_ip, OP_PUSH_RECOVER)
+        if fi2 == 0u64 {
+            for ei in 0..c.entry_local_ops.len() {
+                if c.entry_local_ops[ei] >= start_ip {
+                    c.entry_local_ops[ei] += 3u64
+                }
+            }
+        }
         c.emit_u8(OP_POP_RECOVER)
         let skip_fallback = c.emit_jump(OP_JUMP)
         let recover_target = c.fns[fi2].chunk.code.len()
@@ -974,52 +1025,33 @@ priv fn Compiler.parse_expr(mut c: Compiler) fails { EsError } {
     }
 }
 
-priv fn Compiler.expect_top_level(c: Compiler) fails { EsError } {
-    let fi = c.cur_fn_idx()
-    if fi != 0u64 || c.fns[fi].scope_depth != 0u32 {
-        fail EsError.Syntax { msg: "capability import is only allowed at top level", line: c.prev.line }
-    }
-}
-
 priv fn Compiler.parse_import(mut c: Compiler) fails { EsError } {
-    c.expect_top_level()?
-    c.expect(TokKind.LBrace, "expected '{' after 'import'")?
-    let imported: Vec<str> = []
-    let local_names: Vec<str> = []
-    if !c.check(TokKind.RBrace) {
-        loop () {
-            c.expect(TokKind.Ident, "expected imported symbol name")?
-            let sym = c.prev.text.clone()
-            let loc_name = sym.clone()
-            if c.eat(TokKind.KwAs)? {
-                c.expect(TokKind.Ident, "expected alias after 'as'")?
-                loc_name = c.prev.text.clone()
-            }
-            imported.push(move sym)
-            local_names.push(move loc_name)
-            if c.eat(TokKind.Comma)? {
-                if c.check(TokKind.RBrace) { break }
-                continue()
-            }
-            break
+    loop () {
+        c.expect(TokKind.Ident, "expected dependency name after 'import'")?
+        let dep = c.prev.text.clone()
+        let last = dep.clone()
+        while c.eat(TokKind.Slash)? {
+            c.expect(TokKind.Ident, "expected identifier after '/' in dependency name")?
+            let seg = c.prev.text.clone()
+            dep.push("/")
+            dep.push(seg)
+            last = move seg
         }
+        let local_name = if c.check(TokKind.Ident) && c.cur.text == "as" {
+            c.advance()?
+            c.expect(TokKind.Ident, "expected alias identifier after 'as'")?
+            c.prev.text.clone()
+        } else {
+            move last
+        }
+        let _ = c.declare_local(local_name.clone(), true)?
+        c.imports.push(ImportSpec { dependency: move dep, local: move local_name })
+        if c.eat(TokKind.Comma)? {
+            continue()
+        }
+        break
     }
-    c.expect(TokKind.RBrace, "expected '}' after import specifiers")?
-    c.expect(TokKind.KwFrom, "expected 'from' after import specifiers")?
-    c.expect(TokKind.Str, "expected module specifier string")?
-    let spec = c.prev.text.clone()
-    c.expect(TokKind.Semi, "expected ';' after import statement")?
-    let spec_cid = c.add_str_const(move spec)
-    c.emit_u8(OP_IMPORT)
-    c.emit_u16(spec_cid)
-    c.emit_u16(c.index16(imported.len()))
-    for i in 0..imported.len() {
-        let scid = c.add_str_const(imported[i].clone())
-        c.emit_u16(scid)
-    }
-    for i in 0..local_names.len() {
-        let _ = c.declare_local(local_names[i].clone(), true)?
-    }
+    c.expect(TokKind.Semi, "expected ';' after import declaration")?
 }
 
 priv fn Compiler.parse_let_decl(mut c: Compiler) fails { EsError } {
@@ -1067,7 +1099,9 @@ priv fn Compiler.parse_stmt(mut c: Compiler) -> bool fails { EsError } {
 priv fn Compiler.parse_stmt_inner(mut c: Compiler) -> bool fails { EsError } {
     if c.eat(TokKind.KwLet)? { c.parse_let_decl()?; return false }
     if c.eat(TokKind.KwFn)? { c.parse_fn_decl()?; return false }
-    if c.eat(TokKind.KwImport)? { c.parse_import()?; return false }
+    if c.eat(TokKind.KwImport)? {
+        fail EsError.Syntax { msg: "import declarations must appear at the top level before other statements", line: c.prev.line }
+    }
 
     if c.check(TokKind.LBrace) {
         return c.parse_block()?
@@ -1248,8 +1282,38 @@ priv fn Compiler.parse_stmt_inner(mut c: Compiler) -> bool fails { EsError } {
     false
 }
 
-/// Compiles a Runnable source string into a reusable Program.
+priv fn remap_entry_slot(slot: u16, import_count: u16, bind_count: u16) -> u16 {
+    if slot >= HOST_SLOT_BASE {
+        1u16 + import_count + (slot - HOST_SLOT_BASE)
+    } else if slot > import_count {
+        slot + bind_count
+    } else {
+        slot
+    }
+}
+
+/// Compiles a Runnable source string into a reusable Program with no automatic host bindings.
 pub fn compile(source: str) -> Program fails { EsError } {
+    compile_with(source, [])?
+}
+
+/// Compiles a Runnable source string against a declared set of automatic host binding names.
+/// Only host bindings actually referenced by the script (including inside nested functions)
+/// are recorded in Program.bindings and allocated entry parameter slots.
+pub fn compile_with(source: str, env_names: Vec<str>) -> Program fails { EsError } {
+    let decl_names: Vec<str> = []
+    for i in 0..env_names.len() {
+        let nm = env_names[i]
+        if nm.len() == 0u64 {
+            fail EsError.InvalidEnv { msg: "host binding name cannot be empty" }
+        }
+        for j in 0..decl_names.len() {
+            if decl_names[j] == nm {
+                fail EsError.InvalidEnv { msg: "duplicate host binding name '$nm'" }
+            }
+        }
+        decl_names.push(nm.clone())
+    }
     let lx = Lexer.new(source.clone())
     let first = lx.next()?
     let c = Compiler {
@@ -1257,9 +1321,19 @@ pub fn compile(source: str) -> Program fails { EsError } {
         cur: move first,
         prev: Token { kind: TokKind.Eof, text: "", num: 0.0, line: 1 },
         protos: [],
+        proto_is_top_child: [],
         fns: [FnState.new("<script>", 0u16, false)],
+        env_names: move decl_names,
+        imports: [],
+        used_bindings: [],
+        entry_local_ops: [],
     }
-    // Slot 1 at top level holds the completion value of the last expression statement.
+    // Top-level static imports must appear before any executable statements or declarations.
+    // They occupy entry parameter slots 1..=K.
+    while c.eat(TokKind.KwImport)? {
+        c.parse_import()?
+    }
+    // Next slot holds the completion value of the last expression statement.
     c.emit_u8(OP_NULL)
     let result_slot = c.declare_local("", false)?
     loop () {
@@ -1285,12 +1359,44 @@ pub fn compile(source: str) -> Program fails { EsError } {
     let top = c.fns.pop() catch {
         std.NotFound => fail EsError.Syntax { msg: "internal compiler error", line: 1 }
     }
+    let k = c.imports.len()
+    let b = c.used_bindings.len()
+    if k + b >= 32767u64 || top.locals.len() + b >= 65535u64 {
+        fail EsError.Syntax { msg: "program exceeds maximum entry local slots", line: c.cur.line }
+    }
+    if b > 0u64 {
+        let ku = k.to_u16()
+        let bu = b.to_u16()
+        for i in 0..c.entry_local_ops.len() {
+            let off = c.entry_local_ops[i]
+            let hi = top.chunk.code[off].to_u16()
+            let lo = top.chunk.code[off + 1u64].to_u16()
+            let slot = (hi << 8u16) | lo
+            top.chunk.patch_u16(off, remap_entry_slot(slot, ku, bu))
+        }
+        for pi in 0..c.protos.len() {
+            if c.proto_is_top_child[pi] {
+                for ci in 0..c.protos[pi].captures.len() {
+                    if c.protos[pi].captures[ci].is_local {
+                        let old_idx = c.protos[pi].captures[ci].index
+                        c.protos[pi].captures[ci].index = remap_entry_slot(old_idx, ku, bu)
+                    }
+                }
+            }
+        }
+    }
     let entry = c.protos.len().to_u32()
     c.protos.push(Proto {
         name: move top.name,
-        arity: 0u16,
+        arity: (k + b).to_u16(),
         chunk: move top.chunk,
         captures: [],
     })
-    Program { id: std.sync.next_unique_id(), protos: move c.protos, entry: entry }
+    Program {
+        id: std.sync.next_unique_id(),
+        protos: move c.protos,
+        entry: entry,
+        imports: move c.imports,
+        bindings: move c.used_bindings,
+    }
 }

@@ -24,8 +24,9 @@ pub enum EsError {
     MemoryLimit { used: u64, limit: u64 },
     CallDepthLimit { limit: u64 },
     Timeout { limit_ms: u64 },
-    ModuleNotMounted { module: str },
-    SymbolNotMounted { module: str, symbol: str },
+    MissingBinding { name: str },
+    DependencyDenied { dependency: str },
+    InvalidEnv { msg: str },
     // Recoverable application failure raised by a host call (caught by `else` recovery).
     AppFail { msg: str },
     // Uncaught application failure leaving the VM.
@@ -51,11 +52,29 @@ pub fn EsError.message(e: EsError) -> str {
         .MemoryLimit { used, limit } => "MemoryLimitError: $used bytes exceeds limit $limit",
         .CallDepthLimit { limit } => "CallDepthLimitError: exceeded max call depth $limit",
         .Timeout { limit_ms } => "TimeoutError: exceeded $limit_ms ms",
-        .ModuleNotMounted { module } => "ModuleError: module '$module' is not mounted",
-        .SymbolNotMounted { module, symbol } => "ModuleError: '$symbol' is not exported by '$module'",
+        .MissingBinding { name } => "BindingError: missing required host binding '$name'",
+        .DependencyDenied { dependency } => "DependencyError: dependency '$dependency' is unavailable or denied",
+        .InvalidEnv { msg } => "EnvError: $msg",
         .AppFail { msg } => "ApplicationFailure: $msg",
         .Failed { msg, line, func, trace } => "Failure at $func (line $line): $msg${format_trace(trace)}",
     }
+}
+
+pub struct Bindings {
+    pub values: Vec<(str, Value)>,
+    pub deps: Vec<(str, Value)>,
+}
+
+pub fn Bindings.new() -> Bindings {
+    Bindings { values: [], deps: [] }
+}
+
+pub fn Bindings.inject(mut b: Bindings, move name: str, val: Value) {
+    b.values.push((move name, val))
+}
+
+pub fn Bindings.provide(mut b: Bindings, move dep: str, val: Value) {
+    b.deps.push((move dep, val))
 }
 
 @derive(Copy)
