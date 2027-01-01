@@ -80,7 +80,15 @@ Strings are stored as UTF-8. String `length`, indexing, and `slice()` count Unic
 - **Arrays:** `length`, `push`, `sum`, `join`, `includes`, `slice`, `filter`, `map`, `flatMap`, `find`, `some`, `every`, `reduce`, `sort`, `sortBy`.
 - **Strings:** `length`, `trim`, `toLowerCase`, `toUpperCase`, `replace`, `split`, `slice`, `includes`, `startsWith`, `endsWith`.
 - **Globals:** `type`, `JSON.parse`, `JSON.stringify`, `Object.keys`, and `Math.floor`, `Math.ceil`, `Math.round`, `Math.abs`, `Math.min`, `Math.max`.
-- **Host capabilities:** A host registers capabilities with `Vm.mount(module, symbols)`. A script accesses them with a top-level `import { symbol } from "module";`, optionally renaming a symbol with `as`.
+- **Host bindings & static imports:**
+  - Hosts declare automatic host binding names at compile time via `compile_with(source, env_names)` and supply per-invocation values via `Bindings.inject(name, value)` + `Vm.run_with(prog, bindings)` (or `Vm.eval_with(source, bindings)`).
+  - Scripts declare explicit capability/module dependencies at the top level (before any other statement or declaration) using static imports with mandatory semicolons:
+    ```runnable
+    import mail, integrations/slack, billing/stripe/charge as charge;
+    ```
+    The local name defaults to the last path segment (`mail`, `slack`), or the alias after contextual `as` (`charge`). Hosts satisfy requested dependencies per invocation via `Bindings.provide(dep, value)`.
+  - Both automatic host bindings and explicit imports are **read-only** (enforced at compile time; object property mutation and inner block shadowing remain allowed), **sparse** (only referenced automatic host bindings are required at runtime, inspectable via `prog.bindings` and `prog.imports`), and captured by **snapshot** in closures.
+  - Host namespaces are ordinary Runnable objects holding native function values (`vm.namespace("mail", ["send"])`, `vm.host_fn("mail", "send")`), so `mail.send(m)` and `let send = mail.send; send(m)` both work naturally.
 
 ## Architecture
 
@@ -93,20 +101,20 @@ Strings are stored as UTF-8. String `length`, indexing, and `slice()` count Unic
 
 - Host source text.
 - Transient lexer/compiler buffers.
-- `vm.mounted`, the registry of mounted host capabilities.
+- Host-owned `Bindings` passed per invocation.
 - Execution stacks: `stack`, `frames`, `recover_handlers`, and `iters`.
 - Vec spare capacity.
 
 ### Binary size
 
-The stripped size-optimized host with Runnable (`min_host_with_final`) is 280,752 B. Relative to the primary reference host `min_host_without` (59,568 B), the official incremental footprint is **221,184 B (216 KiB)**. Historical/alternative `host-plain` measurements are retained in [`MEASUREMENTS.md`](MEASUREMENTS.md).
+The stripped size-optimized plain host with Runnable (`min_host_with_final`) is **280,752 B** (**221,184 B / 216 KiB** incremental over `min_host_without` 59,568 B; **+0 B** vs `pre-host-baseline`). A host exercising `compile_with`, `Bindings`, `Vm.namespace`, `Vm.host_fn`, and `Vm.run_with` (`min_host_with_bindings`) is **288,944 B** (**229,376 B / 224 KiB** incremental over `min_host_without`; **+8,192 B / +8 KiB** vs `pre-host-baseline`). Historical/alternative `host-plain` measurements are retained in [`MEASUREMENTS.md`](MEASUREMENTS.md).
 
 ## Building & running
 
 Requires **Blood `0.0.28`**. Run each command from the repository root.
 
 ```bash
-# Unit tests (14 suites)
+# Unit tests (16 suites)
 (cd runnable && blood test)
 
 # Conformance suite (34 .rn cases)

@@ -294,3 +294,77 @@ Commands, run from the repository root with Blood `0.0.28`:
 Both updated runs finished with no crashes, invariant failures, or slow cases. The fuzzer checks retained results across GC and reuses each VM after running a case. Dedicated checks verify that step, memory, and call-depth limits raise the expected terminal errors and that the VM remains usable afterward.
 
 The stripped `--release --opt z --lto full --strip-blame` build of `min_host_with_final` remains 280,752 B.
+
+
+---
+
+## 11. Host Bindings and Import Foundations (`host-bindings` vs `pre-host-baseline`)
+
+Measured against `pre-host-baseline` (`acedb35`) on Blood `0.0.28 (#de7e0ab5)` with external harnesses under `/workspace/runnable-lang02/` (outside the shipped engine).
+
+### 11.1 Binary Size (Stripped)
+
+| Artifact | Flags | Baseline (`pre-host-baseline`) | `host-bindings` | Delta vs baseline | Incremental vs `min_host_without` (59,568 B) | Alternative vs `host-plain` (75,952 B) |
+|---|---|---:|---:|---:|---:|---:|
+| `min_host_with_final` (plain eval host) | `--release --opt z --lto full --strip-blame` | 280,752 B | **280,752 B** | **+0 B** | **221,184 B (216.0 KiB)** | 204,800 B (200.0 KiB) |
+| `min_host_with_bindings` (exercises `compile_with`, `Bindings`, `namespace`, `host_fn`, `run_with`) | `--release --opt z --lto full --strip-blame` | — | **288,944 B** | **+8,192 B (+8.0 KiB)** | **229,376 B (224.0 KiB)** | 212,992 B (208.0 KiB) |
+| `cli` | `--release --opt z --lto full --strip-blame` | — | 293,120 B | — | — | — |
+| `min_host_with_final` | `--release` | — | 526,664 B | — | — | — |
+| `min_host_with_bindings` | `--release` | — | 543,048 B | +16,384 B vs plain | — | — |
+
+**Unstripped symbol-level delta (`--release --opt z --lto full --symbols`):** Total `runnable_runnable` code symbols grew by only **+587 B** net (`99,943 B → 100,530 B`; new helpers: `Compiler.use_host_binding` 442 B, `Compiler.env_has` 185 B, `remap_entry_slot` 65 B, offset by removing `OP_IMPORT`, `vm.mounted`, `Vm.mount`, `KwFrom`, `KwAs`). The remaining stripped delta in `min_host_with_bindings` (+8 KiB page-aligned) comes from instantiating `Bindings` / `Vm.namespace` / `Vm.run_with` + the custom `Host` layer in the host binary.
+
+### 11.2 Sparse Binding Resolution Scenarios (5-Run Medians, ns/iter)
+
+Comparing sparse per-run injection (populating `Bindings` from `prog.bindings`) against naive full-environment injection (populating all `N` declared names):
+
+| Scenario (declared/used) | `--release` compile | `--release` cold | `--release` warm sparse | `--release` warm full | `--opt z` compile | `--opt z` cold | `--opt z` warm sparse | `--opt z` warm full |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `0/0` | 384 ns | 679 ns | **110 ns** | 88 ns | 499 ns | 844 ns | **166 ns** | 142 ns |
+| `5/3` | 1,080 ns | 1,736 ns | **218 ns** | 263 ns | 1,873 ns | 2,778 ns | **387 ns** | 467 ns |
+| `20/3` | 1,683 ns | 2,255 ns | **223 ns** | 833 ns | 2,573 ns | 3,523 ns | **380 ns** | 1,231 ns |
+| `100/3` | 17,465 ns | 19,418 ns | **225 ns** | 16,325 ns | 23,757 ns | 25,701 ns | **453 ns** | 22,547 ns |
+| `100/50` | 36,852 ns | 48,049 ns | **10,042 ns** | 26,420 ns | 50,458 ns | 67,109 ns | **14,407 ns** | 35,204 ns |
+| `500/5` | 313,716 ns | 317,291 ns | **407 ns** | 308,485 ns | 454,162 ns | 447,308 ns | **685 ns** | 447,880 ns |
+
+At `500/5`, sparse warm execution is **407 ns** (`--release`) / **685 ns** (`--opt z`) — **758× faster** (`--release`) and **654× faster** (`--opt z`) than injecting all 500 names.
+
+### 11.3 Binding Access, Closures, Native Calls, Imports, and Memory (5-Run Medians)
+
+| Benchmark | `--release` | `--opt z` | Notes |
+|---|---:|---:|---|
+| Local variable read (1,000 reads/run) | 99,104 ns | 164,772 ns | Baseline `OP_GET_LOCAL` |
+| Host binding read (1,000 reads/run) | **99,647 ns** | **163,957 ns** | Parity with local variable (same opcode) |
+| Host binding via closure (1,000 calls/run) | 133,056 ns | 205,864 ns | Snapshot capture via `OP_GET_CAPTURE` |
+| Direct native fn binding `send(1)` (1,000 calls) | 144,426 ns | 219,199 ns | Direct `HostFn` in parameter slot |
+| Namespace method `mail.send(1)` (1,000 calls) | 165,512 ns | 238,055 ns | Ordinary object property lookup + call |
+| Extracted method `let s = mail.send; s(1)` (1,000 calls) | **138,964 ns** | **217,173 ns** | Same speed as direct native fn |
+| Short import `import mail;` (compile / warm) | 489 ns / 168 ns | 804 ns / 238 ns | 1-segment path |
+| Qualified import `import integrations/mail as m;` (compile / warm) | 629 ns / 292 ns | 1,044 ns / 322 ns | Multi-segment path + contextual `as` |
+| Memory across 1,000 runs (`import mail` + closure + binding) | base 148 B → run1 492 B → run100 9,996 B → run1000 96,396 B → **after GC 56 B** | identical | 100% of per-run closures/bindings reclaimed (56 B = retained `mail` namespace) |
+
+### 11.4 No-Binding Regression Check (`pass_bench`, 5-Run Medians vs `pre-host-baseline`)
+
+| Benchmark | `--release` Baseline | `--release` `host-bindings` | `--opt z` Baseline | `--opt z` `host-bindings` |
+|---|---:|---:|---:|---:|
+| `compile_1000` | 3.94 ms | 4.02 ms | 7.47 ms | 7.44 ms |
+| `cold_eval_500` | 4.19 ms | 4.17 ms | 6.37 ms | 6.43 ms |
+| `warm_run_1000` | 3.19 ms | 3.20 ms | 3.98 ms | 4.06 ms |
+| `empty_run_2000` | 0.09 ms | 0.10 ms | 0.13 ms | 0.16 ms |
+| `fn_call_50k` | 7.17 ms | 7.59 ms | 12.12 ms | 12.08 ms |
+| `host_call_10k` | 1.33 ms | 1.38 ms | 2.03 ms | 2.08 ms |
+| `prop_rw_50k` | 7.44 ms | 7.68 ms | 11.18 ms | 11.08 ms |
+| `arr_iter_50k` | 6.82 ms | 6.96 ms | 10.76 ms | 10.62 ms |
+| `closure_20k` | 3.76 ms | 3.84 ms | 5.95 ms | 6.18 ms |
+| `collection_hof_100` | 1.96 ms | 2.03 ms | 3.37 ms | 3.48 ms |
+| `str_ops_500` | 0.82 ms | 0.84 ms | 1.03 ms | 1.02 ms |
+| `json_rt_500` | 0.64 ms | 0.65 ms | 0.88 ms | 0.89 ms |
+| `vm_lifecycle_2000` | 0.50 ms | 0.49 ms | 0.71 ms | 0.70 ms |
+
+### 11.5 Verification Counts (`host-bindings`)
+
+- **Unit tests (`cd runnable && blood test`):** **16 unit test suites**, 16/16 passed (includes new Suite 15 for all 6 API examples, sparse 500/5, read-only, snapshot closures, contextual `as`/`from`, and Suite 16 for negative compile/runtime/authorization tests).
+- **Conformance (`runnable_conformance conformance`):** **1 conformance suite**, **34 test cases**, 34/34 passed.
+- **Fuzzer (updated for new `import ...;` syntax & host bindings, seed 1):**
+  - 10,000 cases: **9,471 compiled (94.71%)**, **9,087 completed (90.87%)**, 0 crashes, 0 slow cases.
+  - 50,000 cases: **47,477 compiled (94.95%)**, **45,597 completed (91.19%)**, 0 crashes, 0 slow cases.

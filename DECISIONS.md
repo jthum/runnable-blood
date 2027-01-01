@@ -149,3 +149,44 @@ Every check in *Runnable · 02 · Language foundations* (Sections 6, 11, and 14)
 - **Memory cap:** `Limits.max_memory_bytes` covers VM-accounted memory only, not total process memory. Outside the cap are host source text, transient lexer/compiler buffers, `vm.mounted`, the execution stacks (`stack`, `frames`, `recover_handlers`, `iters`), and Vec spare capacity.
 - **Watch list:** Monitor the small size-optimized sorting regressions: `sort_nums_100` `+4.6%` and `sort_strs_100` `+4.5%`, both likely within noise (see `MEASUREMENTS.md`).
 - **Host execution model:** Preserve the existing non-reentrant execution model. Future architecture work will investigate VM-managed native-to-script callbacks and host-controlled suspension, ideally through a common mechanism. Implementation waits for a separate design brief.
+
+---
+
+## Host Bindings and Import Foundations (`host-bindings`)
+
+### 1. Chosen Runtime Mechanism: Approach A (Entry-Function Parameters + Sparse Entry Slot Remap)
+
+We evaluated three runtime designs for unifying automatic host bindings and explicit static imports:
+
+| Criterion | Approach A: Entry-function parameters (Chosen) | Approach B: Dedicated indexed bindings | Approach C: Runtime dictionary |
+|---|---|---|---|
+| New VM opcodes | **0** (reuses `OP_GET_LOCAL` + `OP_GET_CAPTURE`) | +1 (`OP_GET_BINDING`) | +1 or `OP_GET_GLOBAL` lookup |
+| New GC roots / VM state | **0** (live on operand stack & closure captures) | New per-frame binding table or heap `BindingEnv` | Per-VM/per-run rooted map |
+| Hot-path read cost | Identical to local variable (~99.6 ns / 1k reads vs ~99.1 ns local) | Extra table indirection | Hash/string lookup per read |
+| Sparse resolution | **Exact** (`Program.bindings` contains only referenced names) | Exact | Dynamic (no static inspection) |
+| Compile-time read-only | **Free** (`Local.readonly = true`) | Requires separate check | Runtime check only |
+| Snapshot closures across reuse | **Free** (existing value-capture `OP_CLOSURE`) | Must duplicate capture or pin whole env | Broken by mutable shared dict |
+| Stripped binary delta (`opt z`) | **+0 B** (plain host) / **+8,192 B** (bindings host) | Larger (new opcode + VM/GC rooting) | Larger + pulls hash map into VM |
+
+**Why Approach A wins:** Entry-function parameters eliminate an entire parallel concept in the VM, GC, and closure subsystem. Both explicit imports and referenced automatic host bindings become ordinary read-only parameter slots on the synthetic `<script>` entry function. There are zero new VM instructions, zero new GC roots, and zero runtime branches in `exec_loop`.
+
+### 2. Internal Representation & Sparse Resolution
+
+- **Entry frame layout:** Slot `0` is the entry closure. Explicit static `import` declarations occupy slots `1..=K` in declaration order. Referenced automatic host bindings occupy slots `K+1..=K+B` in first-reference order. Slot `K+B+1` is the script completion `result_slot`, followed by user top-level locals.
+- **Single-pass sparse resolution:** During compilation, `compile_with(source, env_names)` checks `env_names` only when an identifier is not found in lexical scopes. On first reference (at top level OR inside any nested function), `Compiler.use_host_binding` appends the name to `used_bindings` and assigns a sentinel entry slot `HOST_SLOT_BASE + bi` (`HOST_SLOT_BASE = 32768u16`). Every top-level `OP_GET_LOCAL` / `OP_SET_LOCAL` offset is recorded in `entry_local_ops` (shifted by `+3` if `OP_PUSH_RECOVER` is inserted before it). At the end of `compile_with`, if `B > 0`, `remap_entry_slot` shifts non-import locals above `K` by `+B` and maps sentinel slots `32768 + bi` to `K + 1 + bi` across `entry_local_ops` and direct-child `CaptureDesc` entries. When `B == 0`, zero remap work runs.
+- **Static inspection & zero authorization on `Program`:** `Program` exposes `imports: Vec<ImportSpec>` (`{ dependency, local }`) and `bindings: Vec<str>`. A compiled `Program` carries no host handles, tokens, or authorization state — every `Vm.run_with(prog, bindings)` validates required dependencies and bindings fresh before executing any bytecode.
+- **Read-only & lexical rules:** Both imports and automatic host bindings have `readonly: true`. Reassignment (`user = {}`, `user += 1`, `mail = null`) is a compile error. Property mutation on an injected object (`article.title = "Updated"`) and nested block shadowing (`{ let user = ...; }`) are allowed. Top-level `let`/`fn`/`import` names that collide with `env_names` or earlier imports are compile errors.
+- **Ordinary namespace objects:** Legacy ES-style `import { x } from "mod"`, `OP_IMPORT`, `vm.mounted`, `Vm.mount`, `KwFrom`, and `KwAs` were removed. `as` is contextual inside `parse_import`; `as` and `from` are ordinary identifiers elsewhere. `Vm.namespace(module, names)` returns an ordinary Runnable object populated with deduplicated `HostFn` values from `Vm.host_fn(module, name)`, so `mail.send(m)` and `let send = mail.send; send(m)` work identically.
+
+### 3. Limits & Trade-Offs
+
+- **Slot limits:** `K + B < 32,767` (to stay below `HOST_SLOT_BASE = 32768`) and `entry locals + B < 65,535` (16-bit local slot encoding). This easily supports 500+ bindings (tested at 500/5).
+- **Duplicate validation complexity:** `compile_with` validates `env_names` for empty/duplicate names and `Vm.resolve_entry_args` validates `Bindings` for duplicates using linear scans (`O(N²)` worst case). At `N = 500`, `compile_with` takes ~313 µs while warm sparse execution (`500/5`) takes **407 ns** (758× faster than passing all 500). Avoiding a hash set keeps `std.Map` out of the minimal binary (+0 B on plain hosts). If a future host passes thousands of env names on every cold compile, sorting or hashing `env_names` can be added without changing any API or bytecode.
+- **Intentionally unimplemented (Section 13 exclusions):** No script-to-script module graph/exports, no dynamic `import()`, no wildcard imports, no re-exports, no native opaque resources or native method dispatch, no re-entrant host callbacks, no suspension/async, no mutable host globals.
+
+### 4. Recommendations for the Next Milestone (Native Resources)
+
+1. **Add `Value.Native(u32)` without growing `Value`:** Keep `Value` `@derive(Copy)` (16 bytes). Store resource metadata/state in a host-owned table indexed by the `u32` handle (or per-VM resource table with explicit host-managed lifetime/release) so the VM GC stays simple and deterministic.
+2. **Reuse `OP_CALL_METHOD`'s preserved `cid`:** `OP_CALL_METHOD` already carries both the compiled built-in `mid` and constant-pool `cid` for the method name. Dispatching methods on `Value.Native(id)` needs only one branch in `OP_CALL_METHOD` (and `OP_GET_PROP` for native properties) forwarding `(id, name, args)` to a `Host` hook.
+3. **Pass native resources through existing `Bindings`:** Because Approach A treats injected values and imported dependencies as ordinary `Value`s in entry parameter slots, native resources will flow through `Bindings.inject`, `Bindings.provide`, read-only enforcement, sparse inspection, and snapshot closures with **zero changes** to the binding machinery.
+4. **Keep execution non-reentrant:** Continue rejecting synchronous `Vm.call` from inside `Host.call` until a dedicated suspension/resumption design is specified.
