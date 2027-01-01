@@ -21,6 +21,31 @@ priv struct RecoverHandler {
 }
 
 @derive(Copy)
+priv enum IterKind {
+    Filter,
+    Map,
+    FlatMap,
+    Find,
+    Some,
+    Every,
+    Reduce,
+}
+
+@derive(Copy)
+priv struct CallbackIter {
+    kind: IterKind,
+    frame_depth: u64,
+    stack_base: u64,
+    src_id: u32,
+    out_id: u32,
+    has_out: bool,
+    cb_id: u32,
+    idx: u64,
+    len: u64,
+    acc: Value,
+}
+
+@derive(Copy)
 priv struct HostOut {
     val: Value,
     failed: bool,
@@ -81,6 +106,7 @@ pub struct Vm {
     priv stack: Vec<Value>,
     priv frames: Vec<Frame>,
     priv recover_handlers: Vec<RecoverHandler>,
+    priv iters: Vec<CallbackIter>,
     priv pending_fail: Option<Value> = .None,
 }
 
@@ -103,6 +129,7 @@ pub fn Vm.new(limits: Limits) -> Vm {
         stack: [],
         frames: [],
         recover_handlers: [],
+        iters: [],
     }
 }
 
@@ -223,6 +250,13 @@ pub fn Vm.gc(mut vm: Vm) {
     push_exports(mut roots, vm.exports)
     for i in 0..vm.instances.len() { push_exports(mut roots, vm.instances[i].exports) }
     if vm.pending_fail is .Some(pv) { roots.push(pv) }
+    for i in 0..vm.iters.len() {
+        let it = vm.iters[i]
+        roots.push(Value.Array(it.src_id))
+        if it.has_out { roots.push(Value.Array(it.out_id)) }
+        roots.push(Value.Closure(it.cb_id))
+        roots.push(it.acc)
+    }
     vm.heap.mark_sweep(move roots)
     vm.heap.mem_bytes += (vm.retained.len() - vm.free_retained.len()) * RETAIN_COST
     // Leave headroom above what survived, so a mostly live heap is not rescanned
@@ -590,6 +624,14 @@ priv fn Vm.raise_failure(mut vm: Vm, err_val: Value) -> bool fails { EsError } {
         let _ = vm.frames.pop() catch { std.NotFound => break }
         continue()
     }
+    while vm.iters.len() > 0u64 {
+        let last = vm.iters[vm.iters.len() - 1u64]
+        if last.frame_depth > h.frame_depth || (last.frame_depth == h.frame_depth && last.stack_base >= h.stack_len) {
+            let _ = vm.iters.pop() catch { std.NotFound => break }
+        } else {
+            break
+        }
+    }
     let top = vm.frames.len() - 1u64
     vm.frames[top].ip = h.recover_ip
     vm.push(err_val)
@@ -652,6 +694,205 @@ priv fn Vm.invoke_value(
 // Calls a callback with one or two arguments. Script closures receive their
 // arguments straight on the value stack, so no argument Vec is allocated per call;
 // host functions and non-callables go through invoke_value unchanged.
+priv fn Vm.push_iter_step(mut vm: Vm) fails { EsError } {
+    let idx_top = vm.iters.len() - 1u64
+    let it = vm.iters[idx_top]
+    let elem = vm.heap.arr_get(it.src_id, it.idx)
+    vm.push(Value.Closure(it.cb_id))
+    match it.kind {
+        .Reduce => {
+            vm.push(it.acc)
+            vm.push(elem)
+            vm.push_closure_frame(it.cb_id, 2u64)?
+        }
+        _ => {
+            if it.kind is .Filter || it.kind is .Find {
+                vm.iters[idx_top].acc = elem
+            }
+            vm.push(elem)
+            vm.push_closure_frame(it.cb_id, 1u64)?
+        }
+    }
+}
+
+// Starts an in-VM array callback iteration (no native exec_loop re-entry).
+// Returns true if handled (either finished immediately or pushed a CallbackIter frame).
+priv fn Vm.try_start_array_iter(
+    mut vm: Vm,
+    method: str,
+    aid: u32,
+    cb_id: u32,
+    start: u64,
+    argc: u64,
+) -> bool fails { EsError } {
+    let kind = if method == "filter" { IterKind.Filter }
+        else if method == "map" { IterKind.Map }
+        else if method == "flatMap" { IterKind.FlatMap }
+        else if method == "find" { IterKind.Find }
+        else if method == "some" { IterKind.Some }
+        else if method == "every" { IterKind.Every }
+        else if method == "reduce" { IterKind.Reduce }
+        else { return false }
+
+    let n = vm.heap.arr_len(aid)
+    let stack_base = start - 1u64
+    match kind {
+        .Filter | .Map | .FlatMap => {
+            let out_arr = vm.heap.alloc_array([])?
+            let out_id = match out_arr { .Array(id) => id, _ => 0u32 }
+            if n == 0u64 {
+                vm.truncate_stack(stack_base)
+                vm.push(out_arr)
+                return true
+            }
+            vm.truncate_stack(stack_base)
+            vm.iters.push(CallbackIter {
+                kind: kind,
+                frame_depth: vm.frames.len(),
+                stack_base: stack_base,
+                src_id: aid,
+                out_id: out_id,
+                has_out: true,
+                cb_id: cb_id,
+                idx: 0u64,
+                len: n,
+                acc: Value.Null,
+            })
+            vm.push_iter_step()?
+            return true
+        }
+        .Find | .Some | .Every => {
+            if n == 0u64 {
+                vm.truncate_stack(stack_base)
+                let empty_res = match kind {
+                    .Find => Value.Null,
+                    .Some => Value.Bool(false),
+                    _ => Value.Bool(true),
+                }
+                vm.push(empty_res)
+                return true
+            }
+            vm.truncate_stack(stack_base)
+            vm.iters.push(CallbackIter {
+                kind: kind,
+                frame_depth: vm.frames.len(),
+                stack_base: stack_base,
+                src_id: aid,
+                out_id: 0u32,
+                has_out: false,
+                cb_id: cb_id,
+                idx: 0u64,
+                len: n,
+                acc: Value.Null,
+            })
+            vm.push_iter_step()?
+            return true
+        }
+        .Reduce => {
+            let init_idx: u64 = 0
+            let init_acc = if argc > 1u64 {
+                vm.stack[start + 1u64]
+            } else if n > 0u64 {
+                init_idx = 1u64
+                vm.heap.arr_get(aid, 0u64)
+            } else {
+                fail vm.rt_err("reduce of empty array with no initial value")
+            }
+            if init_idx >= n {
+                vm.truncate_stack(stack_base)
+                vm.push(init_acc)
+                return true
+            }
+            vm.truncate_stack(stack_base)
+            vm.iters.push(CallbackIter {
+                kind: IterKind.Reduce,
+                frame_depth: vm.frames.len(),
+                stack_base: stack_base,
+                src_id: aid,
+                out_id: 0u32,
+                has_out: false,
+                cb_id: cb_id,
+                idx: init_idx,
+                len: n,
+                acc: init_acc,
+            })
+            vm.push_iter_step()?
+            return true
+        }
+    }
+}
+
+priv fn Vm.step_array_iter(mut vm: Vm, res: Value) needs { std.sys.Clock } fails { EsError } {
+    let top = vm.iters.len() - 1u64
+    let it = vm.iters[top]
+    let done = false
+    let final_val = Value.Null
+
+    match it.kind {
+        .Filter => {
+            if res.is_truthy(vm.heap) {
+                vm.heap.arr_push(it.out_id, it.acc)?
+            }
+        }
+        .Map => {
+            vm.heap.arr_push(it.out_id, res)?
+        }
+        .FlatMap => {
+            if res is .Array(sub_id) {
+                let sn = vm.heap.arr_len(sub_id)
+                vm.charge_work(sn * 16u64)?
+                loop (j: u64 = 0) {
+                    if j >= sn { break }
+                    vm.heap.arr_push(it.out_id, vm.heap.arr_get(sub_id, j))?
+                    continue(j + 1u64)
+                }
+            } else {
+                vm.heap.arr_push(it.out_id, res)?
+            }
+        }
+        .Find => {
+            if res.is_truthy(vm.heap) {
+                done = true
+                final_val = it.acc
+            }
+        }
+        .Some => {
+            if res.is_truthy(vm.heap) {
+                done = true
+                final_val = Value.Bool(true)
+            }
+        }
+        .Every => {
+            if !res.is_truthy(vm.heap) {
+                done = true
+                final_val = Value.Bool(false)
+            }
+        }
+        .Reduce => {
+            vm.iters[top].acc = res
+        }
+    }
+
+    if !done {
+        let next_idx = it.idx + 1u64
+        if next_idx < it.len {
+            vm.iters[top].idx = next_idx
+            vm.push_iter_step()?
+            return
+        }
+        final_val = match it.kind {
+            .Filter | .Map | .FlatMap => Value.Array(it.out_id),
+            .Find => Value.Null,
+            .Some => Value.Bool(false),
+            .Every => Value.Bool(true),
+            .Reduce => vm.iters[top].acc,
+        }
+    }
+    let _ = vm.iters.pop() catch { std.NotFound => it }
+    vm.truncate_stack(it.stack_base)
+    vm.push(final_val)
+}
+
 priv fn Vm.invoke_callback(
     mut vm: Vm,
     callee: Value,
@@ -1689,6 +1930,13 @@ priv fn Vm.exec_loop(
                 vm.push(ho.val)
                 continue()
             }
+            if recv is .Array(aid) && argc >= 1u64 {
+                if vm.stack[start] is .Closure(cb_id) {
+                    if vm.try_start_array_iter(method, aid, cb_id, start, argc)? {
+                        continue()
+                    }
+                }
+            }
             // Arguments stay on the value stack while the method runs (callbacks push above
             // them), so no argument Vec is allocated for the call.
             let work = vm.builtin_work(recv, method, start, argc)
@@ -1719,6 +1967,10 @@ priv fn Vm.exec_loop(
             // Drop recovery handlers left behind by an early return.
             while vm.recover_handlers.len() > 0u64 && vm.recover_handlers[vm.recover_handlers.len() - 1u64].frame_depth > vm.frames.len() {
                 let _ = vm.recover_handlers.pop() ?? RecoverHandler { frame_depth: 0, stack_len: 0, recover_ip: 0 }
+            }
+            if vm.iters.len() > 0u64 && vm.iters[vm.iters.len() - 1u64].frame_depth == vm.frames.len() {
+                vm.step_array_iter(res)?
+                continue()
             }
             if vm.frames.len() <= target_depth {
                 return ExecOut { val: res, unwound: false }
@@ -1795,6 +2047,7 @@ priv fn Vm.abandon(mut vm: Vm) {
     vm.stack.clear()
     vm.frames.clear()
     vm.recover_handlers.clear()
+    vm.iters.clear()
     vm.pending_fail = .None
     vm.gc()
 }

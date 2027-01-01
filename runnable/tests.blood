@@ -341,3 +341,17 @@ test "hardening: limits, set_limits, set_root, handles, nesting depth, GC pressu
         assert failure(try vm2.get(h)).contains("released")
     }
 }
+
+test "callbacks: nested in-VM iteration and else recovery inside and outside callbacks" {
+    provide { std.sys.Clock.Fixed, Host.Strict } {
+        let vm = Vm.new(Limits.default())
+        // Nested map -> filter -> map -> sum with no native exec_loop re-entry
+        assert vm.to_str(vm.eval("[[1, 2, 3], [4, 5]].map(this.filter(this > 1).map(this * 10).sum()).sum();")?) == "140"
+        // Failure inside callback caught inside callback (outer iteration continues)
+        assert vm.to_str(vm.eval(r#"fn step(x) { if (x == 2) { fail "two"; } return x * 10; } [1, 2, 3].map(fn (x) => step(x) else -1).join(",");"#)?) == "10,-1,30"
+        // Failure inside callback caught outside array method (unwinds CallbackIter cleanly)
+        assert vm.to_str(vm.eval(r#"fn step(x) { if (x == 2) { fail "boom"; } return x * 10; } ([1, 2, 3].map(fn (x) => step(x))) else "aborted";"#)?) == "aborted"
+        // Subsequent array iteration after unwound CallbackIter works cleanly
+        assert vm.to_str(vm.eval("[1, 2, 3].map(this + 1).sum();")?) == "9"
+    }
+}
