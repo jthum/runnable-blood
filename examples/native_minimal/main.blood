@@ -18,7 +18,7 @@ priv struct State {
 }
 
 priv layer MinimalHost(st: Shared<Mutex<State>>): runnable.Host {
-    fn call(call: runnable.HostCall, mut vm: runnable.Vm) -> runnable.HostValue fails { runnable.EsError } {
+    fn call(call: runnable.HostCall, mut vm: runnable.Vm) -> runnable.HostStep fails { runnable.EsError } {
         if call.module == "images" && call.name == "open" {
             if call.args.len() != 1u64 {
                 fail runnable.EsError.AppFail { msg: "images.open(name) requires 1 argument" }
@@ -36,7 +36,7 @@ priv layer MinimalHost(st: Shared<Mutex<State>>): runnable.Host {
             }
             let v = vm.native_val(KIND_IMAGE, id)?
             st.with_mutex { s => s.owned.push(v) }
-            return v
+            return runnable.HostStep.Done(v)
         }
         fail runnable.EsError.Runtime { msg: "unknown host call ${call.module}.${call.name}", line: 0u32, func: "<host>", trace: [] }
     }
@@ -74,7 +74,7 @@ priv layer MinimalHost(st: Shared<Mutex<State>>): runnable.Host {
         fail runnable.EsError.Runtime { msg: "image property '$key' is read-only", line: 0u32, func: "<native>", trace: [] }
     }
 
-    fn native_call(call: runnable.NativeCall, mut _vm: runnable.Vm) -> runnable.HostValue fails { runnable.EsError } {
+    fn native_call(call: runnable.NativeCall, mut _vm: runnable.Vm) -> runnable.HostStep fails { runnable.EsError } {
         if call.resource.kind != KIND_IMAGE {
             fail runnable.EsError.Runtime { msg: "unknown native resource kind", line: 0u32, func: "<native>", trace: [] }
         }
@@ -93,7 +93,7 @@ priv layer MinimalHost(st: Shared<Mutex<State>>): runnable.Host {
                 s.images[call.resource.id].width = w.to_u64()
                 s.images[call.resource.id].height = h.to_u64()
             }
-            return call.recv
+            return runnable.HostStep.Done(call.recv)
         }
         fail runnable.EsError.Runtime { msg: "unknown image method '${call.name}'", line: 0u32, func: "<native>", trace: [] }
     }

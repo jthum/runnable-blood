@@ -636,7 +636,7 @@ priv fn make_case(seed: u64, p: Pool) -> str {
 
 priv layer FuzzHost(seed: u64): runnable.Host {
     let calls: std.cell.Cell<u64> = std.cell.Cell.new(0u64)
-    fn call(call: runnable.HostCall, mut vm: runnable.Vm) -> runnable.HostValue fails { runnable.EsError } {
+    fn call(call: runnable.HostCall, mut vm: runnable.Vm) -> runnable.HostStep fails { runnable.EsError } {
         let n = calls.get() + 1u64
         calls.set(n)
         if n <= 20u64 && (seed + n) % 3u64 == 0u64 { vm.gc() }
@@ -647,7 +647,7 @@ priv layer FuzzHost(seed: u64): runnable.Host {
         let who = vm.str_val(call.module.clone())?
         vm.arr_push(arr, who)?
         if call.args.len() > 0u64 { vm.arr_push(arr, call.args[0])? }
-        arr
+        runnable.HostStep.Done(arr)
     }
 }
 

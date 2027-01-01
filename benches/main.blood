@@ -59,14 +59,14 @@ priv struct Recorder {
 }
 
 priv layer Recorder.Host(rec: Shared<Mutex<Recorder>>): runnable.Host {
-    fn call(call: runnable.HostCall, mut vm: runnable.Vm) -> runnable.HostValue fails { runnable.EsError } {
+    fn call(call: runnable.HostCall, mut vm: runnable.Vm) -> runnable.HostStep fails { runnable.EsError } {
         if call.module == "hooks" && call.name == "on" {
             let cb = vm.retain(call.args[1])?
             rec.with_mutex() { r => r.cb = .Some(cb) }
         } else if call.module == "mail" && call.name == "send" {
             rec.with_mutex() { r => r.sent += 1u64 }
         }
-        runnable.HostValue.null()
+        runnable.HostStep.Done(runnable.HostValue.null())
     }
 }
 
