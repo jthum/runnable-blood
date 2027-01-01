@@ -1080,133 +1080,8 @@ priv fn Vm.call_builtin(
                 }
                 return ExecOut { val: out_arr, unwound: false }
             }
-            if method == "filter" {
-                let cb = if argc > 0u64 { vm.stack[arg_start + 0] } else { Value.Null }
-                let out_arr = vm.heap.alloc_array([])?
-                let out_id = match out_arr { .Array(id) => id, _ => 0u32 }
-                vm.push(out_arr)
-                let held = vm.stack.len()
-                vm.push(Value.Null)
-                let n = vm.heap.arr_len(aid)
-                loop (i: u64 = 0) {
-                    if i >= n { break }
-                    let it = vm.heap.arr_get(aid, i)
-                    vm.hold(held, it)
-                    let r = vm.invoke_callback(cb, it, Value.Null, 1u64)?
-                    if r.unwound { return r }
-                    if r.val.is_truthy(vm.heap) { vm.heap.arr_push(out_id, it)? }
-                    continue(i + 1u64)
-                }
-                let _ = vm.pop()?
-                return ExecOut { val: out_arr, unwound: false }
-            }
-            if method == "map" {
-                let cb = if argc > 0u64 { vm.stack[arg_start + 0] } else { Value.Null }
-                let out_arr = vm.heap.alloc_array([])?
-                let out_id = match out_arr { .Array(id) => id, _ => 0u32 }
-                vm.push(out_arr)
-                let n = vm.heap.arr_len(aid)
-                loop (i: u64 = 0) {
-                    if i >= n { break }
-                    let it = vm.heap.arr_get(aid, i)
-                    let r = vm.invoke_callback(cb, it, Value.Null, 1u64)?
-                    if r.unwound { return r }
-                    vm.heap.arr_push(out_id, r.val)?
-                    continue(i + 1u64)
-                }
-                let _ = vm.pop()?
-                return ExecOut { val: out_arr, unwound: false }
-            }
-            if method == "flatMap" {
-                let cb = if argc > 0u64 { vm.stack[arg_start + 0] } else { Value.Null }
-                let out_arr = vm.heap.alloc_array([])?
-                let out_id = match out_arr { .Array(id) => id, _ => 0u32 }
-                vm.push(out_arr)
-                let n = vm.heap.arr_len(aid)
-                loop (i: u64 = 0) {
-                    if i >= n { break }
-                    let it = vm.heap.arr_get(aid, i)
-                    let r = vm.invoke_callback(cb, it, Value.Null, 1u64)?
-                    if r.unwound { return r }
-                    if r.val is .Array(sub_id) {
-                        let sn = vm.heap.arr_len(sub_id)
-                        vm.charge_work(sn * 16u64)?
-                        loop (j: u64 = 0) {
-                            if j >= sn { break }
-                            vm.heap.arr_push(out_id, vm.heap.arr_get(sub_id, j))?
-                            continue(j + 1u64)
-                        }
-                    } else {
-                        vm.heap.arr_push(out_id, r.val)?
-                    }
-                    continue(i + 1u64)
-                }
-                let _ = vm.pop()?
-                return ExecOut { val: out_arr, unwound: false }
-            }
-            if method == "find" {
-                let cb = if argc > 0u64 { vm.stack[arg_start + 0] } else { Value.Null }
-                let n = vm.heap.arr_len(aid)
-                let held = vm.stack.len()
-                vm.push(Value.Null)
-                return loop (i: u64 = 0) {
-                    if i >= n { break ExecOut { val: Value.Null, unwound: false } }
-                    let it = vm.heap.arr_get(aid, i)
-                    vm.hold(held, it)
-                    let r = vm.invoke_callback(cb, it, Value.Null, 1u64)?
-                    if r.unwound { return r }
-                    if r.val.is_truthy(vm.heap) { break ExecOut { val: it, unwound: false } }
-                    continue(i + 1u64)
-                }
-            }
-            if method == "some" {
-                let cb = if argc > 0u64 { vm.stack[arg_start + 0] } else { Value.Null }
-                let n = vm.heap.arr_len(aid)
-                return loop (i: u64 = 0) {
-                    if i >= n { break ExecOut { val: Value.Bool(false), unwound: false } }
-                    let it = vm.heap.arr_get(aid, i)
-                    let r = vm.invoke_callback(cb, it, Value.Null, 1u64)?
-                    if r.unwound { return r }
-                    if r.val.is_truthy(vm.heap) { break ExecOut { val: Value.Bool(true), unwound: false } }
-                    continue(i + 1u64)
-                }
-            }
-            if method == "every" {
-                let cb = if argc > 0u64 { vm.stack[arg_start + 0] } else { Value.Null }
-                let n = vm.heap.arr_len(aid)
-                return loop (i: u64 = 0) {
-                    if i >= n { break ExecOut { val: Value.Bool(true), unwound: false } }
-                    let it = vm.heap.arr_get(aid, i)
-                    let r = vm.invoke_callback(cb, it, Value.Null, 1u64)?
-                    if r.unwound { return r }
-                    if !r.val.is_truthy(vm.heap) { break ExecOut { val: Value.Bool(false), unwound: false } }
-                    continue(i + 1u64)
-                }
-            }
-            if method == "reduce" {
-                let cb = if argc > 0u64 { vm.stack[arg_start + 0] } else { Value.Null }
-                let n = vm.heap.arr_len(aid)
-                let start: u64 = 0
-                let acc = if argc > 1u64 {
-                    vm.stack[arg_start + 1]
-                } else if n > 0u64 {
-                    start = 1u64
-                    vm.heap.arr_get(aid, 0u64)
-                } else {
-                    fail vm.rt_err("reduce of empty array with no initial value")
-                }
-                let held = vm.stack.len()
-                vm.push(acc)
-                loop (i: u64 = start) {
-                    if i >= n { break }
-                    let it = vm.heap.arr_get(aid, i)
-                    let r = vm.invoke_callback(cb, acc, it, 2u64)?
-                    if r.unwound { return r }
-                    acc = r.val
-                    vm.hold(held, acc)
-                    continue(i + 1u64)
-                }
-                return ExecOut { val: acc, unwound: false }
+            if method == "filter" || method == "map" || method == "flatMap" || method == "find" || method == "some" || method == "every" || method == "reduce" {
+                fail vm.rt_err("array.$method requires a function callback")
             }
             if method == "sort" {
                 let has_cmp = argc > 0u64 && !(vm.stack[arg_start + 0] is .Null)
@@ -1267,10 +1142,10 @@ priv fn Vm.call_builtin(
                 return ExecOut { val: vm.heap.alloc_str(s.trim())?, unwound: false }
             }
             if method == "toLowerCase" {
-                return ExecOut { val: vm.heap.alloc_str(std.text.lower(s))?, unwound: false }
+                return ExecOut { val: vm.heap.alloc_str(ascii_case(s, false))?, unwound: false }
             }
             if method == "toUpperCase" {
-                return ExecOut { val: vm.heap.alloc_str(std.text.upper(s))?, unwound: false }
+                return ExecOut { val: vm.heap.alloc_str(ascii_case(s, true))?, unwound: false }
             }
             if method == "replace" {
                 let from = if argc > 0u64 { vm.stack[arg_start + 0].stringify(vm.heap)? } else { "" }
@@ -1314,13 +1189,19 @@ priv fn Vm.call_builtin(
                         continue(end)
                     }
                 } else {
-                    let parts = s.split(sep)
-                    let n = parts.len()
-                    loop (i: u64 = 0) {
-                        if i >= n { break }
-                        let sv = vm.heap.alloc_str(parts[i].clone())?
+                    let slen = s.len()
+                    let seplen = sep.len()
+                    loop (pos: u64 = 0) {
+                        let tail = s[pos..slen]
+                        let found: Option<u64> = try { .Some(tail.find(sep)?) } catch { std.NotFound => .None }
+                        if found is .Some(off) {
+                            let sv = vm.heap.alloc_str(s[pos..(pos + off)].clone())?
+                            vm.heap.arr_push(out_id, sv)?
+                            continue(pos + off + seplen)
+                        }
+                        let sv = vm.heap.alloc_str(s[pos..slen].clone())?
                         vm.heap.arr_push(out_id, sv)?
-                        continue(i + 1u64)
+                        break
                     }
                 }
                 return ExecOut { val: out_arr, unwound: false }
@@ -2097,4 +1978,25 @@ pub fn Vm.call(mut vm: Vm, callee: Value, move args: Vec<Value>) -> Value needs 
     vm.maybe_gc()
     vm.stack.clear()
     val
+}
+
+priv fn ascii_case(s: str, upper: bool) -> str {
+    let out = ""
+    let n = s.len()
+    let start: u64 = 0
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        let b = s.byte(i)
+        let conv = if upper && b >= 'a' && b <= 'z' { b - 32u8 }
+            else if !upper && b >= 'A' && b <= 'Z' { b + 32u8 }
+            else { 0u8 }
+        if conv != 0u8 {
+            if i > start { out.push(s[start..i]) }
+            out.push_byte(conv)
+            start = i + 1u64
+        }
+        continue(i + 1u64)
+    }
+    if start < n { out.push(s[start..n]) }
+    out
 }
