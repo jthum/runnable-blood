@@ -529,3 +529,64 @@ test "for (k, v in ...): object and array key-value iteration, order, closures, 
         assert failure(try vm.eval(r#"for (x in { a: 1 }) {}"#)).contains("requires an array")
     }
 }
+
+test "lifetimes & edge cases: cycles, warm isolation, failures, limits, numeric & malformed input" {
+    provide { std.sys.Clock.Fixed, Host.Strict } {
+        let vm = Vm.new(Limits.default())
+
+        // Warm vm.run(prog) caches bytecode only — never shares mutable state across runs
+        let mut_prog = compile(r#"let xs = []; xs.push(1); let o = { n: 0 }; o.n += 1; "${xs.length},${o.n}";"#)?
+        for _i in 0..20 {
+            assert vm.to_str(vm.run(mut_prog)?) == "1,1"
+        }
+
+        // Nested closures + mutually referencing closures via shared object + self-referencing object cycle
+        let cyc_v = vm.eval(r#"
+            let box = { n: 0, inc: null, dec: null };
+            box.inc = fn (k) { box.n += k; return box.n; };
+            box.dec = fn (k) { return box.inc(-k); };
+            box;
+        "#)?
+        let cyc_h = vm.retain(cyc_v)?
+        // Run unrelated scripts + force GC; cyclic object + closures + program must survive
+        for _i in 0..50 { assert vm.to_str(vm.eval("1 + 2;")?) == "3" }
+        vm.gc()
+        let inc_fn = vm.obj_get(vm.get(cyc_h)?, "inc")
+        let dec_fn = vm.obj_get(vm.get(cyc_h)?, "dec")
+        assert vm.to_str(vm.call(inc_fn, [Value.Num(10.0)])?) == "10"
+        assert vm.to_str(vm.call(dec_fn, [Value.Num(3.0)])?) == "7"
+        // Release handle + GC must break the cycle and reclaim both closures and their program
+        vm.release(cyc_h)?
+        vm.gc()
+        assert vm.free_programs.len() == vm.programs.len()
+        assert vm.memory_used() == 0u64
+
+        // Compilation failure and runtime failure leave VM clean with 0 retained program bytes
+        assert failure(try vm.eval("let x = ;")).contains("SyntaxError")
+        assert failure(try vm.eval("fn boom() { fail \"err\"; } boom();")).contains("err")
+        assert vm.free_programs.len() == vm.programs.len()
+        assert vm.memory_used() == 0u64
+
+        // Recovery after resource limit exhaustion (StepLimit, MemoryLimit, CallDepthLimit)
+        let lim_vm = Vm.new(Limits { max_steps: 500, max_memory_bytes: 16384, max_call_depth: 16, max_duration_ms: 0 })
+        assert failure(try lim_vm.eval("while (true) {}")).contains("StepLimit")
+        assert vm.to_str(lim_vm.eval("2 + 3;")?) == "5"
+        assert failure(try lim_vm.eval("fn r(n) { return r(n + 1); } r(0);")).contains("CallDepthLimit")
+        assert vm.to_str(lim_vm.eval("4 + 5;")?) == "9"
+        assert failure(try lim_vm.eval("let s = \"aaaaaaaaaa\"; while (true) { s = s + s; }")).contains("MemoryLimit")
+        assert vm.to_str(lim_vm.eval("6 + 7;")?) == "13"
+
+        // Repeated VM creation and destruction
+        let p = compile("10 * 4 + 2;")?
+        for _i in 0..200 {
+            let v = Vm.new(Limits.default())
+            assert v.to_str(v.run(p)?) == "42"
+        }
+
+        // Numeric edge cases & malformed input
+        assert vm.to_str(vm.eval(r#"let nan = 0 / 0; let inf = 1 / 0; [nan == nan, nan != nan, inf > 1000, Math.abs(-5), Math.min(3, -1, 2), Math.max(3, -1, 2)].join(",");"#)?) == "false,true,true,5,-1,3"
+        assert failure(try vm.eval(r#"let s = "unterminated"#)).contains("SyntaxError")
+        assert failure(try vm.eval(r#"let s = "${1 + ";"#)).contains("SyntaxError")
+        assert failure(try vm.eval(r#"let s = "\uZZZZ";"#)).contains("SyntaxError")
+    }
+}
