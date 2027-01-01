@@ -46,7 +46,7 @@ pub struct HostCall {
 /// scripts. Both operations have defaults, so a layer writes only what it changes.
 pub service Host default Host.Strict {
     fn resolve(req: Import) -> Resolved { req.strict() }
-    fn call(_call: HostCall, mut _vm: Vm) -> Value fails { EsError } { Value.Undefined }
+    fn call(_call: HostCall, mut _vm: Vm) -> Value fails { EsError } { Value.Null }
 }
 
 /// Default host: only the entry script may import mounted capabilities.

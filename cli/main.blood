@@ -6,7 +6,7 @@ priv fn write_err(msg: str) needs { std.sys.Stdio } {
     std.sys.Stdio.write_err_bytes(msg) catch { _ => () }
 }
 
-// Runs one ES script read from a file (or stdin) and prints its completion value unless it is undefined.
+// Runs one Runnable script read from a file (or stdin) and prints its completion value unless it is null.
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock } {
     provide { std.sys.Host, runnable.Host.Strict } {
         let args = std.os.args()
@@ -31,7 +31,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Cloc
             return 1u8
         }
         let .Ok(result) = outcome else { return 1u8 }
-        if !(result is .Undefined) {
+        if !(result is .Null) {
             std.sys.Stdio.write_out("${vm.to_str(result)}\n") catch { _ => () }
         }
         0u8

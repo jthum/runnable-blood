@@ -6,7 +6,7 @@ namespace runnable_conformance
 // Limits and the strict host (no mounted capabilities, no registered scripts), then
 // compares the outcome with conformance/NAME.expected:
 //
-//   ok                 the script completed with undefined
+//   ok                 the script completed with null
 //   ok                 the script completed with a value
 //   <value>
 //   error              the script failed to compile or run
@@ -21,7 +21,7 @@ priv fn run_script(src: str) -> str needs { std.sys.Clock, runnable.Host } {
     let vm = runnable.Vm.new(runnable.Limits.default())
     match try vm.eval(src) {
         .Err(e) => "error\n".concat(e.message()).concat("\n"),
-        .Ok(v) => if v is .Undefined { "ok\n" } else { "ok\n".concat(vm.to_str(v)).concat("\n") },
+        .Ok(v) => if v is .Null { "ok\n" } else { "ok\n".concat(vm.to_str(v)).concat("\n") },
     }
 }
 

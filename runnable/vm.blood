@@ -14,10 +14,16 @@ priv struct Frame {
 }
 
 @derive(Copy)
-priv struct TryHandler {
+priv struct RecoverHandler {
     frame_depth: u64,
     stack_len: u64,
-    catch_ip: u64,
+    recover_ip: u64,
+}
+
+@derive(Copy)
+priv struct HostOut {
+    val: Value,
+    failed: bool,
 }
 
 @derive(Copy)
@@ -74,8 +80,8 @@ pub struct Vm {
     priv protos: Vec<Proto>,
     priv stack: Vec<Value>,
     priv frames: Vec<Frame>,
-    priv open_upvals: Vec<u32>,
-    priv try_handlers: Vec<TryHandler>,
+    priv recover_handlers: Vec<RecoverHandler>,
+    priv pending_fail: Option<Value> = .None,
 }
 
 pub fn Vm.new(limits: Limits) -> Vm {
@@ -96,8 +102,7 @@ pub fn Vm.new(limits: Limits) -> Vm {
         protos: [],
         stack: [],
         frames: [],
-        open_upvals: [],
-        try_handlers: [],
+        recover_handlers: [],
     }
 }
 
@@ -131,6 +136,13 @@ pub fn Vm.set_root(mut vm: Vm, move id: str) {
     vm.instances.push(Instance { id: move id, exports: Map.new(), is_root: true, loading: false })
 }
 
+/// Constructs a recoverable application failure carrying a script value (e.g. a
+/// structured error object) that enclosing `else` recovery blocks can inspect.
+pub fn Vm.fail_app(mut vm: Vm, val: Value) -> EsError {
+    vm.pending_fail = .Some(val)
+    EsError.AppFail { msg: val.to_str(vm.heap) }
+}
+
 /// Keeps 'v' alive until the returned handle is released.
 pub fn Vm.retain(mut vm: Vm, v: Value) -> Handle fails { EsError } {
     vm.check_value(v)?
@@ -155,7 +167,7 @@ pub fn Vm.get(vm: Vm, h: Handle) -> Value fails { EsError } {
 /// Lets the collector reclaim the value behind 'h'. The handle is invalid afterwards.
 pub fn Vm.release(mut vm: Vm, h: Handle) fails { EsError } {
     vm.check_handle(h)?
-    vm.retained[h.slot].val = Value.Undefined
+    vm.retained[h.slot].val = Value.Null
     vm.retained[h.slot].live = false
     vm.retained[h.slot].generation += 1u64
     vm.free_retained.push(h.slot)
@@ -210,7 +222,8 @@ pub fn Vm.gc(mut vm: Vm) {
     }
     push_exports(mut roots, vm.exports)
     for i in 0..vm.instances.len() { push_exports(mut roots, vm.instances[i].exports) }
-    vm.heap.mark_sweep(move roots, vm.open_upvals)
+    if vm.pending_fail is .Some(pv) { roots.push(pv) }
+    vm.heap.mark_sweep(move roots)
     vm.heap.mem_bytes += (vm.retained.len() - vm.free_retained.len()) * RETAIN_COST
     // Leave headroom above what survived, so a mostly live heap is not rescanned
     // at every safepoint.
@@ -301,7 +314,7 @@ pub fn Vm.obj_get(vm: Vm, obj: Value, key: str) -> Value {
     if obj is .Object(id) {
         vm.heap.obj_get(id, key)
     } else {
-        Value.Undefined
+        Value.Null
     }
 }
 
@@ -390,44 +403,7 @@ priv fn Vm.truncate_stack(mut vm: Vm, new_len: u64) {
     }
 }
 
-priv fn Vm.capture_upval(mut vm: Vm, stack_idx: u64) -> u32 fails { EsError } {
-    let target = stack_idx.to_i64()
-    let n = vm.open_upvals.len()
-    loop (i: u64 = 0) {
-        if i >= n { break }
-        let cid = vm.open_upvals[i]
-        if vm.heap.cells[cid.to_u64()].open_stack_idx == target {
-            return cid
-        }
-        continue(i + 1u64)
-    }
-    let val = vm.stack[stack_idx]
-    let cid = vm.heap.alloc_cell(val, target)?
-    vm.open_upvals.push(cid)
-    cid
-}
 
-priv fn Vm.close_upvals(mut vm: Vm, from_stack_idx: u64) {
-    let from_i = from_stack_idx.to_i64()
-    let kept: Vec<u32> = []
-    let n = vm.open_upvals.len()
-    loop (i: u64 = 0) {
-        if i >= n { break }
-        let cid = vm.open_upvals[i]
-        let sidx = vm.heap.cells[cid.to_u64()].open_stack_idx
-        if sidx >= from_i {
-            let su = sidx.to_u64()
-            if su < vm.stack.len() {
-                vm.heap.cells[cid.to_u64()].val = vm.stack[su]
-            }
-            vm.heap.cells[cid.to_u64()].open_stack_idx = -1i64
-        } else {
-            kept.push(cid)
-        }
-        continue(i + 1u64)
-    }
-    vm.open_upvals = move kept
-}
 
 priv fn Vm.read_u8(vm: Vm, proto_id: u32, ip: u64) -> u8 {
     vm.protos[proto_id.to_u64()].chunk.code[ip]
@@ -559,7 +535,7 @@ priv fn Vm.resolve_import(
 // Calls a host function, telling the host which module instance made the call.
 // The arguments stay on the value stack, where the collector sees them, for as
 // long as the host runs.
-priv fn Vm.call_host(mut vm: Vm, hid: u32, arg_start: u64, argc: u64) -> Value needs { std.sys.Clock, Host } fails { EsError } {
+priv fn Vm.call_host(mut vm: Vm, hid: u32, arg_start: u64, argc: u64) -> HostOut needs { std.sys.Clock, Host } fails { EsError } {
     vm.charge_step()?
     let n = vm.frames.len()
     let owner = if n == 0u64 { vm.root } else { vm.protos[vm.frames[n - 1u64].proto_id.to_u64()].module }
@@ -571,10 +547,23 @@ priv fn Vm.call_host(mut vm: Vm, hid: u32, arg_start: u64, argc: u64) -> Value n
     }
     vm.in_host = true
     defer vm.leave_host()
-    let res = Host.call(call, mut vm)?
+    let res = match try Host.call(call, mut vm) {
+        .Ok(v) => v,
+        .Err(e) => {
+            if e is .AppFail { msg } {
+                let fv = match vm.pending_fail {
+                    .Some(v) => { vm.pending_fail = .None; v }
+                    .None => vm.heap.alloc_str(msg.clone())?,
+                }
+                vm.check_deadline()?
+                return HostOut { val: fv, failed: true }
+            }
+            fail e
+        }
+    }
     vm.check_value(res)?
     vm.check_deadline()?
-    res
+    HostOut { val: res, failed: false }
 }
 
 priv fn Vm.leave_host(mut vm: Vm) { vm.in_host = false }
@@ -584,18 +573,17 @@ priv fn Vm.check_idle(vm: Vm) fails { EsError } {
     if vm.in_host { fail vm.rt_err("cannot run a VM from inside its own host call") }
 }
 
-priv fn Vm.throw_value(mut vm: Vm, thrown: Value) -> bool fails { EsError } {
-    if vm.try_handlers.len() == 0u64 {
+priv fn Vm.raise_failure(mut vm: Vm, err_val: Value) -> bool fails { EsError } {
+    if vm.recover_handlers.len() == 0u64 {
         let loc = vm.cur_loc()
-        fail EsError.Thrown { msg: thrown.to_str(vm.heap), line: loc.0, func: move loc.1, trace: vm.capture_trace() }
+        fail EsError.Failed { msg: err_val.to_str(vm.heap), line: loc.0, func: move loc.1, trace: vm.capture_trace() }
     }
-    let h = vm.try_handlers.pop() catch {
+    let h = vm.recover_handlers.pop() catch {
         std.NotFound => {
             let loc = vm.cur_loc()
-            fail EsError.Thrown { msg: thrown.to_str(vm.heap), line: loc.0, func: move loc.1, trace: vm.capture_trace() }
+            fail EsError.Failed { msg: err_val.to_str(vm.heap), line: loc.0, func: move loc.1, trace: vm.capture_trace() }
         }
     }
-    vm.close_upvals(h.stack_len)
     vm.truncate_stack(h.stack_len)
     loop () {
         if vm.frames.len() <= h.frame_depth { break }
@@ -603,8 +591,8 @@ priv fn Vm.throw_value(mut vm: Vm, thrown: Value) -> bool fails { EsError } {
         continue()
     }
     let top = vm.frames.len() - 1u64
-    vm.frames[top].ip = h.catch_ip
-    vm.push(thrown)
+    vm.frames[top].ip = h.recover_ip
+    vm.push(err_val)
     true
 }
 
@@ -617,7 +605,7 @@ priv fn Vm.push_closure_frame(mut vm: Vm, closure_id: u32, argc: u64) fails { Es
     if argc < arity {
         loop (i: u64 = argc) {
             if i >= arity { break }
-            vm.push(Value.Undefined)
+            vm.push(Value.Null)
             continue(i + 1u64)
         }
     } else if argc > arity {
@@ -649,9 +637,13 @@ priv fn Vm.invoke_value(
         .HostFn(hid) => {
             let start = vm.stack.len()
             vm.stack.append_move(move args)
-            let res = vm.call_host(hid, start, argc)?
+            let ho = vm.call_host(hid, start, argc)?
+            if ho.failed {
+                let _ = vm.raise_failure(ho.val)?
+                return ExecOut { val: Value.Null, unwound: true }
+            }
             vm.truncate_stack(start)
-            ExecOut { val: res, unwound: false }
+            ExecOut { val: ho.val, unwound: false }
         }
         _ => fail vm.rt_err("value is not callable"),
     }
@@ -808,15 +800,24 @@ priv fn Vm.call_builtin(
                 }
                 return ExecOut { val: Value.Num(vm.heap.arr_len(aid).to_f64()), unwound: false }
             }
+            if method == "sum" {
+                let n = vm.heap.arr_len(aid)
+                let acc = 0.0
+                for i in 0..n {
+                    let it = vm.heap.arr_get(aid, i)
+                    if it is .Num(x) { acc += x } else { fail vm.rt_err("sum() requires numeric elements") }
+                }
+                return ExecOut { val: Value.Num(acc), unwound: false }
+            }
             if method == "join" {
-                let sep = if argc > 0u64 && !(vm.stack[arg_start + 0] is .Undefined) {
+                let sep = if argc > 0u64 && !(vm.stack[arg_start + 0] is .Null) {
                     vm.stack[arg_start + 0].stringify(vm.heap)?
                 } else { "," }
                 let sv = vm.heap.alloc_str(vm.heap.join(aid, sep)?)?
                 return ExecOut { val: sv, unwound: false }
             }
             if method == "includes" {
-                let target = if argc > 0u64 { vm.stack[arg_start + 0] } else { Value.Undefined }
+                let target = if argc > 0u64 { vm.stack[arg_start + 0] } else { Value.Null }
                 let n = vm.heap.arr_len(aid)
                 let found = loop (i: u64 = 0) {
                     if i >= n { break false }
@@ -839,18 +840,18 @@ priv fn Vm.call_builtin(
                 return ExecOut { val: out_arr, unwound: false }
             }
             if method == "filter" {
-                let cb = if argc > 0u64 { vm.stack[arg_start + 0] } else { Value.Undefined }
+                let cb = if argc > 0u64 { vm.stack[arg_start + 0] } else { Value.Null }
                 let out_arr = vm.heap.alloc_array([])?
                 let out_id = match out_arr { .Array(id) => id, _ => 0u32 }
                 vm.push(out_arr)
                 let held = vm.stack.len()
-                vm.push(Value.Undefined)
+                vm.push(Value.Null)
                 let n = vm.heap.arr_len(aid)
                 loop (i: u64 = 0) {
                     if i >= n { break }
                     let it = vm.heap.arr_get(aid, i)
                     vm.hold(held, it)
-                    let r = vm.invoke_callback(cb, it, Value.Undefined, 1u64)?
+                    let r = vm.invoke_callback(cb, it, Value.Null, 1u64)?
                     if r.unwound { return r }
                     if r.val.is_truthy(vm.heap) { vm.heap.arr_push(out_id, it)? }
                     continue(i + 1u64)
@@ -859,7 +860,7 @@ priv fn Vm.call_builtin(
                 return ExecOut { val: out_arr, unwound: false }
             }
             if method == "map" {
-                let cb = if argc > 0u64 { vm.stack[arg_start + 0] } else { Value.Undefined }
+                let cb = if argc > 0u64 { vm.stack[arg_start + 0] } else { Value.Null }
                 let out_arr = vm.heap.alloc_array([])?
                 let out_id = match out_arr { .Array(id) => id, _ => 0u32 }
                 vm.push(out_arr)
@@ -867,7 +868,7 @@ priv fn Vm.call_builtin(
                 loop (i: u64 = 0) {
                     if i >= n { break }
                     let it = vm.heap.arr_get(aid, i)
-                    let r = vm.invoke_callback(cb, it, Value.Undefined, 1u64)?
+                    let r = vm.invoke_callback(cb, it, Value.Null, 1u64)?
                     if r.unwound { return r }
                     vm.heap.arr_push(out_id, r.val)?
                     continue(i + 1u64)
@@ -876,7 +877,7 @@ priv fn Vm.call_builtin(
                 return ExecOut { val: out_arr, unwound: false }
             }
             if method == "flatMap" {
-                let cb = if argc > 0u64 { vm.stack[arg_start + 0] } else { Value.Undefined }
+                let cb = if argc > 0u64 { vm.stack[arg_start + 0] } else { Value.Null }
                 let out_arr = vm.heap.alloc_array([])?
                 let out_id = match out_arr { .Array(id) => id, _ => 0u32 }
                 vm.push(out_arr)
@@ -884,7 +885,7 @@ priv fn Vm.call_builtin(
                 loop (i: u64 = 0) {
                     if i >= n { break }
                     let it = vm.heap.arr_get(aid, i)
-                    let r = vm.invoke_callback(cb, it, Value.Undefined, 1u64)?
+                    let r = vm.invoke_callback(cb, it, Value.Null, 1u64)?
                     if r.unwound { return r }
                     if r.val is .Array(sub_id) {
                         let sn = vm.heap.arr_len(sub_id)
@@ -903,46 +904,46 @@ priv fn Vm.call_builtin(
                 return ExecOut { val: out_arr, unwound: false }
             }
             if method == "find" {
-                let cb = if argc > 0u64 { vm.stack[arg_start + 0] } else { Value.Undefined }
+                let cb = if argc > 0u64 { vm.stack[arg_start + 0] } else { Value.Null }
                 let n = vm.heap.arr_len(aid)
                 let held = vm.stack.len()
-                vm.push(Value.Undefined)
+                vm.push(Value.Null)
                 return loop (i: u64 = 0) {
-                    if i >= n { break ExecOut { val: Value.Undefined, unwound: false } }
+                    if i >= n { break ExecOut { val: Value.Null, unwound: false } }
                     let it = vm.heap.arr_get(aid, i)
                     vm.hold(held, it)
-                    let r = vm.invoke_callback(cb, it, Value.Undefined, 1u64)?
+                    let r = vm.invoke_callback(cb, it, Value.Null, 1u64)?
                     if r.unwound { return r }
                     if r.val.is_truthy(vm.heap) { break ExecOut { val: it, unwound: false } }
                     continue(i + 1u64)
                 }
             }
             if method == "some" {
-                let cb = if argc > 0u64 { vm.stack[arg_start + 0] } else { Value.Undefined }
+                let cb = if argc > 0u64 { vm.stack[arg_start + 0] } else { Value.Null }
                 let n = vm.heap.arr_len(aid)
                 return loop (i: u64 = 0) {
                     if i >= n { break ExecOut { val: Value.Bool(false), unwound: false } }
                     let it = vm.heap.arr_get(aid, i)
-                    let r = vm.invoke_callback(cb, it, Value.Undefined, 1u64)?
+                    let r = vm.invoke_callback(cb, it, Value.Null, 1u64)?
                     if r.unwound { return r }
                     if r.val.is_truthy(vm.heap) { break ExecOut { val: Value.Bool(true), unwound: false } }
                     continue(i + 1u64)
                 }
             }
             if method == "every" {
-                let cb = if argc > 0u64 { vm.stack[arg_start + 0] } else { Value.Undefined }
+                let cb = if argc > 0u64 { vm.stack[arg_start + 0] } else { Value.Null }
                 let n = vm.heap.arr_len(aid)
                 return loop (i: u64 = 0) {
                     if i >= n { break ExecOut { val: Value.Bool(true), unwound: false } }
                     let it = vm.heap.arr_get(aid, i)
-                    let r = vm.invoke_callback(cb, it, Value.Undefined, 1u64)?
+                    let r = vm.invoke_callback(cb, it, Value.Null, 1u64)?
                     if r.unwound { return r }
                     if !r.val.is_truthy(vm.heap) { break ExecOut { val: Value.Bool(false), unwound: false } }
                     continue(i + 1u64)
                 }
             }
             if method == "reduce" {
-                let cb = if argc > 0u64 { vm.stack[arg_start + 0] } else { Value.Undefined }
+                let cb = if argc > 0u64 { vm.stack[arg_start + 0] } else { Value.Null }
                 let n = vm.heap.arr_len(aid)
                 let start: u64 = 0
                 let acc = if argc > 1u64 {
@@ -967,8 +968,8 @@ priv fn Vm.call_builtin(
                 return ExecOut { val: acc, unwound: false }
             }
             if method == "sort" {
-                let has_cmp = argc > 0u64 && !(vm.stack[arg_start + 0] is .Undefined)
-                let cmp = if has_cmp { vm.stack[arg_start + 0] } else { Value.Undefined }
+                let has_cmp = argc > 0u64 && !(vm.stack[arg_start + 0] is .Null)
+                let cmp = if has_cmp { vm.stack[arg_start + 0] } else { Value.Null }
                 let n = vm.heap.arr_len(aid)
                 // Stable bottom-up merge sort over two scratch arrays that stay on
                 // the stack. The receiver is only written once sorting succeeds.
@@ -1057,7 +1058,7 @@ priv fn Vm.call_builtin(
                 let out_arr = vm.heap.alloc_array([])?
                 let out_id = match out_arr { .Array(id) => id, _ => 0u32 }
                 // Without a separator the whole string is the only part, as in ES.
-                if argc == 0u64 || vm.stack[arg_start] is .Undefined {
+                if argc == 0u64 || vm.stack[arg_start] is .Null {
                     vm.heap.arr_push(out_id, recv)?
                     return ExecOut { val: out_arr, unwound: false }
                 }
@@ -1099,9 +1100,9 @@ priv fn Vm.call_builtin(
         }
         .JsonGlobal => {
             if method == "stringify" {
-                let target = if argc > 0u64 { vm.stack[arg_start + 0] } else { Value.Undefined }
+                let target = if argc > 0u64 { vm.stack[arg_start + 0] } else { Value.Null }
                 if target.json_omitted() {
-                    return ExecOut { val: Value.Undefined, unwound: false }
+                    return ExecOut { val: Value.Null, unwound: false }
                 }
                 let js = json_stringify_depth(target, vm.heap, 0u64)?
                 return ExecOut { val: vm.heap.alloc_str(move js)?, unwound: false }
@@ -1113,7 +1114,7 @@ priv fn Vm.call_builtin(
             fail vm.rt_err("unknown JSON method '$method'")
         }
         .ObjectGlobal => {
-            let target = if argc > 0u64 { vm.stack[arg_start + 0] } else { Value.Undefined }
+            let target = if argc > 0u64 { vm.stack[arg_start + 0] } else { Value.Null }
             if !(target is .Object(_)) {
                 fail vm.rt_err("Object.$method requires an object")
             }
@@ -1225,7 +1226,7 @@ priv fn Vm.exec_loop(
 ) -> ExecOut needs { std.sys.Clock, Host } fails { EsError } {
     loop () {
         if vm.frames.len() <= target_depth {
-            return ExecOut { val: Value.Undefined, unwound: true }
+            return ExecOut { val: Value.Null, unwound: true }
         }
         vm.steps += 1u64
         if vm.steps > vm.limits.max_steps {
@@ -1249,26 +1250,23 @@ priv fn Vm.exec_loop(
             vm.push(v)
             continue()
         }
-        if op == OP_UNDEFINED { vm.push(Value.Undefined); continue() }
         if op == OP_NULL { vm.push(Value.Null); continue() }
         if op == OP_TRUE { vm.push(Value.Bool(true)); continue() }
         if op == OP_FALSE { vm.push(Value.Bool(false)); continue() }
         if op == OP_POP { let _ = vm.pop()?; continue() }
-        if op == OP_EMPTY { vm.push(Value.Empty); continue() }
-        if op == OP_INIT_LOCAL {
-            let slot = vm.read_u16(proto_id, ip + 1u64).to_u64()
-            vm.frames[fi].ip = ip + 3u64
-            let idx = vm.frames[fi].base + slot
-            let val = vm.peek(0u64)?
-            vm.stack.set(idx, val) catch { std.NotFound => () }
-            continue()
-        }
         if op == OP_DUP { let v = vm.peek(0u64)?; vm.push(v); continue() }
         if op == OP_DUP2 {
             let a = vm.peek(1u64)?
             let b = vm.peek(0u64)?
             vm.push(a)
             vm.push(b)
+            continue()
+        }
+        if op == OP_SWAP {
+            let b = vm.pop()?
+            let a = vm.pop()?
+            vm.push(b)
+            vm.push(a)
             continue()
         }
 
@@ -1287,79 +1285,11 @@ priv fn Vm.exec_loop(
             vm.stack.set(idx, val) catch { std.NotFound => () }
             continue()
         }
-        if op == OP_GET_UPVAL {
+        if op == OP_GET_CAPTURE {
             let slot = vm.read_u16(proto_id, ip + 1u64).to_u64()
             vm.frames[fi].ip = ip + 3u64
             let cl_id = vm.frames[fi].closure_id
-            let cell_id = vm.heap.closures[cl_id.to_u64()].upvalues[slot]
-            let sidx = vm.heap.cells[cell_id.to_u64()].open_stack_idx
-            let val = if sidx >= 0i64 { vm.stack[sidx.to_u64()] } else { vm.heap.cells[cell_id.to_u64()].val }
-            vm.push(val)
-            continue()
-        }
-        if op == OP_SET_UPVAL {
-            let slot = vm.read_u16(proto_id, ip + 1u64).to_u64()
-            vm.frames[fi].ip = ip + 3u64
-            let cl_id = vm.frames[fi].closure_id
-            let cell_id = vm.heap.closures[cl_id.to_u64()].upvalues[slot]
-            let val = vm.peek(0u64)?
-            let sidx = vm.heap.cells[cell_id.to_u64()].open_stack_idx
-            if sidx >= 0i64 {
-                vm.stack.set(sidx.to_u64(), val) catch { std.NotFound => () }
-            } else {
-                vm.heap.cells[cell_id.to_u64()].val = val
-            }
-            continue()
-        }
-        if op == OP_CLOSE_UPVAL {
-            let top_idx = vm.stack.len() - 1u64
-            vm.close_upvals(top_idx)
-            let _ = vm.pop()?
-            continue()
-        }
-        // Dead-zone checks, kept apart so ordinary reads and writes stay unchanged.
-        if op == OP_GET_LOCAL_TDZ {
-            let slot = vm.read_u16(proto_id, ip + 1u64).to_u64()
-            vm.frames[fi].ip = ip + 3u64
-            let v = vm.stack[vm.frames[fi].base + slot]
-            if v is .Empty { fail vm.rt_err("cannot access a lexical binding before initialization") }
-            vm.push(v)
-            continue()
-        }
-        if op == OP_SET_LOCAL_TDZ {
-            let slot = vm.read_u16(proto_id, ip + 1u64).to_u64()
-            vm.frames[fi].ip = ip + 3u64
-            let idx = vm.frames[fi].base + slot
-            if vm.stack[idx] is .Empty { fail vm.rt_err("cannot access a lexical binding before initialization") }
-            let val = vm.peek(0u64)?
-            vm.stack.set(idx, val) catch { std.NotFound => () }
-            continue()
-        }
-        if op == OP_GET_UPVAL_TDZ {
-            let slot = vm.read_u16(proto_id, ip + 1u64).to_u64()
-            vm.frames[fi].ip = ip + 3u64
-            let cl_id = vm.frames[fi].closure_id
-            let cell_id = vm.heap.closures[cl_id.to_u64()].upvalues[slot]
-            let sidx = vm.heap.cells[cell_id.to_u64()].open_stack_idx
-            let val = if sidx >= 0i64 { vm.stack[sidx.to_u64()] } else { vm.heap.cells[cell_id.to_u64()].val }
-            if val is .Empty { fail vm.rt_err("cannot access a lexical binding before initialization") }
-            vm.push(val)
-            continue()
-        }
-        if op == OP_SET_UPVAL_TDZ {
-            let slot = vm.read_u16(proto_id, ip + 1u64).to_u64()
-            vm.frames[fi].ip = ip + 3u64
-            let cl_id = vm.frames[fi].closure_id
-            let cell_id = vm.heap.closures[cl_id.to_u64()].upvalues[slot]
-            let sidx = vm.heap.cells[cell_id.to_u64()].open_stack_idx
-            let cur = if sidx >= 0i64 { vm.stack[sidx.to_u64()] } else { vm.heap.cells[cell_id.to_u64()].val }
-            if cur is .Empty { fail vm.rt_err("cannot access a lexical binding before initialization") }
-            let val = vm.peek(0u64)?
-            if sidx >= 0i64 {
-                vm.stack.set(sidx.to_u64(), val) catch { std.NotFound => () }
-            } else {
-                vm.heap.cells[cell_id.to_u64()].val = val
-            }
+            vm.push(vm.heap.closures[cl_id.to_u64()].captures[slot])
             continue()
         }
 
@@ -1380,12 +1310,12 @@ priv fn Vm.exec_loop(
             let a = vm.pop()?
             if a is .Num(x) && b is .Num(y) {
                 vm.push(Value.Num(x + y))
-            } else if a is .Str(_) || b is .Str(_) {
+            } else if a is .Str(_) && b is .Str(_) {
                 vm.push(a)
                 vm.push(b)
                 vm.concat_top()?
             } else {
-                fail vm.rt_err("invalid operands to '+'")
+                fail vm.rt_err("'+' requires two numbers or two strings")
             }
             continue()
         }
@@ -1424,12 +1354,7 @@ priv fn Vm.exec_loop(
             vm.push(Value.Bool(!a.is_truthy(vm.heap)))
             continue()
         }
-        if op == OP_TYPEOF {
-            let a = vm.pop()?
-            let sv = vm.heap.alloc_str(a.type_of())?
-            vm.push(sv)
-            continue()
-        }
+
         if op == OP_EQ {
             let b = vm.pop()?
             let a = vm.pop()?
@@ -1488,28 +1413,16 @@ priv fn Vm.exec_loop(
             vm.frames[fi].ip = if v.is_truthy(vm.heap) { ip + 3u64 + off } else { ip + 3u64 }
             continue()
         }
-        if op == OP_JUMP_IF_NULLISH {
+        if op == OP_JUMP_IF_NULL {
             let off = vm.read_u16(proto_id, ip + 1u64).to_u64()
             let v = vm.peek(0u64)?
-            if v.is_nullish() {
-                let top = vm.stack.len() - 1u64
-                vm.stack.set(top, Value.Undefined) catch { std.NotFound => () }
-                vm.frames[fi].ip = ip + 3u64 + off
-            } else {
-                vm.frames[fi].ip = ip + 3u64
-            }
+            vm.frames[fi].ip = if v is .Null { ip + 3u64 + off } else { ip + 3u64 }
             continue()
         }
-        if op == OP_JUMP_IF_NOT_NULLISH {
+        if op == OP_JUMP_IF_NOT_NULL {
             let off = vm.read_u16(proto_id, ip + 1u64).to_u64()
             let v = vm.peek(0u64)?
-            vm.frames[fi].ip = if !v.is_nullish() { ip + 3u64 + off } else { ip + 3u64 }
-            continue()
-        }
-        if op == OP_JUMP_IF_NOT_UNDEF {
-            let off = vm.read_u16(proto_id, ip + 1u64).to_u64()
-            let v = vm.peek(0u64)?
-            vm.frames[fi].ip = if !(v is .Undefined) { ip + 3u64 + off } else { ip + 3u64 }
+            vm.frames[fi].ip = if !(v is .Null) { ip + 3u64 + off } else { ip + 3u64 }
             continue()
         }
 
@@ -1596,7 +1509,7 @@ priv fn Vm.exec_loop(
                     vm.heap.obj_set(did, move k, v)?
                     continue(i + 1u64)
                 }
-            } else if src.is_nullish() {
+            } else if src is .Null {
                 ()
             } else {
                 fail vm.rt_err("spread in object literal requires an object")
@@ -1612,18 +1525,17 @@ priv fn Vm.exec_loop(
                 .Object(oid) => vm.heap.obj_get(oid, prop),
                 .Array(aid) => {
                     if prop == "length" { Value.Num(vm.heap.arr_len(aid).to_f64()) }
-                    else { Value.Undefined }
+                    else { Value.Null }
                 }
                 .Str(sid) => {
                     if prop == "length" {
                         vm.charge_work(vm.heap.str_len(sid))?
                         Value.Num(if vm.heap.strings.get_view(sid.to_u64()) is .Some(s) { s.char_count().to_f64() } else { 0.0 })
                     }
-                    else { Value.Undefined }
+                    else { Value.Null }
                 }
                 .Null => fail vm.rt_err("cannot read property '$prop' of null"),
-                .Undefined => fail vm.rt_err("cannot read property '$prop' of undefined"),
-                _ => Value.Undefined,
+                _ => Value.Null,
             }
             vm.push(res)
             continue()
@@ -1648,7 +1560,7 @@ priv fn Vm.exec_loop(
             let res = match target {
                 .Array(aid) => {
                     if to_array_index(idx_v, vm.heap) is .Some(u) { vm.heap.arr_get(aid, u) }
-                    else { Value.Undefined }
+                    else { Value.Null }
                 }
                 .Object(oid) => vm.heap.obj_get(oid, idx_v.stringify(vm.heap)?),
                 .Str(sid) => {
@@ -1658,8 +1570,8 @@ priv fn Vm.exec_loop(
                             let off = if u < s.len() { char_offset(s, u) } else { s.len() }
                             if off < s.len() { s[off..next_char(s, off)].clone() } else { "" }
                         } else { "" }
-                        if ch.len() > 0u64 { vm.heap.alloc_str(move ch)? } else { Value.Undefined }
-                    } else { Value.Undefined }
+                        if ch.len() > 0u64 { vm.heap.alloc_str(move ch)? } else { Value.Null }
+                    } else { Value.Null }
                 }
                 _ => fail vm.rt_err("cannot index non-collection"),
             }
@@ -1700,21 +1612,21 @@ priv fn Vm.exec_loop(
             let local_pid = vm.read_u16(proto_id, ip + 1u64).to_u32()
             vm.frames[fi].ip = ip + 3u64
             let child_pid = vm.protos[proto_id.to_u64()].proto_base + local_pid
-            let up_count = vm.protos[child_pid.to_u64()].upvalues.len()
-            let upvals: Vec<u32> = []
+            let cap_count = vm.protos[child_pid.to_u64()].captures.len()
+            let caps: Vec<Value> = []
             let parent_cl = vm.frames[fi].closure_id
             let parent_base = vm.frames[fi].base
             loop (i: u64 = 0) {
-                if i >= up_count { break }
-                let desc = vm.protos[child_pid.to_u64()].upvalues[i]
+                if i >= cap_count { break }
+                let desc = vm.protos[child_pid.to_u64()].captures[i]
                 if desc.is_local {
-                    upvals.push(vm.capture_upval(parent_base + desc.index.to_u64())?)
+                    caps.push(vm.stack[parent_base + desc.index.to_u64()])
                 } else {
-                    upvals.push(vm.heap.closures[parent_cl.to_u64()].upvalues[desc.index.to_u64()])
+                    caps.push(vm.heap.closures[parent_cl.to_u64()].captures[desc.index.to_u64()])
                 }
                 continue(i + 1u64)
             }
-            vm.push(vm.heap.alloc_closure(child_pid, move upvals)?)
+            vm.push(vm.heap.alloc_closure(child_pid, move caps)?)
             continue()
         }
         if op == OP_CALL {
@@ -1725,9 +1637,16 @@ priv fn Vm.exec_loop(
                 .Closure(cid) => { vm.push_closure_frame(cid, argc)? }
                 .HostFn(hid) => {
                     let start = vm.stack.len() - argc
-                    let res = vm.call_host(hid, start, argc)?
+                    let ho = vm.call_host(hid, start, argc)?
+                    if ho.failed {
+                        let _ = vm.raise_failure(ho.val)?
+                        if vm.frames.len() <= target_depth {
+                            return ExecOut { val: Value.Null, unwound: true }
+                        }
+                        continue()
+                    }
                     vm.truncate_stack(start - 1u64)
-                    vm.push(res)
+                    vm.push(ho.val)
                 }
                 _ => fail vm.rt_err("attempted to call a non-function value"),
             }
@@ -1740,7 +1659,7 @@ priv fn Vm.exec_loop(
             if recv is .Object(oid) {
                 let method = vm.read_const_str(proto_id, cid)
                 let fn_val = vm.heap.obj_get(oid, method)
-                let resolved = if fn_val is .Closure(_) || fn_val is .HostFn(_) { fn_val } else { Value.Undefined }
+                let resolved = if fn_val is .Closure(_) || fn_val is .HostFn(_) { fn_val } else { Value.Null }
                 vm.hold(vm.stack.len() - 1u64, resolved)
             }
             continue()
@@ -1758,9 +1677,16 @@ priv fn Vm.exec_loop(
                 continue()
             }
             if recv is .HostFn(hid) {
-                let res = vm.call_host(hid, start, argc)?
+                let ho = vm.call_host(hid, start, argc)?
+                if ho.failed {
+                    let _ = vm.raise_failure(ho.val)?
+                    if vm.frames.len() <= target_depth {
+                        return ExecOut { val: Value.Null, unwound: true }
+                    }
+                    continue()
+                }
                 vm.truncate_stack(start - 1u64)
-                vm.push(res)
+                vm.push(ho.val)
                 continue()
             }
             // Arguments stay on the value stack while the method runs (callbacks push above
@@ -1789,11 +1715,10 @@ priv fn Vm.exec_loop(
             let frame = vm.frames.pop() catch {
                 std.NotFound => fail vm.rt_err("frame stack underflow")
             }
-            vm.close_upvals(frame.base)
             vm.truncate_stack(frame.base)
-            // Drop try handlers left behind by an early return.
-            while vm.try_handlers.len() > 0u64 && vm.try_handlers[vm.try_handlers.len() - 1u64].frame_depth > vm.frames.len() {
-                let _ = vm.try_handlers.pop() ?? TryHandler { frame_depth: 0, stack_len: 0, catch_ip: 0 }
+            // Drop recovery handlers left behind by an early return.
+            while vm.recover_handlers.len() > 0u64 && vm.recover_handlers[vm.recover_handlers.len() - 1u64].frame_depth > vm.frames.len() {
+                let _ = vm.recover_handlers.pop() ?? RecoverHandler { frame_depth: 0, stack_len: 0, recover_ip: 0 }
             }
             if vm.frames.len() <= target_depth {
                 return ExecOut { val: res, unwound: false }
@@ -1802,26 +1727,26 @@ priv fn Vm.exec_loop(
             continue()
         }
 
-        // Try / catch / throw
-        if op == OP_PUSH_TRY {
+        // Failure & recovery
+        if op == OP_PUSH_RECOVER {
             let off = vm.read_u16(proto_id, ip + 1u64).to_u64()
             vm.frames[fi].ip = ip + 3u64
-            vm.try_handlers.push(TryHandler {
+            vm.recover_handlers.push(RecoverHandler {
                 frame_depth: vm.frames.len(),
                 stack_len: vm.stack.len(),
-                catch_ip: ip + 3u64 + off,
+                recover_ip: ip + 3u64 + off,
             })
             continue()
         }
-        if op == OP_POP_TRY {
-            let _ = vm.try_handlers.pop() catch { std.NotFound => TryHandler { frame_depth: 0, stack_len: 0, catch_ip: 0 } }
+        if op == OP_POP_RECOVER {
+            let _ = vm.recover_handlers.pop() catch { std.NotFound => RecoverHandler { frame_depth: 0, stack_len: 0, recover_ip: 0 } }
             continue()
         }
-        if op == OP_THROW {
-            let thrown = vm.pop()?
-            let _ = vm.throw_value(thrown)?
+        if op == OP_FAIL {
+            let err_val = vm.pop()?
+            let _ = vm.raise_failure(err_val)?
             if vm.frames.len() <= target_depth {
-                return ExecOut { val: Value.Undefined, unwound: true }
+                return ExecOut { val: Value.Null, unwound: true }
             }
             continue()
         }
@@ -1867,10 +1792,10 @@ priv fn Vm.abandon(mut vm: Vm) {
             vm.instances[i].failed = true
         }
     }
-    vm.close_upvals(0u64)
     vm.stack.clear()
     vm.frames.clear()
-    vm.try_handlers.clear()
+    vm.recover_handlers.clear()
+    vm.pending_fail = .None
     vm.gc()
 }
 

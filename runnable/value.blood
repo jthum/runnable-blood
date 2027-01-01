@@ -28,7 +28,10 @@ pub enum EsError {
     SymbolNotMounted { module: str, symbol: str },
     CircularImport { module: str },
     ImportDenied { module: str, reason: str },
-    Thrown { msg: str, line: u32, func: str, trace: Vec<StackFrame> },
+    // Recoverable application failure raised by a host call (caught by `else` recovery).
+    AppFail { msg: str },
+    // Uncaught application failure leaving the VM.
+    Failed { msg: str, line: u32, func: str, trace: Vec<StackFrame> },
 }
 
 priv fn format_trace(trace: Vec<StackFrame>) -> str {
@@ -54,13 +57,13 @@ pub fn EsError.message(e: EsError) -> str {
         .SymbolNotMounted { module, symbol } => "ModuleError: '$symbol' is not exported by '$module'",
         .CircularImport { module } => "ModuleError: circular import of '$module'",
         .ImportDenied { module, reason } => "ModuleError: import of '$module' denied: $reason",
-        .Thrown { msg, line, func, trace } => "Uncaught exception at $func (line $line): $msg${format_trace(trace)}",
+        .AppFail { msg } => "ApplicationFailure: $msg",
+        .Failed { msg, line, func, trace } => "Failure at $func (line $line): $msg${format_trace(trace)}",
     }
 }
 
 @derive(Copy)
 pub enum Value {
-    Undefined,
     Null,
     Bool(bool),
     Num(f64),
@@ -73,8 +76,6 @@ pub enum Value {
     ObjectGlobal,
     ArrayGlobal,
     MathGlobal,
-    // A lexical binding declared but not yet initialized (its dead zone).
-    Empty,
 }
 
 pub struct ArrayObj {
@@ -133,13 +134,7 @@ priv fn ObjectObj.reindex(mut o: ObjectObj) {
 
 pub struct ClosureObj {
     pub proto_id: u32,
-    pub upvalues: Vec<u32>,
-}
-
-@derive(Copy)
-pub struct CellObj {
-    pub val: Value,
-    pub open_stack_idx: i64,
+    pub captures: Vec<Value>,
 }
 
 pub struct Heap {
@@ -147,12 +142,10 @@ pub struct Heap {
     pub arrays: Vec<ArrayObj>,
     pub objects: Vec<ObjectObj>,
     pub closures: Vec<ClosureObj>,
-    pub cells: Vec<CellObj>,
     pub free_strings: Vec<u32>,
     pub free_arrays: Vec<u32>,
     pub free_objects: Vec<u32>,
     pub free_closures: Vec<u32>,
-    pub free_cells: Vec<u32>,
     pub mem_bytes: u64,
     pub max_memory_bytes: u64,
     pub gc_cycles: u64,
@@ -164,12 +157,10 @@ pub fn Heap.new(max_memory_bytes: u64) -> Heap {
         arrays: [],
         objects: [],
         closures: [],
-        cells: [],
         free_strings: [],
         free_arrays: [],
         free_objects: [],
         free_closures: [],
-        free_cells: [],
         mem_bytes: 0,
         max_memory_bytes: max_memory_bytes,
         gc_cycles: 0,
@@ -222,29 +213,17 @@ pub fn Heap.alloc_object(mut h: Heap) -> Value fails { EsError } {
     Value.Object(id)
 }
 
-pub fn Heap.alloc_closure(mut h: Heap, proto_id: u32, move upvalues: Vec<u32>) -> Value fails { EsError } {
-    let cost = 32u64 + upvalues.len() * 4u64
+pub fn Heap.alloc_closure(mut h: Heap, proto_id: u32, move captures: Vec<Value>) -> Value fails { EsError } {
+    let cost = 32u64 + captures.len() * 16u64
     h.charge(cost)?
     if h.free_closures.len() > 0u64 {
         let id = h.free_closures.pop() catch { std.NotFound => 0u32 }
-        h.closures.set(id.to_u64(), ClosureObj { proto_id: proto_id, upvalues: move upvalues }) catch { std.NotFound => () }
+        h.closures.set(id.to_u64(), ClosureObj { proto_id: proto_id, captures: move captures }) catch { std.NotFound => () }
         return Value.Closure(id)
     }
     let id = h.closures.len().to_u32()
-    h.closures.push(ClosureObj { proto_id: proto_id, upvalues: move upvalues })
+    h.closures.push(ClosureObj { proto_id: proto_id, captures: move captures })
     Value.Closure(id)
-}
-
-pub fn Heap.alloc_cell(mut h: Heap, val: Value, open_stack_idx: i64) -> u32 fails { EsError } {
-    h.charge(24u64)?
-    if h.free_cells.len() > 0u64 {
-        let id = h.free_cells.pop() catch { std.NotFound => 0u32 }
-        h.cells.set(id.to_u64(), CellObj { val: val, open_stack_idx: open_stack_idx }) catch { std.NotFound => () }
-        return id
-    }
-    let id = h.cells.len().to_u32()
-    h.cells.push(CellObj { val: val, open_stack_idx: open_stack_idx })
-    id
 }
 
 pub fn Heap.get_str(h: Heap, id: u32) -> str {
@@ -257,9 +236,9 @@ pub fn Heap.arr_len(h: Heap, id: u32) -> u64 {
 
 pub fn Heap.arr_get(h: Heap, id: u32, idx: u64) -> Value {
     if h.arrays.get_view(id.to_u64()) is .Some(a) {
-        a.items.get_cloned(idx) ?? Value.Undefined
+        a.items.get_cloned(idx) ?? Value.Null
     } else {
-        Value.Undefined
+        Value.Null
     }
 }
 
@@ -284,7 +263,7 @@ pub fn Heap.arr_set(mut h: Heap, id: u32, idx: u64, val: Value) fails { EsError 
             h.charge((idx - cur_len + 1u64) * 16u64)?
             loop (i: u64 = cur_len) {
                 if i >= idx { break }
-                h.arrays[aid].items.push(Value.Undefined)
+                h.arrays[aid].items.push(Value.Null)
                 continue(i + 1u64)
             }
             h.arrays[aid].items.push(val)
@@ -295,9 +274,9 @@ pub fn Heap.arr_set(mut h: Heap, id: u32, idx: u64, val: Value) fails { EsError 
 pub fn Heap.obj_get(h: Heap, id: u32, key: str) -> Value {
     if h.objects.get_view(id.to_u64()) is .Some(o) {
         let i = o.find(key)
-        if i < o.vals.len() { o.vals[i] } else { Value.Undefined }
+        if i < o.vals.len() { o.vals[i] } else { Value.Null }
     } else {
-        Value.Undefined
+        Value.Null
     }
 }
 
@@ -318,23 +297,13 @@ pub fn Heap.obj_set(mut h: Heap, id: u32, move key: str, val: Value) fails { EsE
     }
 }
 
-pub fn Heap.mark_sweep(mut h: Heap, move roots: Vec<Value>, open_cells: Vec<u32>) {
+pub fn Heap.mark_sweep(mut h: Heap, move roots: Vec<Value>) {
     let m_str: Vec<bool> = Vec.filled<bool>(h.strings.len(), false)
     let m_arr: Vec<bool> = Vec.filled<bool>(h.arrays.len(), false)
     let m_obj: Vec<bool> = Vec.filled<bool>(h.objects.len(), false)
     let m_cl: Vec<bool> = Vec.filled<bool>(h.closures.len(), false)
-    let m_cell: Vec<bool> = Vec.filled<bool>(h.cells.len(), false)
 
     let work: Vec<Value> = move roots
-    let ocn = open_cells.len()
-    loop (i: u64 = 0) {
-        if i >= ocn { break }
-        let cid = open_cells[i].to_u64()
-        if cid < m_cell.len() && !m_cell[cid] {
-            m_cell.set(cid, true) catch { std.NotFound => () }
-        }
-        continue(i + 1u64)
-    }
 
     // Iterative mark
     loop () {
@@ -372,16 +341,10 @@ pub fn Heap.mark_sweep(mut h: Heap, move roots: Vec<Value>, open_cells: Vec<u32>
                 let u = id.to_u64()
                 if u < m_cl.len() && !m_cl[u] {
                     m_cl.set(u, true) catch { std.NotFound => () }
-                    let n = h.closures[u].upvalues.len()
+                    let n = h.closures[u].captures.len()
                     loop (i: u64 = 0) {
                         if i >= n { break }
-                        let cid = h.closures[u].upvalues[i].to_u64()
-                        if cid < m_cell.len() && !m_cell[cid] {
-                            m_cell.set(cid, true) catch { std.NotFound => () }
-                            if h.cells[cid].open_stack_idx < 0i64 {
-                                work.push(h.cells[cid].val)
-                            }
-                        }
+                        work.push(h.closures[u].captures[i])
                         continue(i + 1u64)
                     }
                 }
@@ -443,22 +406,10 @@ pub fn Heap.mark_sweep(mut h: Heap, move roots: Vec<Value>, open_cells: Vec<u32>
     loop (i: u64 = 0) {
         if i >= m_cl.len() { break }
         if m_cl[i] {
-            live_bytes += 32u64 + h.closures[i].upvalues.len() * 4u64
+            live_bytes += 32u64 + h.closures[i].captures.len() * 16u64
         } else {
-            h.closures[i].upvalues.clear()
+            h.closures[i].captures.clear()
             h.free_closures.push(i.to_u32())
-        }
-        continue(i + 1u64)
-    }
-
-    h.free_cells.clear()
-    loop (i: u64 = 0) {
-        if i >= m_cell.len() { break }
-        if m_cell[i] {
-            live_bytes += 24u64
-        } else {
-            h.cells.set(i, CellObj { val: Value.Undefined, open_stack_idx: -1i64 }) catch { std.NotFound => () }
-            h.free_cells.push(i.to_u32())
         }
         continue(i + 1u64)
     }
@@ -467,55 +418,35 @@ pub fn Heap.mark_sweep(mut h: Heap, move roots: Vec<Value>, open_cells: Vec<u32>
     h.gc_cycles += 1u64
 }
 
-// Values that JSON cannot represent: undefined and functions.
+// Values that JSON cannot represent: functions and globals.
 pub fn Value.json_omitted(v: Value) -> bool {
     match v {
-        .Undefined | .Closure(_) | .HostFn(_) | .ObjectGlobal | .ArrayGlobal => true,
+        .Closure(_) | .HostFn(_) | .ObjectGlobal | .ArrayGlobal | .JsonGlobal | .MathGlobal => true,
         _ => false,
-    }
-}
-
-pub fn Value.is_nullish(v: Value) -> bool {
-    match v {
-        .Undefined => true,
-        .Null => true,
-        _ => false,
-    }
-}
-
-pub fn Value.type_of(v: Value) -> str {
-    match v {
-        .Undefined => "undefined",
-        .Null => "object",
-        .Bool(_) => "boolean",
-        .Num(_) => "number",
-        .Str(_) => "string",
-        .Array(_) => "object",
-        .Object(_) => "object",
-        .Closure(_) => "function",
-        .HostFn(_) => "function",
-        _ => "object",
     }
 }
 
 pub fn Value.is_truthy(v: Value, h: Heap) -> bool {
     match v {
-        .Undefined => false,
         .Null => false,
         .Bool(b) => b,
         .Num(n) => n != 0.0 && !std.f64.is_nan(n),
-        .Str(id) => h.get_str(id).len() > 0u64,
+        .Str(id) => if h.strings.get_view(id.to_u64()) is .Some(s) { s.len() > 0u64 } else { false },
         _ => true,
     }
 }
 
 pub fn Value.strict_eq(a: Value, b: Value, h: Heap) -> bool {
     match a {
-        .Undefined => b is .Undefined,
         .Null => b is .Null,
         .Bool(x) => if b is .Bool(y) { x == y } else { false },
         .Num(x) => if b is .Num(y) { x == y } else { false },
-        .Str(x) => if b is .Str(y) { h.get_str(x) == h.get_str(y) } else { false },
+        .Str(x) => if b is .Str(y) {
+            if x == y { true }
+            else if h.strings.get_view(x.to_u64()) is .Some(sx) {
+                if h.strings.get_view(y.to_u64()) is .Some(sy) { sx == sy } else { false }
+            } else { false }
+        } else { false },
         .Array(x) => if b is .Array(y) { x == y } else { false },
         .Object(x) => if b is .Object(y) { x == y } else { false },
         .Closure(x) => if b is .Closure(y) { x == y } else { false },
@@ -524,7 +455,6 @@ pub fn Value.strict_eq(a: Value, b: Value, h: Heap) -> bool {
         .ObjectGlobal => b is .ObjectGlobal,
         .ArrayGlobal => b is .ArrayGlobal,
         .MathGlobal => b is .MathGlobal,
-        .Empty => b is .Empty,
     }
 }
 
@@ -622,7 +552,7 @@ priv fn TextBuf.join(mut buf: TextBuf, h: Heap, id: u32, sep: str) fails { EsErr
                 buf.join(h, sub, ",")?
                 let _ = buf.path.pop() ?? 0u32
             }
-        } else if !item.is_nullish() {
+        } else if !(item is .Null) {
             let s = item.scalar_str(h)
             buf.check(h, s.len())?
             buf.out.push(s)
@@ -664,7 +594,6 @@ pub fn concat_text(a: Value, b: Value, h: Heap) -> str fails { EsError } {
 
 priv fn Value.scalar_str(v: Value, h: Heap) -> str {
     match v {
-        .Undefined => "undefined",
         .Null => "null",
         .Bool(b) => if b { "true" } else { "false" },
         .Num(n) => format_num(n),
@@ -677,7 +606,6 @@ priv fn Value.scalar_str(v: Value, h: Heap) -> str {
         .ObjectGlobal => "[Function: Object]",
         .ArrayGlobal => "[Function: Array]",
         .MathGlobal => "[object Math]",
-        .Empty => "undefined",
     }
 }
 

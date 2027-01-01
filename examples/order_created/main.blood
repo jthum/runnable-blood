@@ -1,21 +1,21 @@
 namespace order_created
 
 priv fn order_hook_script() -> str {
-    "import { on } from \"hooks\"\n"
-        .concat("import { send } from \"mail\"\n\n")
-        .concat("on(\"order.created\", (order) => {\n")
-        .concat("  const tier = order.customer?.tier ?? \"standard\"\n")
-        .concat("  const digital = order.items\n")
-        .concat("    .filter(i => i.kind === \"digital\")\n")
-        .concat("    .map(i => i.name)\n\n")
-        .concat("  if (digital.length > 0 && tier === \"vip\") {\n")
+    "import { on } from \"hooks\";\n"
+        .concat("import { send } from \"mail\";\n\n")
+        .concat("on(\"order.created\", fn(order) {\n")
+        .concat("  let tier = order.customer?.tier ?? \"standard\";\n")
+        .concat("  let digital = order.items\n")
+        .concat("    .filter(this.kind == \"digital\")\n")
+        .concat("    .map(this.name);\n\n")
+        .concat("  if (digital.length > 0 && tier == \"vip\") {\n")
         .concat("    send({\n")
         .concat("      to: order.customer.email,\n")
-        .concat("      subject: `Your $${digital.length} downloads are ready`,\n")
-        .concat("      body: `Items: $${digital.join(\", \")}`,\n")
-        .concat("    })\n")
+        .concat("      subject: \"Your $${digital.length} downloads are ready\",\n")
+        .concat("      body: \"Items: $${digital.join(\", \")}\",\n")
+        .concat("    });\n")
         .concat("  }\n")
-        .concat("})\n")
+        .concat("});\n")
 }
 
 priv fn build_order(mut vm: runnable.Vm, email: str, tier: Option<str>, items_spec: Vec<(str, str)>) -> runnable.Value fails { runnable.EsError } {
@@ -66,7 +66,7 @@ priv fn Shop.call(mut shop: Shop, call: runnable.HostCall, mut vm: runnable.Vm) 
 priv layer Shop.Host(shop: Shared<Mutex<Shop>>): runnable.Host {
     fn call(call: runnable.HostCall, mut vm: runnable.Vm) -> runnable.Value fails { runnable.EsError } {
         shop.with_mutex() { s => s.call(call, mut vm)? }
-        runnable.Value.Undefined
+        runnable.Value.Null
     }
 }
 
