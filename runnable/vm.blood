@@ -1172,6 +1172,7 @@ priv fn Vm.exec_loop(
             if gname == "JSON" { vm.push(Value.JsonGlobal) }
             else if gname == "Object" { vm.push(Value.ObjectGlobal) }
             else if gname == "Math" { vm.push(Value.MathGlobal) }
+            else if gname == "type" { vm.push(Value.TypeFn) }
             else { fail vm.rt_err("unknown global '$gname'") }
             continue()
         }
@@ -1506,6 +1507,13 @@ priv fn Vm.exec_loop(
             let callee = vm.peek(argc)?
             match callee {
                 .Closure(cid) => { vm.push_closure_frame(cid, argc)? }
+                .TypeFn => {
+                    let start = vm.stack.len() - argc
+                    let arg = if argc > 0u64 { vm.stack[start] } else { Value.Null }
+                    let s = vm.heap.alloc_str(arg.type_name())?
+                    vm.truncate_stack(start - 1u64)
+                    vm.push(s)
+                }
                 .HostFn(hid) => {
                     let start = vm.stack.len() - argc
                     let ho = vm.call_host(hid, start, argc)?

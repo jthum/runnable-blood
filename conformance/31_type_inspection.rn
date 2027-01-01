@@ -1,0 +1,4 @@
+// expect: null,bool,number,string,array,object,function,function,object
+fn f() => 1;
+let t = type;
+[type(null), type(true), type(42), type("hi"), type([1]), type({ a: 1 }), type(f), t(type), type(Math)].join(",");

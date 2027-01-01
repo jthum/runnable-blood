@@ -71,6 +71,7 @@ pub enum Value {
     JsonGlobal,
     ObjectGlobal,
     MathGlobal,
+    TypeFn,
 }
 
 pub struct ArrayObj {
@@ -414,9 +415,21 @@ pub fn Heap.mark_sweep(mut h: Heap, move roots: Vec<Value>) {
 }
 
 // Values that JSON cannot represent: functions and globals.
+pub fn Value.type_name(v: Value) -> str {
+    match v {
+        .Null => "null",
+        .Bool(_) => "bool",
+        .Num(_) => "number",
+        .Str(_) => "string",
+        .Array(_) => "array",
+        .Object(_) | .ObjectGlobal | .JsonGlobal | .MathGlobal => "object",
+        .Closure(_) | .HostFn(_) | .TypeFn => "function",
+    }
+}
+
 pub fn Value.json_omitted(v: Value) -> bool {
     match v {
-        .Closure(_) | .HostFn(_) | .ObjectGlobal | .JsonGlobal | .MathGlobal => true,
+        .Closure(_) | .HostFn(_) | .ObjectGlobal | .JsonGlobal | .MathGlobal | .TypeFn => true,
         _ => false,
     }
 }
@@ -449,6 +462,7 @@ pub fn Value.strict_eq(a: Value, b: Value, h: Heap) -> bool {
         .JsonGlobal => b is .JsonGlobal,
         .ObjectGlobal => b is .ObjectGlobal,
         .MathGlobal => b is .MathGlobal,
+        .TypeFn => b is .TypeFn,
     }
 }
 
@@ -574,6 +588,7 @@ priv fn Value.scalar_str(v: Value, h: Heap) -> str {
         .JsonGlobal => "[object JSON]",
         .ObjectGlobal => "[Function: Object]",
         .MathGlobal => "[object Math]",
+        .TypeFn => "[Function: type]",
     }
 }
 
