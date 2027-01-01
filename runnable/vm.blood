@@ -921,10 +921,10 @@ priv fn Vm.call_builtin(
                 return ExecOut { val: vm.heap.alloc_str(s.trim())?, unwound: false }
             }
             if method == "toLowerCase" {
-                return ExecOut { val: vm.heap.alloc_str(ascii_case(s, false))?, unwound: false }
+                return ExecOut { val: vm.heap.alloc_str(std.text.lower(s))?, unwound: false }
             }
             if method == "toUpperCase" {
-                return ExecOut { val: vm.heap.alloc_str(ascii_case(s, true))?, unwound: false }
+                return ExecOut { val: vm.heap.alloc_str(std.text.upper(s))?, unwound: false }
             }
             if method == "replace" {
                 let from = if argc > 0u64 { vm.stack[arg_start + 0].stringify(vm.heap)? } else { "" }
@@ -1707,25 +1707,4 @@ pub fn Vm.call(mut vm: Vm, callee: Value, move args: Vec<Value>) -> Value needs 
     vm.maybe_gc()
     vm.stack.clear()
     val
-}
-
-priv fn ascii_case(s: str, upper: bool) -> str {
-    let out = ""
-    let n = s.len()
-    let start: u64 = 0
-    loop (i: u64 = 0) {
-        if i >= n { break }
-        let b = s.byte(i)
-        let conv = if upper && b >= 'a' && b <= 'z' { b - 32u8 }
-            else if !upper && b >= 'A' && b <= 'Z' { b + 32u8 }
-            else { 0u8 }
-        if conv != 0u8 {
-            if i > start { out.push(s[start..i]) }
-            out.push_byte(conv)
-            start = i + 1u64
-        }
-        continue(i + 1u64)
-    }
-    if start < n { out.push(s[start..n]) }
-    out
 }
