@@ -17,7 +17,7 @@ priv fn order_hook_script() -> str {
         .concat("});\n")
 }
 
-priv fn build_order(mut vm: runnable.Vm, email: str, tier: Option<str>, items_spec: Vec<(str, str)>) -> runnable.Value fails { runnable.EsError } {
+priv fn build_order(mut vm: runnable.Vm, email: str, tier: Option<str>, items_spec: Vec<(str, str)>) -> runnable.HostValue fails { runnable.EsError } {
     let order = vm.obj_new()?
     if tier is .Some(t) {
         let cust = vm.obj_new()?
@@ -63,13 +63,15 @@ priv fn Shop.call(mut shop: Shop, call: runnable.HostCall, mut vm: runnable.Vm) 
 
 // Implements only 'call', so imports keep the strict default.
 priv layer Shop.Host(shop: Shared<Mutex<Shop>>): runnable.Host {
-    fn call(call: runnable.HostCall, mut vm: runnable.Vm) -> runnable.Value fails { runnable.EsError } {
+    fn call(call: runnable.HostCall, mut vm: runnable.Vm) -> runnable.HostValue fails { runnable.EsError } {
         shop.with_mutex() { s => s.call(call, mut vm)? }
-        runnable.Value.Null
+        runnable.HostValue.null()
     }
 }
 
 priv fn order_report(mut vm: runnable.Vm, shop: Shared<Mutex<Shop>>) -> str needs { std.sys.Clock, runnable.Host } fails { runnable.EsError } {
+    let s = vm.enter_scope()
+    defer vm.exit_scope(move s)
     let b = runnable.Bindings.new()
     b.provide("hooks", vm.namespace("hooks", ["on"])?)
     b.provide("mail", vm.namespace("mail", ["send"])?)

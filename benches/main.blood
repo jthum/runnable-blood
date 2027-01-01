@@ -26,7 +26,7 @@ priv fn order_hook_script() -> str {
         .concat("});\n")
 }
 
-priv fn build_order(mut vm: runnable.Vm, email: str, tier: Option<str>, items_spec: Vec<(str, str)>) -> runnable.Value fails { runnable.EsError } {
+priv fn build_order(mut vm: runnable.Vm, email: str, tier: Option<str>, items_spec: Vec<(str, str)>) -> runnable.HostValue fails { runnable.EsError } {
     let order = vm.obj_new()?
     if tier is .Some(t) {
         let cust = vm.obj_new()?
@@ -59,14 +59,14 @@ priv struct Recorder {
 }
 
 priv layer Recorder.Host(rec: Shared<Mutex<Recorder>>): runnable.Host {
-    fn call(call: runnable.HostCall, mut vm: runnable.Vm) -> runnable.Value fails { runnable.EsError } {
+    fn call(call: runnable.HostCall, mut vm: runnable.Vm) -> runnable.HostValue fails { runnable.EsError } {
         if call.module == "hooks" && call.name == "on" {
             let cb = vm.retain(call.args[1])?
             rec.with_mutex() { r => r.cb = .Some(cb) }
         } else if call.module == "mail" && call.name == "send" {
             rec.with_mutex() { r => r.sent += 1u64 }
         }
-        runnable.Value.Null
+        runnable.HostValue.null()
     }
 }
 
@@ -91,6 +91,8 @@ priv fn bench_order_with(iters: u64, rec: Shared<Mutex<Recorder>>) -> str needs 
     loop (i: u64 = 0) {
         if i >= iters { break }
         let vm = runnable.Vm.new(runnable.Limits.default())
+        let s = vm.enter_scope()
+        defer vm.exit_scope(move s)
         let b = runnable.Bindings.new()
         b.provide("hooks", vm.namespace("hooks", ["on"])?)
         b.provide("mail", vm.namespace("mail", ["send"])?)
@@ -109,20 +111,25 @@ priv fn bench_order_with(iters: u64, rec: Shared<Mutex<Recorder>>) -> str needs 
 
     // Warm: compile once, invoke the hook N times in one VM.
     let vm = runnable.Vm.new(runnable.Limits { max_steps: 100000, max_memory_bytes: 65536, max_call_depth: 64, max_duration_ms: 0 })
-    let b = runnable.Bindings.new()
-    b.provide("hooks", vm.namespace("hooks", ["on"])?)
-    b.provide("mail", vm.namespace("mail", ["send"])?)
-    let _ = vm.eval_with(src, b)?
-    let order = build_order(mut vm, "ada@example.com", .Some("vip"), [
-        ("digital", "Blood Pocket Guide"),
-        ("physical", "Coffee Mug"),
-        ("digital", "VM Design Notes"),
-    ])?
-    let cb_h = recorded_cb(rec)?
-    let order_h = vm.retain(order)?
+    let (cb_h, order_h) = {
+        let s_init = vm.enter_scope()
+        defer vm.exit_scope(move s_init)
+        let b = runnable.Bindings.new()
+        b.provide("hooks", vm.namespace("hooks", ["on"])?)
+        b.provide("mail", vm.namespace("mail", ["send"])?)
+        let _ = vm.eval_with(src, b)?
+        let order = build_order(mut vm, "ada@example.com", .Some("vip"), [
+            ("digital", "Blood Pocket Guide"),
+            ("physical", "Coffee Mug"),
+            ("digital", "VM Design Notes"),
+        ])?
+        (recorded_cb(rec)?, vm.retain(order)?)
+    }
     let t2 = std.sys.Clock.now()
     loop (i: u64 = 0) {
         if i >= iters { break }
+        let s_it = vm.enter_scope()
+        defer vm.exit_scope(move s_it)
         let _ = vm.call(vm.get(cb_h)?, [vm.get(order_h)?])?
         continue(i + 1u64)
     }

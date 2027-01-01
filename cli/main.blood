@@ -25,13 +25,15 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Cloc
             return 1u8
         }
         let vm = runnable.Vm.new(runnable.Limits.default())
+        let s = vm.enter_scope()
+        defer vm.exit_scope(move s)
         let outcome = try { vm.eval(source)? }
         if outcome is .Err(e) {
             write_err("${e.message()}\n")
             return 1u8
         }
         let .Ok(result) = outcome else { return 1u8 }
-        if !(result is .Null) {
+        if !result.is_null() {
             std.sys.Stdio.write_out("${vm.to_str(result)}\n") catch { _ => () }
         }
         0u8

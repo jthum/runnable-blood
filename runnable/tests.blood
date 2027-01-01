@@ -1,6 +1,6 @@
 namespace runnable
 
-priv fn failure(r: Result<Value, EsError>) -> str {
+priv fn failure(r: Result<HostValue, EsError>) -> str {
     match r { .Err(e) => e.message(), .Ok(_) => "<ok>" }
 }
 
@@ -31,17 +31,17 @@ priv fn test_bindings(mut vm: Vm) -> Bindings fails { EsError } {
 }
 
 priv layer ProbeHost(c: Shared<Mutex<Counter>>): Host {
-    fn call(call: HostCall, mut vm: Vm) -> Value fails { EsError } {
+    fn call(call: HostCall, mut vm: Vm) -> HostValue fails { EsError } {
         if call.name == "probe" {
             let cur = c.with_mutex { s => s.n += 1u64; s.n }
-            return Value.Num(cur.to_f64())
+            return HostValue.num(cur.to_f64())
         }
         if call.name == "round" {
-            let x = if call.args.len() > 0u64 { match call.args[0] { .Num(v) => v, _ => 0.0 } } else { 0.0 }
-            let d = if call.args.len() > 1u64 { match call.args[1] { .Num(v) => v, _ => 0.0 } } else { 0.0 }
+            let x = if call.args.len() > 0u64 { match call.args[0].raw { .Num(v) => v, _ => 0.0 } } else { 0.0 }
+            let d = if call.args.len() > 1u64 { match call.args[1].raw { .Num(v) => v, _ => 0.0 } } else { 0.0 }
             let f = if d == 2.0 { 100.0 } else { 1.0 }
             let _ = c.with_mutex { s => s.n += 1u64; s.n }
-            return Value.Num(std.f64.round(x * f) / f)
+            return HostValue.num(std.f64.round(x * f) / f)
         }
         if call.name == "currency" {
             let x = if call.args.len() > 0u64 { vm.to_str(call.args[0]) } else { "0" }
@@ -63,9 +63,9 @@ priv layer ProbeHost(c: Shared<Mutex<Counter>>): Host {
         }
         if call.name == "gc_now" {
             vm.gc()
-            return Value.Num(vm.memory_used().to_f64())
+            return HostValue.num(vm.memory_used().to_f64())
         }
-        Value.Null
+        HostValue.null()
     }
 }
 
@@ -76,6 +76,8 @@ test "sec06: values, bindings, scope, semicolons, braces, equality, addition, ab
     defer cnt.release_mutex()
     provide { std.sys.Clock.Fixed, ProbeHost(cnt) } {
         let vm = Vm.new(Limits.default())
+        let _sc_vm = vm.enter_scope()
+        defer vm.exit_scope(move _sc_vm)
         // 6.1: dynamic reassignment
         assert vm.to_str(vm.eval(r#"let a = 23; a = "ok"; a;"#)?) == "ok"
         // 6.2: missing initializer
@@ -108,6 +110,8 @@ test "sec06: values, bindings, scope, semicolons, braces, equality, addition, ab
 test "sec02-05: shadowing, references, spread, interpolation, truthiness table" {
     provide { std.sys.Clock.Fixed, Host.Strict } {
         let vm = Vm.new(Limits.default())
+        let _sc_vm = vm.enter_scope()
+        defer vm.exit_scope(move _sc_vm)
         // Section 2 glance example
         let glance = vm.eval(r#"let article = { title: "  ", published: false, priority: 0 }; let title = article.title?.trim() || "Draft Post"; let published = article.published ?? true; let priority = article.priority ?? 10; let summary = "${title} has priority ${priority}."; "${summary}|${published}";"#)?
         assert vm.to_str(glance) == "Draft Post has priority 0.|false"
@@ -133,6 +137,8 @@ test "sec11: functions, defaults, value-capture closures, GC survival, compositi
     defer cnt.release_mutex()
     provide { std.sys.Clock.Fixed, ProbeHost(cnt) } {
         let vm = Vm.new(Limits.default())
+        let _sc_vm = vm.enter_scope()
+        defer vm.exit_scope(move _sc_vm)
         // 11.1: block returning x*2 vs expression body => x*2
         assert vm.to_str(vm.eval(r#"fn b(x) { return x * 2; } fn e(x) => x * 2; b(21) == e(21) && b(21) == 42;"#)?) == "true"
         // 11.2: empty block returns null
@@ -172,6 +178,8 @@ test "sec11: functions, defaults, value-capture closures, GC survival, compositi
 test "functions: direct self-recursion works, forward references and mutual recursion rejected, implicit this rules" {
     provide { std.sys.Clock.Fixed, Host.Strict } {
         let vm = Vm.new(Limits.default())
+        let _sc_vm = vm.enter_scope()
+        defer vm.exit_scope(move _sc_vm)
         // Direct self-recursion (callee slot 0 binding)
         assert vm.to_str(vm.eval(r#"fn fib(n) => n < 2 ? n : fib(n - 1) + fib(n - 2); fib(10);"#)?) == "55"
         // No forward references / mutual recursion
@@ -192,6 +200,8 @@ test "sec14: control flow, match, loops, failure propagation, all 3 recovery for
     defer cnt.release_mutex()
     provide { std.sys.Clock.Fixed, ProbeHost(cnt) } {
         let vm = Vm.new(Limits.default())
+        let _sc_vm = vm.enter_scope()
+        defer vm.exit_scope(move _sc_vm)
         // 14.1: braced vs unbraced if
         assert vm.to_str(vm.eval(r#"fn f(x) { if (x) { return false; } return true; } f(true);"#)?) == "false"
         assert failure(try vm.eval(r#"fn f(x) { if (x) return false; return true; }"#)).contains("'{'")
@@ -226,6 +236,8 @@ test "sec14: control flow, match, loops, failure propagation, all 3 recovery for
         assert failure(try vm.eval(r#"("42" + 1) else "swallowed";"#)).contains("two numbers or two strings")
         assert failure(try vm.eval_with(r#"deny_op() else "swallowed";"#, test_bindings(mut vm)?)).contains("permission denied")
         let lim_vm = Vm.new(Limits { max_steps: 200 })
+        let _sc_lim_vm = lim_vm.enter_scope()
+        defer lim_vm.exit_scope(move _sc_lim_vm)
         assert failure(try lim_vm.eval(r#"(fn() { while (true) {} })() else "swallowed";"#)).starts_with("StepLimitError")
         // Host can start a clean run after a terminal error
         assert lim_vm.to_str(lim_vm.eval(r#"1 + 2;"#)?) == "3"
@@ -240,7 +252,7 @@ priv struct GrantState {
 }
 
 priv layer TurinHost(gs: Shared<Mutex<GrantState>>): Host {
-    fn call(call: HostCall, mut vm: Vm) -> Value fails { EsError } {
+    fn call(call: HostCall, mut vm: Vm) -> HostValue fails { EsError } {
         if call.module == "grant" && call.name == "use_grant" {
             let ok = gs.with_mutex { s => s.active }
             if !ok { fail EsError.Runtime { msg: "grant expired", line: 0, func: "<host>", trace: [] } }
@@ -253,11 +265,11 @@ priv layer TurinHost(gs: Shared<Mutex<GrantState>>): Host {
         if call.module == "db" && call.name == "write" {
             fail EsError.Runtime { msg: "delegated peer has read-only db access", line: 0, func: "<host>", trace: [] }
         }
-        Value.Null
+        HostValue.null()
     }
 }
 
-priv fn mk_ctx(mut v: Vm, entry: str) -> Value fails { EsError } {
+priv fn mk_ctx(mut v: Vm, entry: str) -> HostValue fails { EsError } {
     let o = v.obj_new()?
     let j = v.arr_new()?
     let e = v.str_val(entry.clone())?
@@ -272,6 +284,8 @@ test "probes: Turin governed expiry, delegated read-only DB, isolated journal, R
     provide { std.sys.Clock.Fixed, TurinHost(gs) } {
         // Turin Probe 1: Governed peer review — grant expires even when captured in a closure
         let vm1 = Vm.new(Limits.default())
+        let _sc_vm1 = vm1.enter_scope()
+        defer vm1.exit_scope(move _sc_vm1)
         let b1 = Bindings.new()
         b1.provide("grant", vm1.namespace("grant", ["use_grant"])?)
         let rev_v = vm1.eval_with(r#"import grant; let review = fn() => grant.use_grant() else "bypassed"; review;"#, b1)?
@@ -283,6 +297,8 @@ test "probes: Turin governed expiry, delegated read-only DB, isolated journal, R
 
         // Turin Probe 2: Delegated peer capabilities — aliases/closures read OK, write is terminal and uncatchable
         let vm2 = Vm.new(Limits.default())
+        let _sc_vm2 = vm2.enter_scope()
+        defer vm2.exit_scope(move _sc_vm2)
         let db_ns = vm2.namespace("db", ["read", "write"])?
         let b2 = Bindings.new(); b2.provide("db", db_ns)
         let r2 = vm2.eval_with(r#"import db; let alias = db.read; let f = fn() => alias("k"); [db.read("a"), alias("b"), f()].join(",");"#, b2)?
@@ -293,7 +309,11 @@ test "probes: Turin governed expiry, delegated read-only DB, isolated journal, R
         // Turin Probe 3: Durable journal — one compiled Program serves two isolated contexts with zero leakage
         let prog = compile(r#"fn handle(ctx) { ctx.journal.push(ctx.entry); return ctx.journal.join(","); } handle;"#)?
         let ctxA = Vm.new(Limits.default())
+        let _sc_ctxA = ctxA.enter_scope()
+        defer ctxA.exit_scope(move _sc_ctxA)
         let ctxB = Vm.new(Limits.default())
+        let _sc_ctxB = ctxB.enter_scope()
+        defer ctxB.exit_scope(move _sc_ctxB)
         let ha = ctxA.run(prog)?
         let hb = ctxB.run(prog)?
         let oa = mk_ctx(mut ctxA, "A1")?
@@ -305,6 +325,8 @@ test "probes: Turin governed expiry, delegated read-only DB, isolated journal, R
     // Runway route + CMS publication rule probes (pure script + host contract)
     provide { std.sys.Clock.Fixed, Host.Strict } {
         let vm = Vm.new(Limits.default())
+        let _sc_vm = vm.enter_scope()
+        defer vm.exit_scope(move _sc_vm)
         let runway_out = vm.eval(r#"fn route(req) { let name = req.params?.name?.trim() || fail "missing_name"; return { status: 200, body: "Hello, ${name}" }; } let ok = route({ params: { name: "Ada" } }) else ({ status: 400 }); let bad = route({ params: { name: "  " } }) else ({ status: 400, body: "bad" }); "${ok.status}:${ok.body}|${bad.status}:${bad.body}";"#)?
         assert vm.to_str(runway_out) == "200:Hello, Ada|400:bad"
         let cms_out = vm.eval(r#"fn validate(article) { if (!article.title?.trim()) { fail { code: "TITLE_REQUIRED", message: "Title is required" }; } if (!article.author) { fail "Author is required"; } return true; } fn publish(article) { let ok = validate(article) else (err) { return err.code ?? err; }; let badge = match (article.state) { "draft" => "preview", "published" => "live", _ => "archived" }; return "${ok}:${badge}"; } [publish({ title: "Hi", author: "Ada", state: "published" }), publish({ title: "  ", author: "Ada", state: "draft" }), publish({ title: "Hi", author: null, state: "draft" })].join("|");"#)?
@@ -318,6 +340,8 @@ test "hardening: limits, set_limits, set_root, handles, nesting depth, GC pressu
     provide { std.sys.Clock.Fixed, Host.Strict } {
         // set_limits synchronizes heap cap
         let vm = Vm.new(Limits { max_memory_bytes: 65536 })
+        let _sc_vm = vm.enter_scope()
+        defer vm.exit_scope(move _sc_vm)
         let low = vm.limits()
         low.max_memory_bytes = 8192
         vm.set_limits(low)
@@ -325,7 +349,7 @@ test "hardening: limits, set_limits, set_root, handles, nesting depth, GC pressu
         let high = vm.limits()
         high.max_memory_bytes = 65536
         vm.set_limits(high)
-        assert vm.str_val(repeat_str("a", 12000))? is .Str(_, _)
+        assert vm.str_val(repeat_str("a", 12000))?.type_name() == "string"
 
         // Preflight syntax failure resets vm.steps and abandon reclaims memory
         let _ = vm.eval(r#"let i = 0; while (i < 30) { i += 1; }"#)?
@@ -339,6 +363,8 @@ test "hardening: limits, set_limits, set_root, handles, nesting depth, GC pressu
 
         // Retained handles survive GC and release cleanly
         let vm2 = Vm.new(Limits { max_memory_bytes: 32768 })
+        let _sc_vm2 = vm2.enter_scope()
+        defer vm2.exit_scope(move _sc_vm2)
         let s = vm2.str_val("keep_me")?
         let h = vm2.retain(s)?
         let _ = vm2.eval(r#"let i = 0; while (i < 200) { let o = { a: "junk" }; i += 1; }"#)?
@@ -352,6 +378,8 @@ test "hardening: limits, set_limits, set_root, handles, nesting depth, GC pressu
 test "callbacks: nested in-VM iteration and else recovery inside and outside callbacks" {
     provide { std.sys.Clock.Fixed, Host.Strict } {
         let vm = Vm.new(Limits.default())
+        let _sc_vm = vm.enter_scope()
+        defer vm.exit_scope(move _sc_vm)
         // Nested map -> filter -> map -> sum with no native exec_loop re-entry
         assert vm.to_str(vm.eval("[[1, 2, 3], [4, 5]].map(this.filter(this > 1).map(this * 10).sum()).sum();")?) == "140"
         // Failure inside callback caught inside callback (outer iteration continues)
@@ -366,6 +394,8 @@ test "callbacks: nested in-VM iteration and else recovery inside and outside cal
 test "restored: sort, sortBy, type(), Unicode case, and string budget charging" {
     provide { std.sys.Clock.Fixed, Host.Strict } {
         let vm = Vm.new(Limits.default())
+        let _sc_vm = vm.enter_scope()
+        defer vm.exit_scope(move _sc_vm)
         // sort: homogeneous numbers and strings, non-mutating, rejects mixed/null/NaN
         assert vm.to_str(vm.eval(r#"[10, 2, -5, 2, 1].sort().join(",");"#)?) == "-5,1,2,2,10"
         assert vm.to_str(vm.eval(r#"["banana", "apple", "cherry"].sort().join(",");"#)?) == "apple,banana,cherry"
@@ -382,6 +412,8 @@ test "restored: sort, sortBy, type(), Unicode case, and string budget charging" 
 
         // sort step budget charging (tiny step budget stops large sort)
         let tight = Vm.new(Limits { max_steps: 200 })
+        let _sc_tight = tight.enter_scope()
+        defer tight.exit_scope(move _sc_tight)
         assert failure(try tight.eval("let a = []; let i = 0; while (i < 60) { a.push(60 - i); i += 1; } a.sort();")).contains("StepLimit")
 
         // type(value)
@@ -403,6 +435,8 @@ test "review: host-function callbacks for array methods, recovery, and string co
     defer c.release_mutex()
     provide { std.sys.Clock.Fixed, ProbeHost(c) } {
         let vm = Vm.new(Limits.default())
+        let _sc_vm = vm.enter_scope()
+        defer vm.exit_scope(move _sc_vm)
         // Host functions supplied via bindings work as array callbacks
         assert vm.to_str(vm.eval_with(r#"[1, 2].map(probe).join(",");"#, test_bindings(mut vm)?)?) == "1,2"
         assert vm.to_str(vm.eval_with(r#"[1.26, 2.5].map(round).join(",");"#, test_bindings(mut vm)?)?) == "1,3"
@@ -421,12 +455,20 @@ test "review: host-function callbacks for array methods, recovery, and string co
         // String comparisons are charged by length: long equal-prefix strings exhaust a tiny budget
         let big = repeat_str("a", 200000)
         let eq_vm = Vm.new(Limits { max_steps: 2000 })
+        let _sc_eq_vm = eq_vm.enter_scope()
+        defer eq_vm.exit_scope(move _sc_eq_vm)
         assert failure(try eq_vm.eval("let a = \"${big}x\"; let b = \"${big}y\"; let i = 0; while (i < 50) { let e = a == b; i += 1; } i;")).contains("StepLimit")
         let lt_vm = Vm.new(Limits { max_steps: 2000 })
+        let _sc_lt_vm = lt_vm.enter_scope()
+        defer lt_vm.exit_scope(move _sc_lt_vm)
         assert failure(try lt_vm.eval("let a = \"${big}x\"; let b = \"${big}y\"; let i = 0; while (i < 50) { let e = a < b; i += 1; } i;")).contains("StepLimit")
         let in_vm = Vm.new(Limits { max_steps: 2000 })
+        let _sc_in_vm = in_vm.enter_scope()
+        defer in_vm.exit_scope(move _sc_in_vm)
         assert failure(try in_vm.eval("let a = \"${big}x\"; let xs = [\"${big}y\"]; let i = 0; while (i < 50) { let e = xs.includes(a); i += 1; } i;")).contains("StepLimit")
         let so_vm = Vm.new(Limits { max_steps: 2000, max_memory_bytes: 2097152 })
+        let _sc_so_vm = so_vm.enter_scope()
+        defer so_vm.exit_scope(move _sc_so_vm)
         assert failure(try so_vm.eval("let a = \"${big}x\"; [\"${big}y\", a, \"${big}z\", a].sort();")).contains("StepLimit")
         // Short strings and identical ids are unaffected
         assert vm.to_str(vm.eval(r#"let a = "abc"; [a == "abc", a != "abd", a < "abd", ["x", "abc"].includes(a)].join(",");"#)?) == "true,true,true,true"
@@ -438,6 +480,8 @@ test "vm memory: bounded eval/run/import growth, warm reuse, closure GC survival
     defer c.release_mutex()
     provide { std.sys.Clock.Fixed, ProbeHost(c) } {
         let vm = Vm.new(Limits.default())
+        let _sc_vm = vm.enter_scope()
+        defer vm.exit_scope(move _sc_vm)
         // 1. 2,000 evals (single-proto and multi-proto with inner fns) + repeated host_fn bindings stay O(1)
         for _i in 0..1000 {
             let b1 = Bindings.new()
@@ -459,8 +503,8 @@ test "vm memory: bounded eval/run/import growth, warm reuse, closure GC survival
         let h1 = vm.host_fn("test", "probe")?
         let h2 = vm.host_fn("test", "probe")?
         let h3 = vm.host_fn("test", "round")?
-        assert h1.strict_eq(h2, vm.heap)
-        assert !h1.strict_eq(h3, vm.heap)
+        assert h1.raw.strict_eq(h2.raw, vm.heap)
+        assert !h1.raw.strict_eq(h3.raw, vm.heap)
 
         // 2. Warm vm.run(prog) reuse: 2,000 runs of the same compiled Program keep 1 slot and bounded memory
         let warm_prog = compile(r#"fn sq(x) => x * x; sq(7);"#)?
@@ -484,20 +528,31 @@ test "vm memory: bounded eval/run/import growth, warm reuse, closure GC survival
         assert vm.memory_used() < 4096u64
 
         // 4. Retained closure from an old program survives GC across many evals, then is reclaimed on release
-        let cl_v = vm.eval(r#"let k = 10; fn addk(x) => x + k; addk;"#)?
-        let cl_h = vm.retain(cl_v)?
-        for _i in 0..500 {
-            assert vm.to_str(vm.eval(r#"let a = [1, 2, 3]; a.sum();"#)?) == "6"
+        let vm_cl = Vm.new(Limits.default())
+        let cl_h = {
+            let s = vm_cl.enter_scope()
+            defer vm_cl.exit_scope(move s)
+            let cl_v = vm_cl.eval(r#"let k = 10; fn addk(x) => x + k; addk;"#)?
+            vm_cl.retain(cl_v)?
         }
-        vm.gc()
-        assert vm.to_str(vm.call(vm.get(cl_h)?, [Value.Num(32.0)])?) == "42"
-        vm.release(cl_h)?
-        vm.gc()
-        assert vm.free_programs.len() == vm.programs.len()
-        assert vm.memory_used() == vm.host_fns_bytes
+        for _i in 0..500 {
+            assert vm_cl.to_str(vm_cl.eval(r#"let a = [1, 2, 3]; a.sum();"#)?) == "6"
+        }
+        vm_cl.gc()
+        {
+            let s = vm_cl.enter_scope()
+            defer vm_cl.exit_scope(move s)
+            assert vm_cl.to_str(vm_cl.call(vm_cl.get(cl_h)?, [HostValue.num(32.0)])?) == "42"
+        }
+        vm_cl.release(cl_h)?
+        vm_cl.gc()
+        assert vm_cl.free_programs.len() == vm_cl.programs.len()
+        assert vm_cl.memory_used() == vm_cl.host_fns_bytes
 
         // 5. Program bytecode size is charged against max_memory_bytes
         let tiny = Vm.new(Limits { max_memory_bytes: 512 })
+        let _sc_tiny = tiny.enter_scope()
+        defer tiny.exit_scope(move _sc_tiny)
         let pad = repeat_str("x", 1024)
         assert failure(try tiny.eval("\"${pad}\";")).contains("MemoryLimit")
     }
@@ -506,6 +561,8 @@ test "vm memory: bounded eval/run/import growth, warm reuse, closure GC survival
 test "string borrows: comparisons, sort, methods, property get/set, join, concat, JSON.parse" {
     provide { std.sys.Clock.Fixed, Host.Strict } {
         let vm = Vm.new(Limits.default())
+        let _sc_vm = vm.enter_scope()
+        defer vm.exit_scope(move _sc_vm)
         // Comparisons & sort/sortBy string keys
         assert vm.to_str(vm.eval(r#"["b" > "a", "a" < "b", "a" <= "a", "z" >= "a", "abc" == "abc"].join(",");"#)?) == "true,true,true,true,true"
         assert vm.to_str(vm.eval(r#"["cherry", "apple", "banana", "apple"].sort().join(",");"#)?) == "apple,apple,banana,cherry"
@@ -529,6 +586,8 @@ test "string borrows: comparisons, sort, methods, property get/set, join, concat
 test "for (k, v in ...): object and array key-value iteration, order, closures, break/continue, errors" {
     provide { std.sys.Clock.Fixed, Host.Strict } {
         let vm = Vm.new(Limits.default())
+        let _sc_vm = vm.enter_scope()
+        defer vm.exit_scope(move _sc_vm)
         // Object iteration preserves insertion order
         assert vm.to_str(vm.eval(r#"let settings = { host: "a", port: 80, tls: true }; let out = []; for (k, v in settings) { out.push("${k}=${v}"); } out.join(",");"#)?) == "host=a,port=80,tls=true"
         // Array iteration yields (index, item)
@@ -556,24 +615,34 @@ test "lifetimes & edge cases: cycles, warm isolation, failures, limits, numeric 
         // Warm vm.run(prog) caches bytecode only — never shares mutable state across runs
         let mut_prog = compile(r#"let xs = []; xs.push(1); let o = { n: 0 }; o.n += 1; "${xs.length},${o.n}";"#)?
         for _i in 0..20 {
+            let s = vm.enter_scope()
+            defer vm.exit_scope(move s)
             assert vm.to_str(vm.run(mut_prog)?) == "1,1"
         }
 
         // Nested closures + mutually referencing closures via shared object + self-referencing object cycle
-        let cyc_v = vm.eval(r#"
-            let box = { n: 0, inc: null, dec: null };
-            box.inc = fn (k) { box.n += k; return box.n; };
-            box.dec = fn (k) { return box.inc(-k); };
-            box;
-        "#)?
-        let cyc_h = vm.retain(cyc_v)?
+        let cyc_h = {
+            let s = vm.enter_scope()
+            defer vm.exit_scope(move s)
+            let cyc_v = vm.eval(r#"
+                let box = { n: 0, inc: null, dec: null };
+                box.inc = fn (k) { box.n += k; return box.n; };
+                box.dec = fn (k) { return box.inc(-k); };
+                box;
+            "#)?
+            vm.retain(cyc_v)?
+        }
         // Run unrelated scripts + force GC; cyclic object + closures + program must survive
         for _i in 0..50 { assert vm.to_str(vm.eval("1 + 2;")?) == "3" }
         vm.gc()
-        let inc_fn = vm.obj_get(vm.get(cyc_h)?, "inc")?
-        let dec_fn = vm.obj_get(vm.get(cyc_h)?, "dec")?
-        assert vm.to_str(vm.call(inc_fn, [Value.Num(10.0)])?) == "10"
-        assert vm.to_str(vm.call(dec_fn, [Value.Num(3.0)])?) == "7"
+        {
+            let s = vm.enter_scope()
+            defer vm.exit_scope(move s)
+            let inc_fn = vm.obj_get(vm.get(cyc_h)?, "inc")?
+            let dec_fn = vm.obj_get(vm.get(cyc_h)?, "dec")?
+            assert vm.to_str(vm.call(inc_fn, [HostValue.num(10.0)])?) == "10"
+            assert vm.to_str(vm.call(dec_fn, [HostValue.num(3.0)])?) == "7"
+        }
         // Release handle + GC must break the cycle and reclaim both closures and their program
         vm.release(cyc_h)?
         vm.gc()
@@ -588,6 +657,8 @@ test "lifetimes & edge cases: cycles, warm isolation, failures, limits, numeric 
 
         // Recovery after resource limit exhaustion (StepLimit, MemoryLimit, CallDepthLimit)
         let lim_vm = Vm.new(Limits { max_steps: 500, max_memory_bytes: 16384, max_call_depth: 16, max_duration_ms: 0 })
+        let _sc_lim_vm = lim_vm.enter_scope()
+        defer lim_vm.exit_scope(move _sc_lim_vm)
         assert failure(try lim_vm.eval("while (true) {}")).contains("StepLimit")
         assert vm.to_str(lim_vm.eval("2 + 3;")?) == "5"
         assert failure(try lim_vm.eval("fn r(n) { return r(n + 1); } r(0);")).contains("CallDepthLimit")
@@ -599,11 +670,17 @@ test "lifetimes & edge cases: cycles, warm isolation, failures, limits, numeric 
         let p = compile("10 * 4 + 2;")?
         for _i in 0..200 {
             let v = Vm.new(Limits.default())
+            let _sc_v = v.enter_scope()
+            defer v.exit_scope(move _sc_v)
             assert v.to_str(v.run(p)?) == "42"
         }
 
         // Numeric edge cases & malformed input
-        assert vm.to_str(vm.eval(r#"let nan = 0 / 0; let inf = 1 / 0; [nan == nan, nan != nan, inf > 1000, Math.abs(-5), Math.min(3, -1, 2), Math.max(3, -1, 2)].join(",");"#)?) == "false,true,true,5,-1,3"
+        {
+            let s = vm.enter_scope()
+            defer vm.exit_scope(move s)
+            assert vm.to_str(vm.eval(r#"let nan = 0 / 0; let inf = 1 / 0; [nan == nan, nan != nan, inf > 1000, Math.abs(-5), Math.min(3, -1, 2), Math.max(3, -1, 2)].join(",");"#)?) == "false,true,true,5,-1,3"
+        }
         assert failure(try vm.eval(r#"let s = "unterminated"#)).contains("SyntaxError")
         assert failure(try vm.eval(r#"let s = "${1 + ";"#)).contains("SyntaxError")
         assert failure(try vm.eval(r#"let s = "\uZZZZ";"#)).contains("SyntaxError")
@@ -616,6 +693,8 @@ test "host bindings & static imports: 6 examples, sparse resolution, read-only, 
     defer cnt.release_mutex()
     provide { std.sys.Clock.Fixed, ProbeHost(cnt) } {
         let vm = Vm.new(Limits.default())
+        let _sc_vm = vm.enter_scope()
+        defer vm.exit_scope(move _sc_vm)
 
         // Example 1: host supplying one string
         let b1 = Bindings.new()
@@ -656,29 +735,38 @@ test "host bindings & static imports: 6 examples, sparse resolution, read-only, 
         assert vm.to_str(r4).ends_with("|2|EUR 10")
 
         // Example 5: reusing the same compiled Program with different request data + snapshot closures
-        let req_prog = compile_with(r#"fn getName() => user.name; [request.id, getName];"#, ["request", "user"])?
+        let vm_snap = Vm.new(Limits.default())
+        let req_prog = compile_with(r#"fn getName() => user.name; let o = { id: request.id, f: getName }; o;"#, ["request", "user"])?
         assert req_prog.bindings.len() == 2u64
-        let u1 = vm.obj_new()?; vm.obj_set(u1, "name", vm.str_val("Ada")?)?
-        let q1 = vm.obj_new()?; vm.obj_set(q1, "id", Value.Num(1.0))?
-        let br1 = Bindings.new(); br1.inject("request", q1); br1.inject("user", u1)
-        let res1 = vm.run_with(req_prog, br1)?
-        let h_res1 = vm.retain(res1)?
-
-        let u2 = vm.obj_new()?; vm.obj_set(u2, "name", vm.str_val("Grace")?)?
-        let q2 = vm.obj_new()?; vm.obj_set(q2, "id", Value.Num(2.0))?
-        let br2 = Bindings.new(); br2.inject("request", q2); br2.inject("user", u2)
-        let res2 = vm.run_with(req_prog, br2)?
-        let h_res2 = vm.retain(res2)?
-
-        vm.gc()
-        let fn1 = vm.heap.arr_get(match vm.get(h_res1)? { .Array(id, _) => id, _ => 0u32 }, 1u64)
-        let fn2 = vm.heap.arr_get(match vm.get(h_res2)? { .Array(id, _) => id, _ => 0u32 }, 1u64)
-        assert vm.to_str(vm.call(fn1, [])?) == "Ada"
-        assert vm.to_str(vm.call(fn2, [])?) == "Grace"
-        vm.release(h_res1)?
-        vm.release(h_res2)?
-        vm.gc()
-        assert vm.memory_used() == vm.host_fns_bytes
+        let h_res1 = {
+            let s = vm_snap.enter_scope()
+            defer vm_snap.exit_scope(move s)
+            let u1 = vm_snap.obj_new()?; vm_snap.obj_set(u1, "name", vm_snap.str_val("Ada")?)?
+            let q1 = vm_snap.obj_new()?; vm_snap.obj_set(q1, "id", HostValue.num(1.0))?
+            let br1 = Bindings.new(); br1.inject("request", q1); br1.inject("user", u1)
+            vm_snap.retain(vm_snap.run_with(req_prog, br1)?)?
+        }
+        let h_res2 = {
+            let s = vm_snap.enter_scope()
+            defer vm_snap.exit_scope(move s)
+            let u2 = vm_snap.obj_new()?; vm_snap.obj_set(u2, "name", vm_snap.str_val("Grace")?)?
+            let q2 = vm_snap.obj_new()?; vm_snap.obj_set(q2, "id", HostValue.num(2.0))?
+            let br2 = Bindings.new(); br2.inject("request", q2); br2.inject("user", u2)
+            vm_snap.retain(vm_snap.run_with(req_prog, br2)?)?
+        }
+        vm_snap.gc()
+        {
+            let s = vm_snap.enter_scope()
+            defer vm_snap.exit_scope(move s)
+            let fn1 = vm_snap.obj_get(vm_snap.get(h_res1)?, "f")?
+            let fn2 = vm_snap.obj_get(vm_snap.get(h_res2)?, "f")?
+            assert vm_snap.to_str(vm_snap.call(fn1, [])?) == "Ada"
+            assert vm_snap.to_str(vm_snap.call(fn2, [])?) == "Grace"
+        }
+        vm_snap.release(h_res1)?
+        vm_snap.release(h_res2)?
+        vm_snap.gc()
+        assert vm_snap.memory_used() == vm_snap.host_fns_bytes
 
         // Sparse resolution: 500 available bindings, only 5 referenced (including inside nested & double-nested closures)
         let big_env: Vec<str> = []
@@ -699,12 +787,12 @@ test "host bindings & static imports: 6 examples, sparse resolution, read-only, 
         assert sparse_prog.imports[0].dependency == "util/math"
         assert sparse_prog.bindings.len() == 5u64
         let bs = Bindings.new()
-        bs.provide("util/math", Value.Null) // unused import still required & discoverable
-        bs.inject("b0", Value.Num(1.0))
-        bs.inject("b3", Value.Num(2.0))
-        bs.inject("b17", Value.Num(10.0))
-        bs.inject("b250", Value.Num(20.0))
-        bs.inject("b499", Value.Num(100.0))
+        bs.provide("util/math", HostValue.null()) // unused import still required & discoverable
+        bs.inject("b0", HostValue.num(1.0))
+        bs.inject("b3", HostValue.num(2.0))
+        bs.inject("b17", HostValue.num(10.0))
+        bs.inject("b250", HostValue.num(20.0))
+        bs.inject("b499", HostValue.num(100.0))
         assert vm.to_str(vm.run_with(sparse_prog, bs)?) == "133"
 
         // Contextual 'as' and 'from' remain valid identifiers + nested lexical shadowing allowed
@@ -719,6 +807,8 @@ test "host bindings negative: malformed imports, conflicts, read-only, invalid e
     defer cnt.release_mutex()
     provide { std.sys.Clock.Fixed, ProbeHost(cnt) } {
         let vm = Vm.new(Limits.default())
+        let _sc_vm = vm.enter_scope()
+        defer vm.exit_scope(move _sc_vm)
 
         // Example 6: unauthorized / missing dependency rejected BEFORE execution (host side effect never runs)
         let _ = cnt.with_mutex { s => s.n = 0u64; 0u64 }
@@ -771,20 +861,20 @@ test "host bindings negative: malformed imports, conflicts, read-only, invalid e
 
         // Duplicate run-time values and dependencies: the last one wins
         let b_dup = Bindings.new()
-        b_dup.inject("a", Value.Num(1.0))
-        b_dup.inject("unused", Value.Null)
-        b_dup.inject("a", Value.Num(2.0))
-        b_dup.inject("unused", Value.Null)
+        b_dup.inject("a", HostValue.num(1.0))
+        b_dup.inject("unused", HostValue.null())
+        b_dup.inject("a", HostValue.num(2.0))
+        b_dup.inject("unused", HostValue.null())
         assert vm.to_str(vm.run_with(p_ok, b_dup)?) == "2"
         let b_eval_dup = Bindings.new()
-        b_eval_dup.inject("a", Value.Num(1.0))
-        b_eval_dup.inject("a", Value.Num(3.0))
+        b_eval_dup.inject("a", HostValue.num(1.0))
+        b_eval_dup.inject("a", HostValue.num(3.0))
         assert vm.to_str(vm.eval_with("a;", b_eval_dup)?) == "3"
 
         let p_dep = compile(r#"import m as first, m as second; [first, second].join(",");"#)?
         let b_dup_dep = Bindings.new()
-        b_dup_dep.provide("m", Value.Num(1.0))
-        b_dup_dep.provide("m", Value.Num(2.0))
+        b_dup_dep.provide("m", HostValue.num(1.0))
+        b_dup_dep.provide("m", HostValue.num(2.0))
         assert vm.to_str(vm.run_with(p_dep, b_dup_dep)?) == "2,2"
 
         // Large unsorted environment: duplicates anywhere are rejected at compile time
@@ -793,7 +883,7 @@ test "host bindings negative: malformed imports, conflicts, read-only, invalid e
         for i in 0..500 {
             let k = 499 - i
             large_names.push("n$k")
-            large_values.inject("n$k", Value.Num(k.to_f64()))
+            large_values.inject("n$k", HostValue.num(k.to_f64()))
         }
         let p_large = compile_with(r#"let f = fn() => n250; [n0, f(), n499].join(",");"#, large_names)?
         assert p_large.bindings.len() == 3u64
@@ -804,6 +894,8 @@ test "host bindings negative: malformed imports, conflicts, read-only, invalid e
         assert compile_failure(try compile_with("1;", large_names)).contains("duplicate host binding name")
 
         let other_vm = Vm.new(Limits.default())
+        let _sc_other_vm = other_vm.enter_scope()
+        defer other_vm.exit_scope(move _sc_other_vm)
         for i in 0..100 { let _ = other_vm.str_val("padding$i")?; }
         let foreign_str = other_vm.str_val("foreign")?
         let b_foreign = Bindings.new()
@@ -814,7 +906,7 @@ test "host bindings negative: malformed imports, conflicts, read-only, invalid e
 
 
 priv layer StressHost: Host {
-    fn call(call: HostCall, mut vm: Vm) -> Value fails { EsError } {
+    fn call(call: HostCall, mut vm: Vm) -> HostValue fails { EsError } {
         if call.module == "stress" && call.name == "build" {
             // Multiple host-created intermediate values while GC stress collects on every alloc
             let s1 = vm.str_val("alpha")?
@@ -831,14 +923,14 @@ priv layer StressHost: Host {
         }
         if call.module == "stress" && call.name == "echo" {
             if call.args.len() > 0u64 { return call.args[0] }
-            return Value.Null
+            return HostValue.null()
         }
         if call.module == "stress" && call.name == "fail_app" {
             let err_obj = vm.obj_new()?
-            vm.obj_set(err_obj, "code", Value.Num(422.0))?
+            vm.obj_set(err_obj, "code", HostValue.num(422.0))?
             fail vm.fail_app(err_obj)
         }
-        Value.Null
+        HostValue.null()
     }
 }
 
@@ -862,7 +954,11 @@ test "host rooting: all 6 collection windows, scope accounting, GC stress" {
         {
             let vm = Vm.new(Limits { max_steps: 100000, max_memory_bytes: 2048, max_call_depth: 64, max_duration_ms: 0 })
             // Fill ~1900 B of dead garbage so intern_host_fn's make_room() must GC
-            let _ = vm.str_val(repeat_str("x", 1850))?
+            {
+                let s_g = vm.enter_scope()
+                defer vm.exit_scope(move s_g)
+                let _ = vm.str_val(repeat_str("x", 1850))?
+            }
             let s = vm.enter_scope()
             defer vm.exit_scope(move s)
             let before = vm.gc_cycles()
@@ -926,11 +1022,11 @@ test "host rooting: all 6 collection windows, scope accounting, GC stress" {
             assert vm.as_str(vm.obj_get(r_obj, "a")?)? == "hello"
             assert vm.to_json(r_arr)? == r#"["x","y","z"]"#
             assert vm.as_str(r_str)? == "returned-string"
-            assert vm.to_str(vm.call(r_cl, [Value.Num(5.0)])?) == "15"
+            assert vm.to_str(vm.call(r_cl, [HostValue.num(5.0)])?) == "15"
             // Retain closure across scope exit
             let h_cl = vm.retain(r_cl)?
             vm.gc()
-            assert vm.to_str(vm.call(vm.get(h_cl)?, [Value.Num(32.0)])?) == "42"
+            assert vm.to_str(vm.call(vm.get(h_cl)?, [HostValue.num(32.0)])?) == "42"
             vm.release(h_cl)?
         }
 
@@ -958,7 +1054,11 @@ test "host rooting: all 6 collection windows, scope accounting, GC stress" {
             }
             vm.gc()
             assert vm.memory_used() <= base_mem + 256u64
-            assert vm.as_str(vm.get(h_keep)?)? == "persistent-token"
+            {
+                let s = vm.enter_scope()
+                defer vm.exit_scope(move s)
+                assert vm.as_str(vm.get(h_keep)?)? == "persistent-token"
+            }
             vm.release(h_keep)?
             vm.gc()
             assert vm.memory_used() < base_mem
@@ -1040,7 +1140,7 @@ test "host rooting: all 6 collection windows, scope accounting, GC stress" {
                 let s = vm.enter_scope()
                 defer vm.exit_scope(move s)
                 let b = Bindings.new()
-                b.inject("x", Value.Num(i.to_f64()))
+                b.inject("x", HostValue.num(i.to_f64()))
                 assert vm.to_str(vm.run_with(prog, b)?) == "${i + 1u64}"
             }
             assert vm.gc_cycles() > 0u64
@@ -1053,14 +1153,19 @@ test "stale-reference protection: collected, reused, released, cross-VM across a
         let vm = Vm.new(Limits.default())
 
         // 1. Collected & slot-reused Str, Array, Object, Closure must NEVER silently alias
-        let stale_str = vm.str_val("secret-old")?
-        let stale_arr = vm.arr_new()?
-        vm.arr_push(stale_arr, Value.Num(1.0))?
-        let stale_obj = vm.obj_new()?
-        vm.obj_set(stale_obj, "k", Value.Num(1.0))?
-        let stale_cl = vm.eval("let f = fn(x) => x + 1; f;")?
+        let (stale_str, stale_arr, stale_obj, stale_cl) = {
+            let s0 = vm.enter_scope()
+            defer vm.exit_scope(move s0)
+            let ss = vm.str_val("secret-old")?
+            let sa = vm.arr_new()?
+            vm.arr_push(sa, HostValue.num(1.0))?
+            let so = vm.obj_new()?
+            vm.obj_set(so, "k", HostValue.num(1.0))?
+            let sc = vm.eval("let f = fn(x) => x + 1; f;")?
+            (ss, sa, so, sc)
+        }
 
-        // Collect all 4 unrooted values
+        // Collect all 4 values after their scope exited
         vm.gc()
 
         // Immediately allocate fresh values that reuse slot 0 for each kind!
@@ -1068,16 +1173,16 @@ test "stale-reference protection: collected, reused, released, cross-VM across a
         defer vm.exit_scope(move s)
         let fresh_str = vm.str_val("public-new")?
         let fresh_arr = vm.arr_new()?
-        vm.arr_push(fresh_arr, Value.Num(999.0))?
+        vm.arr_push(fresh_arr, HostValue.num(999.0))?
         let fresh_obj = vm.obj_new()?
-        vm.obj_set(fresh_obj, "k", Value.Num(999.0))?
+        vm.obj_set(fresh_obj, "k", HostValue.num(999.0))?
         let fresh_cl = vm.eval("let f = fn(x) => x + 100; f;")?
 
         // Fresh values work normally
         assert vm.as_str(fresh_str)? == "public-new"
         assert vm.to_json(fresh_arr)? == "[999]"
         assert vm.to_str(vm.obj_get(fresh_obj, "k")?) == "999"
-        assert vm.to_str(vm.call(fresh_cl, [Value.Num(5.0)])?) == "105"
+        assert vm.to_str(vm.call(fresh_cl, [HostValue.num(5.0)])?) == "105"
 
         // Stale values at the SAME slot indices are rejected across EVERY host API
         assert (try vm.as_str(stale_str)) is .Err(_)
@@ -1085,18 +1190,18 @@ test "stale-reference protection: collected, reused, released, cross-VM across a
         assert (try vm.retain(stale_str)) is .Err(_)
         assert vm.to_str(stale_str) == "<stale>"
 
-        assert (try vm.arr_push(stale_arr, Value.Num(2.0))) is .Err(_)
+        assert (try vm.arr_push(stale_arr, HostValue.num(2.0))) is .Err(_)
         assert (try vm.to_json(stale_arr)) is .Err(_)
         assert (try vm.retain(stale_arr)) is .Err(_)
         assert vm.to_str(stale_arr) == "<stale>"
 
         assert (try vm.obj_get(stale_obj, "k")) is .Err(_)
-        assert (try vm.obj_set(stale_obj, "k", Value.Num(2.0))) is .Err(_)
+        assert (try vm.obj_set(stale_obj, "k", HostValue.num(2.0))) is .Err(_)
         assert (try vm.to_json(stale_obj)) is .Err(_)
         assert (try vm.retain(stale_obj)) is .Err(_)
         assert vm.to_str(stale_obj) == "<stale>"
 
-        assert (try vm.call(stale_cl, [Value.Num(5.0)])) is .Err(_)
+        assert (try vm.call(stale_cl, [HostValue.num(5.0)])) is .Err(_)
         assert (try vm.retain(stale_cl)) is .Err(_)
         assert vm.to_str(stale_cl) == "<stale>"
 
@@ -1125,9 +1230,9 @@ test "stale-reference protection: collected, reused, released, cross-VM across a
 
         assert (try vm.as_str(f_str)) is .Err(_)
         assert (try vm.to_json(f_str)) is .Err(_)
-        assert (try vm.arr_push(f_arr, Value.Num(1.0))) is .Err(_)
+        assert (try vm.arr_push(f_arr, HostValue.num(1.0))) is .Err(_)
         assert (try vm.obj_get(f_obj, "k")) is .Err(_)
-        assert (try vm.obj_set(f_obj, "k", Value.Num(1.0))) is .Err(_)
+        assert (try vm.obj_set(f_obj, "k", HostValue.num(1.0))) is .Err(_)
         assert (try vm.call(f_fn, [])) is .Err(_)
         assert (try vm.retain(f_obj)) is .Err(_)
         assert (try vm.get(f_handle)) is .Err(_)
@@ -1139,5 +1244,231 @@ test "stale-reference protection: collected, reused, released, cross-VM across a
         assert (try vm.run_with(prog, b_cross)) is .Err(_)
 
         let _ = v_from_h
+    }
+}
+
+
+test "correctness pass: mandatory scopes, root accounting, parent overwrite, slot retirement, deterministic cross-VM, gc_if_grown" {
+    provide { std.sys.Clock.Fixed, StressHost } {
+        // 1. Mandatory scopes: host heap constructors reject missing scope BEFORE allocation
+        {
+            let vm = Vm.new(Limits.default())
+            assert vm.memory_used() == 0u64
+            assert failure(try vm.str_val("no-scope")).contains("active scope")
+            assert vm.memory_used() == 0u64
+            assert failure(try vm.obj_new()).contains("active scope")
+            assert vm.memory_used() == 0u64
+            assert failure(try vm.arr_new()).contains("active scope")
+            assert vm.memory_used() == 0u64
+            assert failure(try vm.namespace("stress", ["echo"])).contains("active scope")
+            assert vm.memory_used() == 0u64
+
+            // Plain scalar results and host_fn do NOT require a scope
+            let hf = vm.host_fn("stress", "echo")?
+            assert vm.to_str(hf) == "[HostFunction]"
+            assert vm.to_str(vm.eval("1 + 2;")?) == "3"
+            assert vm.to_str(vm.eval("true;")?) == "true"
+            assert vm.to_str(vm.eval("null;")?) == "null"
+            let p_num = compile_with("x + 10;", ["x"])?
+            let b_num = Bindings.new()
+            b_num.inject("x", HostValue.num(5.0))
+            assert vm.to_str(vm.run_with(p_num, b_num)?) == "15"
+            let p_plain = compile("7 * 6;")?
+            assert vm.to_str(vm.run(p_plain)?) == "42"
+
+            // Heap-backed results from eval, run, run_with, eval_with, call, get, obj_get reject missing scope
+            assert failure(try vm.eval(r#""heap-str";"#)).contains("active scope")
+            let p_obj = compile(r#"let o = { a: 1 }; o;"#)?
+            assert failure(try vm.run(p_obj)).contains("active scope")
+            let p_arr = compile_with("[x];", ["x"])?
+            let b_arr = Bindings.new()
+            b_arr.inject("x", HostValue.num(1.0))
+            assert failure(try vm.run_with(p_arr, b_arr)).contains("active scope")
+            let b_ev = Bindings.new()
+            b_ev.inject("x", HostValue.num(1.0))
+            assert failure(try vm.eval_with("[x];", b_ev)).contains("active scope")
+
+            // Retain a closure and an object inside a scope, then test get/call/obj_get outside scope
+            let (h_cl, h_obj) = {
+                let s = vm.enter_scope()
+                defer vm.exit_scope(move s)
+                let cl = vm.eval(r#"let f = fn(x) => ({ v: x }); f;"#)?
+                let obj = vm.obj_new()?
+                vm.obj_set(obj, "s", vm.str_val("val")?)?
+                vm.obj_set(obj, "n", HostValue.num(9.0))?
+                (vm.retain(cl)?, vm.retain(obj)?)
+            }
+            // get() on heap-backed retained handle requires scope
+            assert failure(try vm.get(h_cl)).contains("active scope")
+            assert failure(try vm.get(h_obj)).contains("active scope")
+            // Retained scalar handle does NOT require scope
+            let h_num = vm.retain(HostValue.num(123.0))?
+            assert vm.to_str(vm.get(h_num)?) == "123"
+            vm.release(h_num)?
+            vm.release(h_cl)?
+            vm.release(h_obj)?
+        }
+
+        // 2. Deterministic cross-VM protection: identical slot 0 and identical gen 1 are rejected deterministically
+        {
+            let vm1 = Vm.new(Limits.default())
+            let vm2 = Vm.new(Limits.default())
+            let s1 = vm1.enter_scope()
+            defer vm1.exit_scope(move s1)
+            let s2 = vm2.enter_scope()
+            defer vm2.exit_scope(move s2)
+
+            // Both VMs allocate slot 0 with gen == 1 for every heap kind + host_fn 0
+            let _ = vm1.str_val("v1")?
+            let _ = vm1.arr_new()?
+            let _ = vm1.obj_new()?
+            let _ = vm1.eval("let f = fn(x) => x; f;")?
+            let _ = vm1.host_fn("stress", "echo")?
+
+            let f_str = vm2.str_val("v2")?
+            let f_arr = vm2.arr_new()?
+            let f_obj = vm2.obj_new()?
+            let f_cl = vm2.eval("let f = fn(x) => x + 1; f;")?
+            let f_fn = vm2.host_fn("stress", "echo")?
+
+            assert (match try vm1.as_str(f_str) { .Err(e) => e.message(), .Ok(_) => "" }).contains("does not belong to this VM")
+            assert (match try vm1.to_json(f_str) { .Err(e) => e.message(), .Ok(_) => "" }).contains("does not belong to this VM")
+            assert (match try vm1.arr_push(f_arr, HostValue.num(1.0)) { .Err(e) => e.message(), .Ok(_) => "" }).contains("does not belong to this VM")
+            assert failure(try vm1.obj_get(f_obj, "k")).contains("does not belong to this VM")
+            assert (match try vm1.obj_set(f_obj, "k", HostValue.num(1.0)) { .Err(e) => e.message(), .Ok(_) => "" }).contains("does not belong to this VM")
+            assert (match try vm1.retain(f_obj) { .Err(e) => e.message(), .Ok(_) => "" }).contains("does not belong to this VM")
+            assert failure(try vm1.call(f_cl, [HostValue.num(1.0)])).contains("does not belong to this VM")
+            assert failure(try vm1.call(f_fn, [])).contains("does not belong to this VM")
+            assert vm1.to_str(f_str) == "<stale>"
+            assert vm1.to_str(f_fn) == "<stale>"
+
+            // Scalars work across any VM
+            let p = compile_with("a;", ["a"])?
+            let b = Bindings.new()
+            b.inject("a", HostValue.num(55.0))
+            assert vm1.to_str(vm1.run_with(p, b)?) == "55"
+            assert vm2.to_str(vm2.run_with(p, b)?) == "55"
+        }
+
+        // 4a. root_in_scope() GC path: no double charging on success, clean rollback on failure
+        {
+            // Success path: fill cap with dead garbage so root_in_scope triggers GC
+            let vm = Vm.new(Limits { max_steps: 10000, max_memory_bytes: 128, max_call_depth: 8, max_duration_ms: 0 })
+            {
+                let s0 = vm.enter_scope()
+                defer vm.exit_scope(move s0)
+                // 24 + 56 = 80 B string + 16 B root = 96 B; on exit_scope, 80 B dead garbage remains
+                let _ = vm.str_val(repeat_str("a", 56))?
+            }
+            assert vm.memory_used() == 80u64
+            {
+                let s1 = vm.enter_scope()
+                defer vm.exit_scope(move s1)
+                // obj_new (48 B) fits in 128 - 80 = 48 B -> mem_bytes = 128 B!
+                // Then root_in_scope needs 16 B -> 128 + 16 > 128 -> triggers vm.gc()!
+                // GC frees the 80 B dead string; live should be EXACTLY 48 (obj) + 16 (1 root) = 64 B (NOT 80 B!).
+                let before_gc = vm.gc_cycles()
+                let obj = vm.obj_new()?
+                assert vm.gc_cycles() > before_gc
+                assert vm.memory_used() == 64u64
+                assert vm.to_json(obj)? == "{}"
+            }
+            vm.gc()
+            assert vm.memory_used() == 0u64
+
+            // Failure path: fill cap with LIVE retained data so root_in_scope GC cannot free enough room
+            let vm2 = Vm.new(Limits { max_steps: 10000, max_memory_bytes: 112, max_call_depth: 8, max_duration_ms: 0 })
+            let h_fill = {
+                let s0 = vm2.enter_scope()
+                defer vm2.exit_scope(move s0)
+                // 24 + 8 = 32 B string + 32 B retain handle = 64 B live after exit_scope
+                let keep = vm2.str_val("12345678")?
+                vm2.retain(keep)?
+            }
+            vm2.gc()
+            assert vm2.memory_used() == 64u64
+            {
+                let s1 = vm2.enter_scope()
+                defer vm2.exit_scope(move s1)
+                // obj_new (48 B) -> 64 + 48 = 112 B == cap; root_in_scope needs 16 B -> 128 > 112 -> GC -> still 128 > 112 -> MemoryLimit!
+                let res = try vm2.obj_new()
+                assert res is .Err(.MemoryLimit { .. })
+                // Scope root was rolled back cleanly (no leaked 16 B)
+                vm2.gc()
+                assert vm2.memory_used() == 64u64
+            }
+            vm2.release(h_fill)?
+            vm2.gc()
+            assert vm2.memory_used() == 0u64
+        }
+
+        // 4c. Extracted child from obj_get & get survives parent property overwrite / handle release until exit_scope
+        {
+            let vm = Vm.new(Limits.default())
+            let stale_child = {
+                let s = vm.enter_scope()
+                defer vm.exit_scope(move s)
+                let parent = vm.obj_new()?
+                let child = vm.obj_new()?
+                vm.obj_set(child, "msg", vm.str_val("alive")?)?
+                vm.obj_set(parent, "sub", child)?
+                // Extract child via obj_get in an inner scope, then overwrite parent.sub = null and GC!
+                let extracted = vm.obj_get(parent, "sub")?
+                vm.obj_set(parent, "sub", HostValue.null())?
+                vm.gc()
+                assert vm.as_str(vm.obj_get(extracted, "msg")?)? == "alive"
+
+                // Also test vm.get(h) + vm.release(h) + vm.gc()
+                let h = vm.retain(vm.str_val("from-handle")?)?
+                let got = vm.get(h)?
+                vm.release(h)?
+                vm.gc()
+                assert vm.as_str(got)? == "from-handle"
+                extracted
+            }
+            vm.gc()
+            assert (try vm.obj_get(stale_child, "msg")) is .Err(_)
+        }
+
+        // 5. Conditional collection (Vm.gc_if_grown) respects surviving live working set
+        {
+            let vm = Vm.new(Limits.default())
+            let h_live = {
+                let s = vm.enter_scope()
+                defer vm.exit_scope(move s)
+                // ~20 KiB surviving live working set
+                let big = vm.str_val(repeat_str("L", 20000))?
+                vm.retain(big)?
+            }
+            vm.gc()
+            let base = vm.memory_used()
+            assert base >= 20000u64
+            // Even though memory_used() > 4096, new garbage is 0 so gc_if_grown(4096) does NOT thrash!
+            assert !vm.gc_if_grown(4096u64)
+            // Allocate ~1 KiB of garbage (< 4096 B headroom) -> still no collection
+            {
+                let s = vm.enter_scope()
+                defer vm.exit_scope(move s)
+                let _ = vm.str_val(repeat_str("g", 1000))?
+            }
+            assert !vm.gc_if_grown(4096u64)
+            // Allocate another ~4 KiB of garbage (total > 4096 B above base) -> collects!
+            {
+                let s = vm.enter_scope()
+                defer vm.exit_scope(move s)
+                let _ = vm.str_val(repeat_str("g", 4000))?
+            }
+            assert vm.gc_if_grown(4096u64)
+            assert vm.memory_used() == base
+            // Live working set survived intact
+            {
+                let s = vm.enter_scope()
+                defer vm.exit_scope(move s)
+                assert vm.as_str(vm.get(h_live)?)?.len() == 20000u64
+            }
+            vm.release(h_live)?
+            vm.gc()
+            assert vm.memory_used() == 0u64
+        }
     }
 }

@@ -6,12 +6,12 @@ namespace runnable
 pub struct HostCall {
     pub module: str,
     pub name: str,
-    pub args: Vec<Value>,
+    pub args: Vec<HostValue>,
 }
 
 /// What a VM asks of its embedder. Provide a layer around code that runs scripts.
 pub service Host default Host.Strict {
-    fn call(_call: HostCall, mut _vm: Vm) -> Value fails { EsError } { Value.Null }
+    fn call(_call: HostCall, mut _vm: Vm) -> HostValue fails { EsError } { HostValue.null() }
 }
 
 /// Default host: mounted functions return null unless overridden by a host layer.

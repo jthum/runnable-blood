@@ -60,20 +60,37 @@ pub fn EsError.message(e: EsError) -> str {
     }
 }
 
+/// Host-facing value handle carrying deterministic 64-bit VM ownership
+/// (`owner == 0` for VM-independent scalars; `owner == vm.id` for VM-owned values).
+/// Internal script execution uses the 16-byte `Value` without ownership checks.
+@derive(Copy)
+pub struct HostValue {
+    priv owner: u64,
+    priv raw: Value,
+}
+
+pub fn HostValue.null() -> HostValue { HostValue { owner: 0u64, raw: Value.Null } }
+pub fn HostValue.bool(b: bool) -> HostValue { HostValue { owner: 0u64, raw: Value.Bool(b) } }
+pub fn HostValue.num(n: f64) -> HostValue { HostValue { owner: 0u64, raw: Value.Num(n) } }
+pub fn HostValue.is_null(v: HostValue) -> bool { v.raw is .Null }
+pub fn HostValue.as_bool(v: HostValue) -> Option<bool> { if v.raw is .Bool(b) { .Some(b) } else { .None } }
+pub fn HostValue.as_num(v: HostValue) -> Option<f64> { if v.raw is .Num(n) { .Some(n) } else { .None } }
+pub fn HostValue.type_name(v: HostValue) -> str { v.raw.type_name() }
+
 pub struct Bindings {
-    pub values: Vec<(str, Value)>,
-    pub deps: Vec<(str, Value)>,
+    pub values: Vec<(str, HostValue)>,
+    pub deps: Vec<(str, HostValue)>,
 }
 
 pub fn Bindings.new() -> Bindings {
     Bindings { values: [], deps: [] }
 }
 
-pub fn Bindings.inject(mut b: Bindings, move name: str, val: Value) {
+pub fn Bindings.inject(mut b: Bindings, move name: str, val: HostValue) {
     b.values.push((move name, val))
 }
 
-pub fn Bindings.provide(mut b: Bindings, move dep: str, val: Value) {
+pub fn Bindings.provide(mut b: Bindings, move dep: str, val: HostValue) {
     b.deps.push((move dep, val))
 }
 
@@ -86,7 +103,7 @@ pub enum Value {
     Array(u32, u32),
     Object(u32, u32),
     Closure(u32, u32),
-    HostFn(u32, u32),
+    HostFn(u32),
     JsonGlobal,
     ObjectGlobal,
     MathGlobal,
@@ -148,6 +165,22 @@ priv fn ObjectObj.reindex(mut o: ObjectObj) {
 }
 
 pub const DEAD_PROTO: u32 = 4294967295u32
+pub const MAX_LIVE_GEN: u32 = 4294967293u32
+pub const RETIRED_GEN: u32 = 4294967294u32
+
+pub fn Value.is_heap(v: Value) -> bool {
+    match v {
+        .Str(_, _) | .Array(_, _) | .Object(_, _) | .Closure(_, _) => true,
+        _ => false,
+    }
+}
+
+pub fn Value.is_vm_owned(v: Value) -> bool {
+    match v {
+        .Str(_, _) | .Array(_, _) | .Object(_, _) | .Closure(_, _) | .HostFn(_) => true,
+        _ => false,
+    }
+}
 
 pub struct ClosureObj {
     pub proto_id: u32,
@@ -167,13 +200,12 @@ pub struct Heap {
     pub free_arrays: Vec<u32>,
     pub free_objects: Vec<u32>,
     pub free_closures: Vec<u32>,
-    pub gen_seed: u32,
     pub mem_bytes: u64,
     pub max_memory_bytes: u64,
     pub gc_cycles: u64,
 }
 
-pub fn Heap.new(max_memory_bytes: u64, gen_seed: u32) -> Heap {
+pub fn Heap.new(max_memory_bytes: u64) -> Heap {
     Heap {
         strings: [],
         arrays: [],
@@ -187,7 +219,6 @@ pub fn Heap.new(max_memory_bytes: u64, gen_seed: u32) -> Heap {
         free_arrays: [],
         free_objects: [],
         free_closures: [],
-        gen_seed: gen_seed | 1u32,
         mem_bytes: 0,
         max_memory_bytes: max_memory_bytes,
         gc_cycles: 0,
@@ -200,7 +231,6 @@ pub fn Heap.is_live(h: Heap, v: Value) -> bool {
         .Array(id, g) => id.to_u64() < h.arr_gens.len() && (g & 1u32) == 1u32 && h.arr_gens[id.to_u64()] == g,
         .Object(id, g) => id.to_u64() < h.obj_gens.len() && (g & 1u32) == 1u32 && h.obj_gens[id.to_u64()] == g,
         .Closure(id, g) => id.to_u64() < h.cl_gens.len() && (g & 1u32) == 1u32 && h.cl_gens[id.to_u64()] == g && h.closures[id.to_u64()].proto_id != DEAD_PROTO,
-        .HostFn(_, g) => g == h.gen_seed,
         _ => true,
     }
 }
@@ -219,13 +249,13 @@ pub fn Heap.alloc_str(mut h: Heap, move s: str) -> Value fails { EsError } {
     if h.free_strings.len() > 0u64 {
         let id = h.free_strings.pop() catch { std.NotFound => 0u32 }
         let u = id.to_u64()
-        let g = (h.str_gens[u] + 1u32) | 1u32
+        let g = h.str_gens[u] + 1u32
         h.str_gens.set(u, g) catch { std.NotFound => () }
         h.strings.set(u, move s) catch { std.NotFound => () }
         return Value.Str(id, g)
     }
     let id = h.strings.len().to_u32()
-    let g = h.gen_seed
+    let g = 1u32
     h.strings.push(move s)
     h.str_gens.push(g)
     Value.Str(id, g)
@@ -237,13 +267,13 @@ pub fn Heap.alloc_array(mut h: Heap, move items: Vec<Value>) -> Value fails { Es
     if h.free_arrays.len() > 0u64 {
         let id = h.free_arrays.pop() catch { std.NotFound => 0u32 }
         let u = id.to_u64()
-        let g = (h.arr_gens[u] + 1u32) | 1u32
+        let g = h.arr_gens[u] + 1u32
         h.arr_gens.set(u, g) catch { std.NotFound => () }
         h.arrays.set(u, ArrayObj { items: move items }) catch { std.NotFound => () }
         return Value.Array(id, g)
     }
     let id = h.arrays.len().to_u32()
-    let g = h.gen_seed
+    let g = 1u32
     h.arrays.push(ArrayObj { items: move items })
     h.arr_gens.push(g)
     Value.Array(id, g)
@@ -254,13 +284,13 @@ pub fn Heap.alloc_object(mut h: Heap) -> Value fails { EsError } {
     if h.free_objects.len() > 0u64 {
         let id = h.free_objects.pop() catch { std.NotFound => 0u32 }
         let u = id.to_u64()
-        let g = (h.obj_gens[u] + 1u32) | 1u32
+        let g = h.obj_gens[u] + 1u32
         h.obj_gens.set(u, g) catch { std.NotFound => () }
         h.objects.set(u, ObjectObj { keys: [], vals: [] }) catch { std.NotFound => () }
         return Value.Object(id, g)
     }
     let id = h.objects.len().to_u32()
-    let g = h.gen_seed
+    let g = 1u32
     h.objects.push(ObjectObj { keys: [], vals: [] })
     h.obj_gens.push(g)
     Value.Object(id, g)
@@ -272,13 +302,13 @@ pub fn Heap.alloc_closure(mut h: Heap, proto_id: u32, move captures: Vec<Value>)
     if h.free_closures.len() > 0u64 {
         let id = h.free_closures.pop() catch { std.NotFound => 0u32 }
         let u = id.to_u64()
-        let g = (h.cl_gens[u] + 1u32) | 1u32
+        let g = h.cl_gens[u] + 1u32
         h.cl_gens.set(u, g) catch { std.NotFound => () }
         h.closures.set(u, ClosureObj { proto_id: proto_id, captures: move captures }) catch { std.NotFound => () }
         return Value.Closure(id, g)
     }
     let id = h.closures.len().to_u32()
-    let g = h.gen_seed
+    let g = 1u32
     h.closures.push(ClosureObj { proto_id: proto_id, captures: move captures })
     h.cl_gens.push(g)
     Value.Closure(id, g)
@@ -446,11 +476,16 @@ pub fn Heap.mark_sweep(mut h: Heap, move roots: Vec<Value>) {
         if m_str[i] {
             live_bytes += 24u64 + h.strings[i].len()
         } else {
-            if (h.str_gens[i] & 1u32) == 1u32 {
-                h.str_gens.set(i, h.str_gens[i] + 1u32) catch { std.NotFound => () }
-            }
+            let g = h.str_gens[i]
             h.strings.set(i, "") catch { std.NotFound => () }
-            h.free_strings.push(i.to_u32())
+            if g >= MAX_LIVE_GEN {
+                h.str_gens.set(i, RETIRED_GEN) catch { std.NotFound => () }
+            } else {
+                if (g & 1u32) == 1u32 {
+                    h.str_gens.set(i, g + 1u32) catch { std.NotFound => () }
+                }
+                h.free_strings.push(i.to_u32())
+            }
         }
         continue(i + 1u64)
     }
@@ -461,11 +496,16 @@ pub fn Heap.mark_sweep(mut h: Heap, move roots: Vec<Value>) {
         if m_arr[i] {
             live_bytes += 32u64 + h.arrays[i].items.len() * 16u64
         } else {
-            if (h.arr_gens[i] & 1u32) == 1u32 {
-                h.arr_gens.set(i, h.arr_gens[i] + 1u32) catch { std.NotFound => () }
-            }
+            let g = h.arr_gens[i]
             h.arrays[i].items.clear()
-            h.free_arrays.push(i.to_u32())
+            if g >= MAX_LIVE_GEN {
+                h.arr_gens.set(i, RETIRED_GEN) catch { std.NotFound => () }
+            } else {
+                if (g & 1u32) == 1u32 {
+                    h.arr_gens.set(i, g + 1u32) catch { std.NotFound => () }
+                }
+                h.free_arrays.push(i.to_u32())
+            }
         }
         continue(i + 1u64)
     }
@@ -483,13 +523,18 @@ pub fn Heap.mark_sweep(mut h: Heap, move roots: Vec<Value>) {
                 continue(k + 1u64)
             }
         } else {
-            if (h.obj_gens[i] & 1u32) == 1u32 {
-                h.obj_gens.set(i, h.obj_gens[i] + 1u32) catch { std.NotFound => () }
-            }
+            let g = h.obj_gens[i]
             h.objects[i].keys.clear()
             h.objects[i].vals.clear()
             if h.objects[i].index.len() > 0u64 { h.objects[i].index = [] }
-            h.free_objects.push(i.to_u32())
+            if g >= MAX_LIVE_GEN {
+                h.obj_gens.set(i, RETIRED_GEN) catch { std.NotFound => () }
+            } else {
+                if (g & 1u32) == 1u32 {
+                    h.obj_gens.set(i, g + 1u32) catch { std.NotFound => () }
+                }
+                h.free_objects.push(i.to_u32())
+            }
         }
         continue(i + 1u64)
     }
@@ -500,12 +545,17 @@ pub fn Heap.mark_sweep(mut h: Heap, move roots: Vec<Value>) {
         if m_cl[i] {
             live_bytes += 32u64 + h.closures[i].captures.len() * 16u64
         } else {
-            if (h.cl_gens[i] & 1u32) == 1u32 {
-                h.cl_gens.set(i, h.cl_gens[i] + 1u32) catch { std.NotFound => () }
-            }
+            let g = h.cl_gens[i]
             h.closures[i].proto_id = DEAD_PROTO
             h.closures[i].captures.clear()
-            h.free_closures.push(i.to_u32())
+            if g >= MAX_LIVE_GEN {
+                h.cl_gens.set(i, RETIRED_GEN) catch { std.NotFound => () }
+            } else {
+                if (g & 1u32) == 1u32 {
+                    h.cl_gens.set(i, g + 1u32) catch { std.NotFound => () }
+                }
+                h.free_closures.push(i.to_u32())
+            }
         }
         continue(i + 1u64)
     }
@@ -523,13 +573,13 @@ pub fn Value.type_name(v: Value) -> str {
         .Str(_, _) => "string",
         .Array(_, _) => "array",
         .Object(_, _) | .ObjectGlobal | .JsonGlobal | .MathGlobal => "object",
-        .Closure(_, _) | .HostFn(_, _) | .TypeFn => "function",
+        .Closure(_, _) | .HostFn(_) | .TypeFn => "function",
     }
 }
 
 pub fn Value.json_omitted(v: Value) -> bool {
     match v {
-        .Closure(_, _) | .HostFn(_, _) | .ObjectGlobal | .JsonGlobal | .MathGlobal | .TypeFn => true,
+        .Closure(_, _) | .HostFn(_) | .ObjectGlobal | .JsonGlobal | .MathGlobal | .TypeFn => true,
         _ => false,
     }
 }
@@ -558,7 +608,7 @@ pub fn Value.strict_eq(a: Value, b: Value, h: Heap) -> bool {
         .Array(x, gx) => if b is .Array(y, gy) { x == y && gx == gy } else { false },
         .Object(x, gx) => if b is .Object(y, gy) { x == y && gx == gy } else { false },
         .Closure(x, gx) => if b is .Closure(y, gy) { x == y && gx == gy } else { false },
-        .HostFn(x, gx) => if b is .HostFn(y, gy) { x == y && gx == gy } else { false },
+        .HostFn(x) => if b is .HostFn(y) { x == y } else { false },
         .JsonGlobal => b is .JsonGlobal,
         .ObjectGlobal => b is .ObjectGlobal,
         .MathGlobal => b is .MathGlobal,
@@ -684,7 +734,7 @@ priv fn Value.scalar_str(v: Value, h: Heap) -> str {
         .Array(_, _) => "",
         .Object(_, _) => "[object Object]",
         .Closure(_, _) => "[Function]",
-        .HostFn(_, _) => "[HostFunction]",
+        .HostFn(_) => "[HostFunction]",
         .JsonGlobal => "[object JSON]",
         .ObjectGlobal => "[Function: Object]",
         .MathGlobal => "[object Math]",

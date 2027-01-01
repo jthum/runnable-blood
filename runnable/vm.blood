@@ -105,6 +105,7 @@ pub struct Vm {
     priv in_host: bool = false,
     priv gc_stress: bool = false,
     priv gc_at: u64 = 0,
+    priv live_after_gc: u64 = 0,
     priv id: u64,
     priv retained: Vec<Retained>,
     priv free_retained: Vec<u64>,
@@ -126,10 +127,9 @@ pub struct Vm {
 
 pub fn Vm.new(limits: Limits) -> Vm {
     let vid = std.sync.next_unique_id()
-    let seed = ((vid * 2654435761u64) & 0xFFFFFFFFu64).to_u32() | 1u32
     Vm {
         limits: limits,
-        heap: Heap.new(limits.max_memory_bytes, seed),
+        heap: Heap.new(limits.max_memory_bytes),
         steps: 0,
         deadline_ns: 0,
         id: vid,
@@ -149,10 +149,39 @@ pub fn Vm.new(limits: Limits) -> Vm {
     }
 }
 
+priv fn Vm.wrap_host(vm: Vm, raw: Value) -> HostValue {
+    HostValue { owner: if raw.is_vm_owned() { vm.id } else { 0u64 }, raw: raw }
+}
+
+priv fn Vm.unwrap_host(vm: Vm, v: HostValue) -> Value fails { EsError } {
+    let raw = v.raw
+    if raw.is_vm_owned() {
+        if v.owner != vm.id {
+            fail vm.rt_err("value does not belong to this VM")
+        }
+        if raw is .HostFn(id) {
+            if id.to_u64() >= vm.host_fns.len() {
+                fail vm.rt_err("stale or invalid host function")
+            }
+        } else if !vm.heap.is_live(raw) {
+            fail vm.rt_err("stale value (collected or retired)")
+        }
+    }
+    raw
+}
+
+priv fn Vm.is_live_host(vm: Vm, v: HostValue) -> bool {
+    let raw = v.raw
+    if !raw.is_vm_owned() { return true }
+    if v.owner != vm.id { return false }
+    if raw is .HostFn(id) { return id.to_u64() < vm.host_fns.len() }
+    vm.heap.is_live(raw)
+}
+
 /// Interns a host function value identified by (module, name).
-pub fn Vm.host_fn(mut vm: Vm, move module: str, move name: str) -> Value fails { EsError } {
+pub fn Vm.host_fn(mut vm: Vm, move module: str, move name: str) -> HostValue fails { EsError } {
     let hid = vm.intern_host_fn(module, move name)?
-    Value.HostFn(hid, vm.heap.gen_seed)
+    vm.wrap_host(Value.HostFn(hid))
 }
 
 /// Opens a temporary host rooting scope. Heap values constructed by the host
@@ -165,11 +194,11 @@ pub fn Vm.enter_scope(mut vm: Vm) -> Scope {
 }
 
 /// Closes a temporary host rooting scope and refunds its root storage accounting.
+/// Traps on wrong-VM or out-of-order closure so roots can never be silently stranded.
 pub fn Vm.exit_scope(mut vm: Vm, move s: Scope) {
     let Scope { owner, mark, depth } = move s
-    if owner != vm.id || vm.scope_marks.len() == 0u64 || depth != vm.scope_marks.len() {
-        return
-    }
+    assert owner == vm.id
+    assert vm.scope_marks.len() > 0u64 && depth == vm.scope_marks.len()
     let _ = vm.scope_marks.pop() catch { std.NotFound => 0u64 }
     let cur = vm.scope_roots.len()
     if cur > mark {
@@ -188,28 +217,35 @@ pub fn Vm.exit_scope(mut vm: Vm, move s: Scope) {
     }
 }
 
+priv fn Vm.require_scope(vm: Vm) fails { EsError } {
+    if vm.scope_marks.len() == 0u64 {
+        fail vm.rt_err("host heap value requires an active scope (call vm.enter_scope())")
+    }
+}
+
 priv fn Vm.root_in_scope(mut vm: Vm, v: Value) fails { EsError } {
-    if vm.scope_marks.len() == 0u64 { return }
-    match v {
-        .Str(_, _) | .Array(_, _) | .Object(_, _) | .Closure(_, _) => {
-            vm.scope_roots.push(v)
-            if vm.heap.mem_bytes + SCOPE_ROOT_COST > vm.heap.max_memory_bytes {
-                vm.gc()
-            }
-            match try vm.heap.charge(SCOPE_ROOT_COST) {
-                .Ok(_) => (),
-                .Err(e) => {
-                    let _ = vm.scope_roots.pop() catch { std.NotFound => Value.Null }
-                    fail e
-                }
-            }
-        }
-        _ => (),
+    if !v.is_heap() { return }
+    vm.require_scope()?
+    if vm.heap.mem_bytes + SCOPE_ROOT_COST <= vm.heap.max_memory_bytes {
+        vm.heap.mem_bytes += SCOPE_ROOT_COST
+        vm.scope_roots.push(v)
+        return
+    }
+    // Push v first so v survives GC; Vm.gc() recalculates mem_bytes including
+    // the updated scope_roots.len() * SCOPE_ROOT_COST (no double charge).
+    vm.scope_roots.push(v)
+    vm.gc()
+    if vm.heap.mem_bytes > vm.heap.max_memory_bytes {
+        let _ = vm.scope_roots.pop() catch { std.NotFound => Value.Null }
+        let over = vm.heap.mem_bytes
+        vm.heap.mem_bytes = if over >= SCOPE_ROOT_COST { over - SCOPE_ROOT_COST } else { 0u64 }
+        fail EsError.MemoryLimit { used: over, limit: vm.heap.max_memory_bytes }
     }
 }
 
 /// Builds an ordinary Runnable object populated with host function values for a namespace.
-pub fn Vm.namespace(mut vm: Vm, module: str, names: Vec<str>) -> Value fails { EsError } {
+pub fn Vm.namespace(mut vm: Vm, module: str, names: Vec<str>) -> HostValue fails { EsError } {
+    vm.require_scope()?
     let obj = {
         let s = vm.enter_scope()
         defer vm.exit_scope(move s)
@@ -221,7 +257,7 @@ pub fn Vm.namespace(mut vm: Vm, module: str, names: Vec<str>) -> Value fails { E
         }
         o
     }
-    vm.root_in_scope(obj)?
+    vm.root_in_scope(obj.raw)?
     obj
 }
 
@@ -241,10 +277,10 @@ pub fn Vm.set_limits(mut vm: Vm, limits: Limits) {
 
 /// Constructs a recoverable application failure carrying a script value (e.g. a
 /// structured error object) that enclosing `else` recovery blocks can inspect.
-pub fn Vm.fail_app(mut vm: Vm, val: Value) -> EsError {
-    if vm.heap.is_live(val) {
-        vm.pending_fail = .Some(val)
-        EsError.AppFail { msg: val.to_str(vm.heap) }
+pub fn Vm.fail_app(mut vm: Vm, val: HostValue) -> EsError {
+    if vm.is_live_host(val) {
+        vm.pending_fail = .Some(val.raw)
+        EsError.AppFail { msg: val.raw.to_str(vm.heap) }
     } else {
         vm.pending_fail = .None
         EsError.AppFail { msg: "<stale>" }
@@ -252,24 +288,26 @@ pub fn Vm.fail_app(mut vm: Vm, val: Value) -> EsError {
 }
 
 /// Keeps 'v' alive until the returned handle is released.
-pub fn Vm.retain(mut vm: Vm, v: Value) -> Handle fails { EsError } {
-    vm.check_value(v)?
+pub fn Vm.retain(mut vm: Vm, v: HostValue) -> Handle fails { EsError } {
+    let raw = vm.unwrap_host(v)?
     vm.heap.charge(RETAIN_COST)?
     if vm.free_retained.len() > 0u64 {
         let slot = vm.free_retained.pop() ?? 0u64
-        vm.retained[slot].val = v
+        vm.retained[slot].val = raw
         vm.retained[slot].live = true
         return Handle { owner: vm.id, slot: slot, generation: vm.retained[slot].generation }
     }
-    vm.retained.push(Retained { val: v, generation: 0, live: true })
+    vm.retained.push(Retained { val: raw, generation: 0, live: true })
     Handle { owner: vm.id, slot: vm.retained.len() - 1u64, generation: 0 }
 }
 
-/// The value behind a live handle. Like any raw Value, it is only good until the
-/// next VM run or collection.
-pub fn Vm.get(vm: Vm, h: Handle) -> Value fails { EsError } {
+/// The value behind a live handle. Heap-backed values require an active Scope
+/// and are rooted in it so they remain valid even if the handle is later released.
+pub fn Vm.get(mut vm: Vm, h: Handle) -> HostValue fails { EsError } {
     vm.check_handle(h)?
-    vm.retained[h.slot].val
+    let v = vm.retained[h.slot].val
+    vm.root_in_scope(v)?
+    vm.wrap_host(v)
 }
 
 /// Lets the collector reclaim the value behind 'h'. The handle is invalid afterwards.
@@ -289,14 +327,7 @@ priv fn Vm.check_handle(vm: Vm, h: Handle) fails { EsError } {
     }
 }
 
-// Rejects stale, collected, reused, or foreign-VM values at the host boundary.
-priv fn Vm.check_value(vm: Vm, v: Value) fails { EsError } {
-    let known = match v {
-        .HostFn(id, g) => id.to_u64() < vm.host_fns.len() && g == vm.heap.gen_seed,
-        _ => vm.heap.is_live(v),
-    }
-    if !known { fail vm.rt_err("stale or foreign value (collected, reused, or does not belong to this VM)") }
-}
+
 
 pub fn Vm.memory_used(vm: Vm) -> u64 {
     vm.heap.mem_bytes
@@ -380,16 +411,52 @@ pub fn Vm.gc(mut vm: Vm) {
     // Leave headroom above what survived, so a mostly live heap is not rescanned
     // at every safepoint.
     let live = vm.heap.mem_bytes
+    vm.live_after_gc = live
     let cap = vm.limits.max_memory_bytes
     let headroom = if live < cap { (cap - live) / 2u64 } else { 0u64 }
     let floor = cap / 32u64
     vm.gc_at = live + if headroom > floor { headroom } else { floor }
 }
 
+/// Conditionally collects when VM-accounted memory has grown by at least
+/// `headroom_bytes` above the surviving live working set from the last GC.
+/// Returns `true` if a collection ran (e.g. `vm.gc_if_grown(65536)`).
+pub fn Vm.gc_if_grown(mut vm: Vm, headroom_bytes: u64) -> bool {
+    if vm.heap.mem_bytes >= vm.live_after_gc && vm.heap.mem_bytes - vm.live_after_gc >= headroom_bytes {
+        vm.gc()
+        return true
+    }
+    false
+}
+
 /// Test-only GC stress toggle: forces collection at permitted allocation
 /// boundaries. Dead-stripped by LTO in shipped builds that never enable it.
 pub fn Vm.set_gc_stress(mut vm: Vm, enabled: bool) {
     vm.gc_stress = enabled
+}
+
+// Test-only helper (private to namespace runnable) to place a slot's generation
+// counter near exhaustion for deterministic retirement tests. Zero cost in shipped builds.
+priv fn Vm.set_slot_gen_for_test(mut vm: Vm, v: HostValue, gen: u32) -> HostValue {
+    match v.raw {
+        .Str(id, _) => {
+            vm.heap.str_gens.set(id.to_u64(), gen) catch { std.NotFound => () }
+            vm.wrap_host(Value.Str(id, gen))
+        }
+        .Array(id, _) => {
+            vm.heap.arr_gens.set(id.to_u64(), gen) catch { std.NotFound => () }
+            vm.wrap_host(Value.Array(id, gen))
+        }
+        .Object(id, _) => {
+            vm.heap.obj_gens.set(id.to_u64(), gen) catch { std.NotFound => () }
+            vm.wrap_host(Value.Object(id, gen))
+        }
+        .Closure(id, _) => {
+            vm.heap.cl_gens.set(id.to_u64(), gen) catch { std.NotFound => () }
+            vm.wrap_host(Value.Closure(id, gen))
+        }
+        _ => v,
+    }
 }
 
 priv fn Vm.maybe_gc(mut vm: Vm) {
@@ -447,73 +514,78 @@ priv fn Vm.rt_err(vm: Vm, move msg: str) -> EsError {
 
 // --- Clean Host Value Helpers ---
 
-pub fn Vm.str_val(mut vm: Vm, move s: str) -> Value fails { EsError } {
+pub fn Vm.str_val(mut vm: Vm, move s: str) -> HostValue fails { EsError } {
+    vm.require_scope()?
     vm.make_room(24u64 + s.len())
     let v = vm.heap.alloc_str(move s)?
     vm.root_in_scope(v)?
-    v
+    vm.wrap_host(v)
 }
 
-pub fn Vm.obj_new(mut vm: Vm) -> Value fails { EsError } {
+pub fn Vm.obj_new(mut vm: Vm) -> HostValue fails { EsError } {
+    vm.require_scope()?
     vm.make_room(48u64)
     let v = vm.heap.alloc_object()?
     vm.root_in_scope(v)?
-    v
+    vm.wrap_host(v)
 }
 
-pub fn Vm.obj_set(mut vm: Vm, obj: Value, move key: str, val: Value) fails { EsError } {
-    vm.check_value(obj)?
-    if obj is .Object(id, _) {
-        vm.check_value(val)?
-        vm.heap.obj_set(id, move key, val)?
+pub fn Vm.obj_set(mut vm: Vm, obj: HostValue, move key: str, val: HostValue) fails { EsError } {
+    let raw_obj = vm.unwrap_host(obj)?
+    if raw_obj is .Object(id, _) {
+        let raw_val = vm.unwrap_host(val)?
+        vm.heap.obj_set(id, move key, raw_val)?
     } else {
         fail vm.rt_err("obj_set called on non-object")
     }
 }
 
-pub fn Vm.obj_get(vm: Vm, obj: Value, key: str) -> Value fails { EsError } {
-    vm.check_value(obj)?
-    if obj is .Object(id, _) {
-        vm.heap.obj_get(id, key)
+pub fn Vm.obj_get(mut vm: Vm, obj: HostValue, key: str) -> HostValue fails { EsError } {
+    let raw_obj = vm.unwrap_host(obj)?
+    if raw_obj is .Object(id, _) {
+        let v = vm.heap.obj_get(id, key)
+        vm.root_in_scope(v)?
+        vm.wrap_host(v)
     } else {
         fail vm.rt_err("obj_get called on non-object")
     }
 }
 
-pub fn Vm.arr_new(mut vm: Vm) -> Value fails { EsError } {
+pub fn Vm.arr_new(mut vm: Vm) -> HostValue fails { EsError } {
+    vm.require_scope()?
     vm.make_room(32u64)
     let v = vm.heap.alloc_array([])?
     vm.root_in_scope(v)?
-    v
+    vm.wrap_host(v)
 }
 
-pub fn Vm.arr_push(mut vm: Vm, arr: Value, val: Value) fails { EsError } {
-    vm.check_value(arr)?
-    if arr is .Array(id, _) {
-        vm.check_value(val)?
-        vm.heap.arr_push(id, val)?
+pub fn Vm.arr_push(mut vm: Vm, arr: HostValue, val: HostValue) fails { EsError } {
+    let raw_arr = vm.unwrap_host(arr)?
+    if raw_arr is .Array(id, _) {
+        let raw_val = vm.unwrap_host(val)?
+        vm.heap.arr_push(id, raw_val)?
     } else {
         fail vm.rt_err("arr_push called on non-array")
     }
 }
 
-pub fn Vm.as_str(vm: Vm, v: Value) -> str fails { EsError } {
-    vm.check_value(v)?
-    if v is .Str(id, _) {
+pub fn Vm.as_str(vm: Vm, v: HostValue) -> str fails { EsError } {
+    let raw = vm.unwrap_host(v)?
+    if raw is .Str(id, _) {
         vm.heap.get_str(id)
     } else {
         fail vm.rt_err("expected string value")
     }
 }
 
-pub fn Vm.to_str(vm: Vm, v: Value) -> str {
-    if !vm.heap.is_live(v) { return "<stale>" }
-    v.to_str(vm.heap)
+pub fn Vm.to_str(vm: Vm, v: HostValue) -> str {
+    if !vm.is_live_host(v) { return "<stale>" }
+    v.raw.to_str(vm.heap)
 }
 
-pub fn Vm.to_json(vm: Vm, v: Value) -> str fails { EsError } {
-    vm.check_value(v)?
-    json_stringify_depth(v, vm.heap, 0u64)?
+pub fn Vm.to_json(vm: Vm, v: HostValue) -> str fails { EsError } {
+    let raw = vm.unwrap_host(v)?
+    json_stringify_depth(raw, vm.heap, 0u64)?
 }
 
 // --- Internal Stack / Program Helpers ---
@@ -715,7 +787,7 @@ priv fn Vm.call_host(mut vm: Vm, hid: u32, arg_start: u64, argc: u64) -> HostOut
     let call = HostCall {
         module: vm.host_fns[hid.to_u64()].mod_name.clone(),
         name: vm.host_fns[hid.to_u64()].fn_name.clone(),
-        args: vm.stack_args(arg_start, argc),
+        args: vm.stack_host_args(arg_start, argc),
     }
     vm.in_host = true
     defer vm.leave_host()
@@ -735,9 +807,9 @@ priv fn Vm.call_host(mut vm: Vm, hid: u32, arg_start: u64, argc: u64) -> HostOut
             fail e
         }
     }
-    vm.check_value(res)?
+    let raw_res = vm.unwrap_host(res)?
     vm.check_deadline()?
-    HostOut { val: res, failed: false }
+    HostOut { val: raw_res, failed: false }
 }
 
 priv fn Vm.leave_host(mut vm: Vm) { vm.in_host = false }
@@ -816,7 +888,7 @@ priv fn Vm.invoke_value(
             vm.push_closure_frame(cid, argc)?
             vm.exec_loop(depth)?
         }
-        .HostFn(hid, _) => {
+        .HostFn(hid) => {
             let start = vm.stack.len()
             vm.stack.append_move(move args)
             let ho = vm.call_host(hid, start, argc)?
@@ -1101,6 +1173,14 @@ priv fn Vm.hold(mut vm: Vm, slot: u64, v: Value) {
 }
 
 // Copies argc values from the value stack starting at arg_start into an owned Vec.
+priv fn Vm.stack_host_args(vm: Vm, arg_start: u64, argc: u64) -> Vec<HostValue> {
+    let args: Vec<HostValue> = []
+    for i in 0..argc {
+        args.push(vm.wrap_host(vm.stack[arg_start + i]))
+    }
+    args
+}
+
 priv fn Vm.stack_args(vm: Vm, arg_start: u64, argc: u64) -> Vec<Value> {
     let args: Vec<Value> = []
     loop (i: u64 = 0) {
@@ -1968,7 +2048,7 @@ priv fn Vm.exec_loop(
                     vm.truncate_stack(start - 1u64)
                     vm.push(s)
                 }
-                .HostFn(hid, _) => {
+                .HostFn(hid) => {
                     let start = vm.stack.len() - argc
                     let ho = vm.call_host(hid, start, argc)?
                     if ho.failed {
@@ -1993,7 +2073,7 @@ priv fn Vm.exec_loop(
                 let resolved = if vm.protos[proto_id.to_u64()].chunk.consts.get_view(cid.to_u64()) is .Some(cv) {
                     if cv is .Str(method) {
                         let fn_val = vm.heap.obj_get(oid, method)
-                        if fn_val is .Closure(_, _) || fn_val is .HostFn(_, _) { fn_val } else { Value.Null }
+                        if fn_val is .Closure(_, _) || fn_val is .HostFn(_) { fn_val } else { Value.Null }
                     } else { Value.Null }
                 } else { Value.Null }
                 vm.hold(vm.stack.len() - 1u64, resolved)
@@ -2012,7 +2092,7 @@ priv fn Vm.exec_loop(
                 vm.push_closure_frame(clid, argc)?
                 continue()
             }
-            if recv is .HostFn(hid, _) {
+            if recv is .HostFn(hid) {
                 let ho = vm.call_host(hid, start, argc)?
                 if ho.failed {
                     let _ = vm.raise_failure(ho.val)?
@@ -2031,7 +2111,7 @@ priv fn Vm.exec_loop(
                         continue()
                     }
                 }
-                if vm.stack[start] is .HostFn(cb_hid, _) {
+                if vm.stack[start] is .HostFn(cb_hid) {
                     let before = vm.iters.len()
                     if vm.try_start_array_iter(mid, aid, cb_hid, true, start, argc)? {
                         if vm.iters.len() > before {
@@ -2146,7 +2226,7 @@ priv fn Vm.run_top(mut vm: Vm, callee: Value, move args: Vec<Value>) -> Value ne
 }
 
 // Last injected value wins. Searches newest to oldest and stops at the first match.
-priv fn find_binding(entries: Vec<(str, Value)>, name: str) -> Option<Value> {
+priv fn find_binding(entries: Vec<(str, HostValue)>, name: str) -> Option<HostValue> {
     loop (i: u64 = entries.len()) {
         if i == 0u64 { break .None }
         let k = i - 1u64
@@ -2162,16 +2242,14 @@ priv fn Vm.resolve_entry_args(vm: Vm, prog: Program, bindings: Bindings) -> Vec<
         let .Some(v) = find_binding(bindings.deps, dep) else {
             fail EsError.DependencyDenied { dependency: dep.clone() }
         }
-        vm.check_value(v)?
-        args.push(v)
+        args.push(vm.unwrap_host(v)?)
     }
     for i in 0..prog.bindings.len() {
         let name = prog.bindings[i]
         let .Some(v) = find_binding(bindings.values, name) else {
             fail EsError.MissingBinding { name: name.clone() }
         }
-        vm.check_value(v)?
-        args.push(v)
+        args.push(vm.unwrap_host(v)?)
     }
     args
 }
@@ -2210,7 +2288,7 @@ priv fn Vm.run_entry(mut vm: Vm, slot_id: u32, cacheable: bool, freshly_loaded: 
 }
 
 /// Compiles and runs a script with no host bindings or dependencies.
-pub fn Vm.eval(mut vm: Vm, source: str) -> Value needs { std.sys.Clock, Host } fails { EsError } {
+pub fn Vm.eval(mut vm: Vm, source: str) -> HostValue needs { std.sys.Clock, Host } fails { EsError } {
     vm.check_idle()?
     vm.steps = 0
     let prog = compile(source)?
@@ -2220,11 +2298,11 @@ pub fn Vm.eval(mut vm: Vm, source: str) -> Value needs { std.sys.Clock, Host } f
     let slot_id = vm.load_program_owned(move prog)?
     let val = vm.run_entry(slot_id, false, true, [])?
     vm.root_in_scope(val)?
-    val
+    vm.wrap_host(val)
 }
 
 /// Compiles and runs a script with injected host bindings and provided dependencies.
-pub fn Vm.eval_with(mut vm: Vm, source: str, bindings: Bindings) -> Value needs { std.sys.Clock, Host } fails { EsError } {
+pub fn Vm.eval_with(mut vm: Vm, source: str, bindings: Bindings) -> HostValue needs { std.sys.Clock, Host } fails { EsError } {
     vm.check_idle()?
     vm.steps = 0
     let env_names: Vec<str> = []
@@ -2241,11 +2319,11 @@ pub fn Vm.eval_with(mut vm: Vm, source: str, bindings: Bindings) -> Value needs 
         vm.run_entry(slot_id, false, true, move args)?
     }
     vm.root_in_scope(val)?
-    val
+    vm.wrap_host(val)
 }
 
 /// Runs a program compiled ahead of time with no host bindings or dependencies.
-pub fn Vm.run(mut vm: Vm, prog: Program) -> Value needs { std.sys.Clock, Host } fails { EsError } {
+pub fn Vm.run(mut vm: Vm, prog: Program) -> HostValue needs { std.sys.Clock, Host } fails { EsError } {
     vm.check_idle()?
     vm.steps = 0
     if prog.imports.len() > 0u64 {
@@ -2257,11 +2335,11 @@ pub fn Vm.run(mut vm: Vm, prog: Program) -> Value needs { std.sys.Clock, Host } 
     let loaded = vm.load_program_ref(prog)?
     let val = vm.run_entry(loaded.0, true, loaded.1, [])?
     vm.root_in_scope(val)?
-    val
+    vm.wrap_host(val)
 }
 
 /// Runs a program compiled ahead of time with per-invocation host bindings and dependencies.
-pub fn Vm.run_with(mut vm: Vm, prog: Program, bindings: Bindings) -> Value needs { std.sys.Clock, Host } fails { EsError } {
+pub fn Vm.run_with(mut vm: Vm, prog: Program, bindings: Bindings) -> HostValue needs { std.sys.Clock, Host } fails { EsError } {
     vm.check_idle()?
     vm.steps = 0
     let val = {
@@ -2273,22 +2351,23 @@ pub fn Vm.run_with(mut vm: Vm, prog: Program, bindings: Bindings) -> Value needs
         vm.run_entry(loaded.0, true, loaded.1, move args)?
     }
     vm.root_in_scope(val)?
-    val
+    vm.wrap_host(val)
 }
 
 /// Calls a function value, such as an export or a callback a script registered.
-pub fn Vm.call(mut vm: Vm, callee: Value, move args: Vec<Value>) -> Value needs { std.sys.Clock, Host } fails { EsError } {
+pub fn Vm.call(mut vm: Vm, callee: HostValue, move args: Vec<HostValue>) -> HostValue needs { std.sys.Clock, Host } fails { EsError } {
     vm.check_idle()?
     vm.steps = 0
-    vm.check_value(callee)?
-    for i in 0..args.len() { vm.check_value(args[i])? }
-    let val = vm.run_top(callee, move args)?
+    let raw_callee = vm.unwrap_host(callee)?
+    let raw_args: Vec<Value> = []
+    for i in 0..args.len() { raw_args.push(vm.unwrap_host(args[i])?) }
+    let val = vm.run_top(raw_callee, move raw_args)?
     // Keep the result visible to the collector until the host has it.
     vm.push(val)
     vm.maybe_gc()
     vm.stack.clear()
     vm.root_in_scope(val)?
-    val
+    vm.wrap_host(val)
 }
 
 // Stably sorts a copy of items_id ordered by homogeneous number or string keys in keys_id.
@@ -2384,4 +2463,52 @@ priv fn Vm.stable_sort_by_keys(mut vm: Vm, items_id: u32, keys_id: u32) -> Value
         continue(i + 1u64)
     }
     vm.heap.alloc_array(move out_items)?
+}
+
+
+test "generation exhaustion: slot retirement at MAX_LIVE_GEN without overflow or reuse" {
+    provide { std.sys.Clock.Fixed, Host.Strict } {
+        let vm = Vm.new(Limits.default())
+        let (old_s, old_a, old_o, old_c) = {
+            let s = vm.enter_scope()
+            defer vm.exit_scope(move s)
+            let vs = vm.set_slot_gen_for_test(vm.str_val("near-max")?, MAX_LIVE_GEN)
+            let va = vm.set_slot_gen_for_test(vm.arr_new()?, MAX_LIVE_GEN)
+            let vo = vm.set_slot_gen_for_test(vm.obj_new()?, MAX_LIVE_GEN)
+            let vc = vm.set_slot_gen_for_test(vm.eval("let f = fn(x) => x + 1; f;")?, MAX_LIVE_GEN)
+            // Live at MAX_LIVE_GEN works
+            assert vm.as_str(vs)? == "near-max"
+            vm.arr_push(va, HostValue.num(7.0))?
+            vm.obj_set(vo, "ok", HostValue.bool(true))?
+            assert vm.to_str(vm.call(vc, [HostValue.num(4.0)])?) == "5"
+            (vs, va, vo, vc)
+        }
+        // Sweep retires slot 0 for all 4 kinds without arithmetic overflow trap
+        vm.gc()
+        // Second GC confirms retired slots stay retired and never re-enter free lists
+        vm.gc()
+
+        assert vm.heap.str_gens[0u64] == RETIRED_GEN
+        assert vm.heap.arr_gens[0u64] == RETIRED_GEN
+        assert vm.heap.obj_gens[0u64] == RETIRED_GEN
+        assert vm.heap.free_strings.len() == 0u64
+        assert vm.heap.free_arrays.len() == 0u64
+        assert vm.heap.free_objects.len() == 0u64
+
+        let s = vm.enter_scope()
+        defer vm.exit_scope(move s)
+        // Fresh allocations must take slot 1 (NOT retired slot 0!)
+        let ns = vm.str_val("fresh")?
+        let na = vm.arr_new()?
+        let no = vm.obj_new()?
+        assert match ns.raw { .Str(id, g) => id == 1u32 && g == 1u32, _ => false }
+        assert match na.raw { .Array(id, g) => id == 1u32 && g == 1u32, _ => false }
+        assert match no.raw { .Object(id, g) => id == 1u32 && g == 1u32, _ => false }
+
+        // Old values at retired slot 0 are rejected
+        assert (try vm.as_str(old_s)) is .Err(_)
+        assert (try vm.arr_push(old_a, HostValue.num(1.0))) is .Err(_)
+        assert (try vm.obj_get(old_o, "ok")) is .Err(_)
+        assert (try vm.call(old_c, [HostValue.num(1.0)])) is .Err(_)
+    }
 }

@@ -19,9 +19,11 @@ namespace runnable_conformance
 
 priv fn run_script(src: str) -> str needs { std.sys.Clock, runnable.Host } {
     let vm = runnable.Vm.new(runnable.Limits.default())
+    let s = vm.enter_scope()
+    defer vm.exit_scope(move s)
     match try vm.eval(src) {
         .Err(e) => "error\n".concat(e.message()).concat("\n"),
-        .Ok(v) => if v is .Null { "ok\n" } else { "ok\n".concat(vm.to_str(v)).concat("\n") },
+        .Ok(v) => if v.is_null() { "ok\n" } else { "ok\n".concat(vm.to_str(v)).concat("\n") },
     }
 }
 

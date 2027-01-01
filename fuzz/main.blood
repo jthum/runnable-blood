@@ -636,7 +636,7 @@ priv fn make_case(seed: u64, p: Pool) -> str {
 
 priv layer FuzzHost(seed: u64): runnable.Host {
     let calls: std.cell.Cell<u64> = std.cell.Cell.new(0u64)
-    fn call(call: runnable.HostCall, mut vm: runnable.Vm) -> runnable.Value fails { runnable.EsError } {
+    fn call(call: runnable.HostCall, mut vm: runnable.Vm) -> runnable.HostValue fails { runnable.EsError } {
         let n = calls.get() + 1u64
         calls.set(n)
         if n <= 20u64 && (seed + n) % 3u64 == 0u64 { vm.gc() }
@@ -662,7 +662,7 @@ priv fn new_vm(limits: runnable.Limits) -> runnable.Vm {
 
 priv fn fuzz_bindings(mut vm: runnable.Vm) -> runnable.Bindings fails { runnable.EsError } {
     let b = runnable.Bindings.new()
-    b.inject("fz_host", runnable.Value.Num(42.0))
+    b.inject("fz_host", runnable.HostValue.num(42.0))
     b.provide("mail", vm.namespace("mail", ["send", "reject"])?)
     b.provide("mail/send", vm.host_fn("mail", "send")?)
     b.provide("mail/reject", vm.host_fn("mail", "reject")?)
@@ -676,6 +676,8 @@ priv fn normal_limits() -> runnable.Limits {
 priv fn check_reuse(mut vm: runnable.Vm, seed: u64) needs { std.sys.Clock } {
     vm.gc()
     vm.set_limits(normal_limits())
+    let s = vm.enter_scope()
+    defer vm.exit_scope(move s)
     let result = provide { FuzzHost(seed) } {
         try vm.eval("let fz_fresh = [3, 1, 2]; let fz_out = []; for (k, v in fz_fresh.sort()) { fz_out.push(v); } fz_out.join(\",\");")
     }
