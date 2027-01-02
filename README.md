@@ -190,6 +190,16 @@ Key guarantees:
 - **Unexpected sync suspend:** synchronous `run`/`run_with`/`eval`/`eval_with`/`call` fails with `EsError.UnexpectedSuspend { op_id }`, resetting the VM and giving the host the `op_id` to cancel any external operation it already started.
 - **Example:** `examples/async_suspend/` demonstrates sequential async operations, `items.map(http.get)`, `resume_fail` -> `else` recovery, timeout/disconnect/shutdown cancellation, sync unexpected-suspend cleanup, and host-side suspension prohibition.
 
+
+## Native-to-script callbacks (Increment 2)
+
+`HostStep` adds a third variant `HostStep.Call` (still 32 B `@derive(Copy)`), allowing a host call or native method to invoke a script callback inside `exec_loop` with zero Blood recursion and zero driver loop required for synchronous hosts:
+
+- `vm.call_script(callee, move args, cont_id) -> HostStep` — stages a callback invocation (must be returned as `HostStep.Call`; inconsistent `Done`/`Suspend`/errors clear staged state and fail cleanly).
+- `Host.on_callback_done(cont_id, outcome: CallbackOutcome, mut vm) -> HostStep` — receives `Ok(val)`, `AppFail(err)`, `Terminal`, or `Cancelled`.
+- **Deterministic LIFO cleanup:** nested native continuations unwind in strict reverse order, each cleanup runs exactly once, failing cleanup cannot block remaining mandatory cleanup, and `Terminal`/`Cancelled` paths stay terminal (rejecting `Suspend`/`Call`).
+- **Call-depth accounting & ownership contract:** `vm.call_script` validates `max_call_depth` and callability *before* staging. Before `call_script` succeeds (or if the host does not return `HostStep.Call`), the host owns `cont_id` and cleans up via `errdefer`. Once `call_script` succeeds and `HostStep.Call` is returned, the VM owns `cont_id` and guarantees `Host.on_callback_done(cont_id, ...)` runs exactly once on every exit path, with `outcome` GC-rooted on the VM stack for the duration of the hook.
+- **Example:** `examples/cache_callbacks/` demonstrates `cache.remember` with multiple async `http.get` ops, synchronous `run_with` mode with no driver loop, nested `db.transaction` + `cache.remember` rollback on callback failure, and LIFO cleanup on cancellation.
 ### Binary size
 
 Under Blood `0.0.30` (`--release --opt z --lto full --strip-blame`, stripped), incremental over `min_host_without` (71,936 B):
@@ -198,6 +208,7 @@ Under Blood `0.0.30` (`--release --opt z --lto full --strip-blame`, stripped), i
 - Bindings host (`host_bind`): **289,024 B** (**217,088 B / 212.0 KiB** incremental; `+4,096 B` stripped / `+4,480 B` `.text` vs `30cf637`).
 - Native resource host (`host_native`): **313,600 B** (**241,664 B / 236.0 KiB** incremental; `+24,576 B` stripped / `+21,272 B` `.text` vs `host_bind`).
 - Resumable suspension host (`host_suspend`, Increment 1): **293,120 B** (**221,184 B / 216.0 KiB** incremental; **`+4,096 B`** stripped / `+4,240 B` `.text` vs `host_bind`; **`+0 B`** stripped on sync-only hosts).
+- Full suspension + callbacks host (`host_full`, Increment 2): **305,408 B** (**233,472 B / 228.0 KiB** incremental; **`+16,384 B`** stripped vs `main host_bind`, **`+12,288 B`** over Increment 1 `host_suspend`; `.text`: 233,548 B).
 
 Full breakdowns and historical `0.0.28` figures are in [`MEASUREMENTS.md`](MEASUREMENTS.md).
 

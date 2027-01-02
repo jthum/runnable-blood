@@ -1,0 +1,292 @@
+namespace cache_callbacks
+
+// Combined Increment 2 example:
+// - cache.remember with multiple asynchronous http.get operations
+// - Synchronous cache.remember with zero driver loop
+// - Nested db.transaction + cache.remember with callback failure, rollback, and script `else` recovery
+// - External cancellation during suspended nested callbacks with LIFO cleanup
+
+priv fn join_csv(xs: Vec<str>) -> str {
+    let out = ""
+    for i in 0..xs.len() {
+        if i > 0u64 { out.push(",") }
+        out.push(xs[i])
+    }
+    out
+}
+
+priv struct Cont {
+    id: u64,
+    kind: str,
+    label: str,
+}
+
+priv struct HostState {
+    next_op: u64 = 1u64,
+    next_cont: u64 = 1u64,
+    ops: Vec<(u64, str)> = [],
+    conts: Vec<Cont> = [],
+    cache_keys: Vec<str> = [],
+    cache_vals: Vec<str> = [],
+    events: Vec<str> = [],
+}
+
+priv fn HostState.cache_get(s: HostState, key: str) -> Option<str> {
+    loop (i: u64 = 0u64) {
+        if i >= s.cache_keys.len() { break .None }
+        if s.cache_keys[i] == key { break .Some(s.cache_vals[i].clone()) }
+        continue(i + 1u64)
+    }
+}
+
+priv fn HostState.take_cont(mut s: HostState, id: u64) -> Option<Cont> {
+    loop (i: u64 = 0u64) {
+        if i >= s.conts.len() { break .None }
+        if s.conts[i].id == id {
+            let c = Cont { id: s.conts[i].id, kind: s.conts[i].kind.clone(), label: s.conts[i].label.clone() }
+            s.conts[i].id = 0u64
+            break .Some(c)
+        }
+        continue(i + 1u64)
+    }
+}
+
+priv fn HostState.take_op(mut s: HostState, op_id: u64) -> Option<str> {
+    loop (i: u64 = 0u64) {
+        if i >= s.ops.len() { break .None }
+        if s.ops[i].0 == op_id {
+            let u = s.ops[i].1.clone()
+            s.ops[i] = (0u64, "")
+            break .Some(u)
+        }
+        continue(i + 1u64)
+    }
+}
+
+priv layer AppHost(st: Shared<Mutex<HostState>>): runnable.Host {
+    fn call(call: runnable.HostCall, mut vm: runnable.Vm) -> runnable.HostStep fails { runnable.EsError } {
+        if call.module == "http" && call.name == "get" {
+            if call.args.len() != 1u64 {
+                fail runnable.EsError.AppFail { msg: "http.get(url) requires 1 argument" }
+            }
+            let url = vm.as_str(call.args[0])?
+            let op_id = st.with_mutex { s =>
+                let id = s.next_op
+                s.next_op += 1u64
+                s.ops.push((id, url.clone()))
+                id
+            }
+            return runnable.HostStep.Suspend(op_id)
+        }
+        if call.module == "cache" && call.name == "remember" {
+            if call.args.len() < 3u64 {
+                fail runnable.EsError.AppFail { msg: "cache.remember(key, ttl, fn) requires 3 arguments" }
+            }
+            let key = vm.as_str(call.args[0])?
+            if (st.with_mutex { s => s.cache_get(key) }) is .Some(hit) {
+                st.with_mutex { s => s.events.push("cache:hit:$key") }
+                return runnable.HostStep.Done(vm.str_val(move hit)?)
+            }
+            let cid = st.with_mutex { s =>
+                let id = s.next_cont
+                s.next_cont += 1u64
+                s.conts.push(Cont { id: id, kind: "cache", label: key.clone() })
+                s.events.push("cache:miss:$key")
+                id
+            }
+            return vm.call_script(call.args[2], [], cid)?
+        }
+        if call.module == "db" && call.name == "transaction" {
+            if call.args.len() < 2u64 {
+                fail runnable.EsError.AppFail { msg: "db.transaction(name, fn) requires 2 arguments" }
+            }
+            let name = vm.as_str(call.args[0])?
+            let cid = st.with_mutex { s =>
+                let id = s.next_cont
+                s.next_cont += 1u64
+                s.conts.push(Cont { id: id, kind: "tx", label: name.clone() })
+                s.events.push("tx:begin:$name")
+                id
+            }
+            return vm.call_script(call.args[1], [], cid)?
+        }
+        fail runnable.EsError.Runtime { msg: "unknown host call ${call.module}.${call.name}", line: 0u32, func: "<host>", trace: [] }
+    }
+
+    fn on_callback_done(cont_id: u64, outcome: runnable.CallbackOutcome, mut vm: runnable.Vm) -> runnable.HostStep fails { runnable.EsError } {
+        let .Some(c) = (st.with_mutex { s => s.take_cont(cont_id) }) else {
+            return runnable.HostStep.Done(runnable.HostValue.null())
+        }
+        match outcome {
+            .Ok(v) => {
+                if c.kind == "cache" {
+                    let sv = vm.to_str(v)
+                    st.with_mutex { s =>
+                        s.cache_keys.push(c.label.clone())
+                        s.cache_vals.push(sv)
+                        s.events.push("cache:store:${c.label}")
+                    }
+                } else {
+                    st.with_mutex { s => s.events.push("tx:commit:${c.label}") }
+                }
+                runnable.HostStep.Done(v)
+            }
+            .AppFail(e) => {
+                if c.kind == "cache" {
+                    st.with_mutex { s => s.events.push("cache:abort:${c.label}") }
+                } else {
+                    st.with_mutex { s => s.events.push("tx:rollback:${c.label}") }
+                }
+                fail vm.fail_app(e)
+            }
+            .Terminal | .Cancelled => {
+                if c.kind == "cache" {
+                    st.with_mutex { s => s.events.push("cache:cleanup:${c.label}") }
+                } else {
+                    st.with_mutex { s => s.events.push("tx:rollback_cleanup:${c.label}") }
+                }
+                runnable.HostStep.Done(runnable.HostValue.null())
+            }
+        }
+    }
+}
+
+priv fn drive(
+    mut vm: runnable.Vm,
+    st: Shared<Mutex<HostState>>,
+    prog: runnable.Program,
+    cancel_at_op: u64,
+) -> str needs { std.sys.Clock, runnable.Host } fails { runnable.EsError } {
+    let status = {
+        let s = vm.enter_scope()
+        defer vm.exit_scope(move s)
+        let b = runnable.Bindings.new()
+        b.provide("http", vm.namespace("http", ["get"])?)
+        b.provide("cache", vm.namespace("cache", ["remember"])?)
+        b.provide("db", vm.namespace("db", ["transaction"])?)
+        vm.start_with(prog, b)?
+    }
+    let count = 0u64
+    loop (cur: runnable.RunStatus = status) {
+        match cur {
+            .Completed(v) => {
+                let s = vm.enter_scope()
+                defer vm.exit_scope(move s)
+                break vm.to_str(v)
+            }
+            .Suspended(tok) => {
+                count += 1u64
+                if cancel_at_op > 0u64 && count == cancel_at_op {
+                    let _ = st.with_mutex { s => s.take_op(tok.op_id) }
+                    vm.cancel(tok)?
+                    break "cancelled(op=${tok.op_id})"
+                }
+                let .Some(url) = (st.with_mutex { s => s.take_op(tok.op_id) }) else {
+                    vm.cancel(tok)?
+                    break "cancelled(missing)"
+                }
+                let next = {
+                    let s = vm.enter_scope()
+                    defer vm.exit_scope(move s)
+                    if url.contains("fail") {
+                        let err = vm.str_val("502:$url")?
+                        vm.resume_fail(tok, err)?
+                    } else {
+                        let ok = vm.str_val("ok:$url")?
+                        vm.resume(tok, ok)?
+                    }
+                }
+                continue(next)
+            }
+        }
+    }
+}
+
+priv fn run_all() -> str needs { std.sys.Clock } fails { runnable.EsError } {
+    let st = Shared.new_mutex(HostState {})
+    defer st.release_mutex()
+    provide { AppHost(st) } {
+        let vm = runnable.Vm.new(runnable.Limits.default())
+
+        // 1. Async cache.remember with multiple http.get ops + subsequent cache hit
+        let p1 = runnable.compile(r#"
+            import cache;
+            import http;
+            let first = cache.remember("profile:42", 60, fn() {
+                let u = http.get("/users/42");
+                let r = http.get("/roles/42");
+                return u + "+" + r;
+            });
+            let second = cache.remember("profile:42", 60, fn() => "should-not-run");
+            return first + " | " + second;
+        "#)?
+        let r1 = drive(mut vm, st, p1, 0u64)?
+        let e1 = st.with_mutex { s => let l = join_csv(s.events); s.events.clear(); l }
+
+        // 2. Nested db.transaction + cache.remember with callback failure -> rollback + no cache + else recovery
+        let p2 = runnable.compile(r#"
+            import cache;
+            import db;
+            import http;
+            fn attempt() {
+                let v = db.transaction("order", fn() => cache.remember("quote", 30, fn() => http.get("/quote/fail"))) else (err) {
+                    return "recovered(" + err + ")";
+                };
+                return v;
+            }
+            return attempt();
+        "#)?
+        let r2 = drive(mut vm, st, p2, 0u64)?
+        let e2 = st.with_mutex { s => let l = join_csv(s.events); s.events.clear(); l }
+
+        // 3. External cancellation while suspended inside nested db.transaction + cache.remember
+        let p3 = runnable.compile(r#"
+            import cache;
+            import db;
+            import http;
+            return db.transaction("outer", fn() => cache.remember("slow", 30, fn() => http.get("/slow")));
+        "#)?
+        let r3 = drive(mut vm, st, p3, 1u64)?
+        let e3 = st.with_mutex { s => let l = join_csv(s.events); s.events.clear(); l }
+
+        // 4. Synchronous host call (run_with) using cache.remember with zero driver loop
+        let p4 = runnable.compile(r#"
+            import cache;
+            return cache.remember("sync", 60, fn() => "computed-sync");
+        "#)?
+        let r4 = {
+            let s = vm.enter_scope()
+            defer vm.exit_scope(move s)
+            let b = runnable.Bindings.new()
+            b.provide("cache", vm.namespace("cache", ["remember"])?)
+            vm.to_str(vm.run_with(p4, b)?)
+        }
+        let e4 = st.with_mutex { s => let l = join_csv(s.events); s.events.clear(); l }
+
+        "1: $r1 [$e1]\n2: $r2 [$e2]\n3: $r3 [$e3]\n4: $r4 [$e4]\n"
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    match try run_all() {
+        .Ok(out) => {
+            std.sys.Stdio.write_out(out)?
+            0u8
+        }
+        .Err(e) => {
+            std.sys.Stdio.write_out("${e.message()}\n")?
+            1u8
+        }
+    }
+}
+
+test "cache_callbacks example: async cache, nested failure rollback, cancel cleanup, sync mode" {
+    provide { std.sys.Clock.Fixed } {
+        let out = run_all()?
+        assert out.contains("1: ok:/users/42+ok:/roles/42 | ok:/users/42+ok:/roles/42 [cache:miss:profile:42,cache:store:profile:42,cache:hit:profile:42]")
+        assert out.contains("2: recovered(502:/quote/fail) [tx:begin:order,cache:miss:quote,cache:abort:quote,tx:rollback:order]")
+        assert out.contains("3: cancelled(op=")
+        assert out.contains("[tx:begin:outer,cache:miss:slow,cache:cleanup:slow,tx:rollback_cleanup:outer]")
+        assert out.contains("4: computed-sync [cache:miss:sync,cache:store:sync]")
+    }
+}

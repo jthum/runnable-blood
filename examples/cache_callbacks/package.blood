@@ -1,0 +1,6 @@
+Package {
+    name: "cache_callbacks"
+    version: "0.3.0"
+    entry: "cache_callbacks.main"
+    deps: [Dep { name: "runnable", source: .Path { path: "../../runnable" }, caps: [.Clock] }]
+}
