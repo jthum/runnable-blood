@@ -169,6 +169,27 @@ Hosts can expose live, host-owned resources (images, HTTP request/response objec
 - **Method extraction:** there is no bound-method value. Reading a known method name as a property calls `native_get`, and the host decides whether that name is a method; both examples reject `image.resize` with `cannot extract native method 'resize'; wrap it in fn(...) => ...`.
 - **Quotas:** host resource quotas (count and bytes in `ResourceGuard`) are application-level and raise recoverable `AppFail`, which a script can handle with `else`. VM sandbox limits (steps, memory, deadline, call depth) are terminal and cannot be caught. Quota byte arithmetic uses saturating addition, so it cannot overflow.
 
+
+## Transparent suspension (Increment 1)
+
+Host functions (`Host.call`) and native methods (`Host.native_call`) return a 32-byte `@derive(Copy)` `HostStep`:
+
+- `HostStep.Done(val)` — completes synchronously with zero heap allocation or drop glue.
+- `HostStep.Suspend(op_id)` — parks the VM's explicit stack, call frames, recovery handlers, and active collection iterators without holding a Blood stack frame or `Scope`.
+
+Resumable execution API on `Vm`:
+- `vm.start(prog)` / `vm.start_with(prog, bindings)` -> `RunStatus { Completed(HostValue), Suspended(SuspendToken) }`
+- `vm.resume(token, val)` / `vm.resume_fail(token, err_val)` -> `RunStatus`
+- `vm.cancel(token)` — releases all execution state and leaves the VM reusable
+- `vm.is_suspended()` -> `bool`
+
+Key guarantees:
+- **Zero new syntax or bytecode:** scripts write ordinary sequential code, `items.map(http.get)`, nested closures, and `else` recovery blocks.
+- **Cumulative active execution time:** `Limits.max_duration_ms` pauses while suspended and charges active VM execution plus synchronous native time. External operation timeouts and wall-clock deadlines belong to the host via `vm.cancel(token)`. If the budget is exhausted *before* a host call, the VM fails with `EsError.Timeout` before calling the host. If synchronous work *inside* a host call exhausts the budget just before returning `HostStep.Suspend(op_id)`, the VM still returns `RunStatus.Suspended(tok)` so the host receives `tok.op_id` to cancel the already-started external operation; `vm.is_timed_out()` reports `true`, and any `resume`/`resume_fail` fails immediately with `EsError.Timeout`.
+- **Token integrity:** `SuspendToken` carries `(owner, exec_gen, op_id)`. Duplicate, stale, cross-VM, and reused-`op_id` tokens are rejected without corrupting a live suspension.
+- **Unexpected sync suspend:** synchronous `run`/`run_with`/`eval`/`eval_with`/`call` fails with `EsError.UnexpectedSuspend { op_id }`, resetting the VM and giving the host the `op_id` to cancel any external operation it already started.
+- **Example:** `examples/async_suspend/` demonstrates sequential async operations, `items.map(http.get)`, `resume_fail` -> `else` recovery, timeout/disconnect/shutdown cancellation, sync unexpected-suspend cleanup, and host-side suspension prohibition.
+
 ### Binary size
 
 Under Blood `0.0.30` (`--release --opt z --lto full --strip-blame`, stripped), incremental over `min_host_without` (71,936 B):
@@ -176,6 +197,7 @@ Under Blood `0.0.30` (`--release --opt z --lto full --strip-blame`, stripped), i
 - Plain host (`host_plain`): **276,736 B** (**204,800 B / 200.0 KiB** incremental; `+4,096 B` stripped / `+5,064 B` `.text` vs `30cf637`).
 - Bindings host (`host_bind`): **289,024 B** (**217,088 B / 212.0 KiB** incremental; `+4,096 B` stripped / `+4,480 B` `.text` vs `30cf637`).
 - Native resource host (`host_native`): **313,600 B** (**241,664 B / 236.0 KiB** incremental; `+24,576 B` stripped / `+21,272 B` `.text` vs `host_bind`).
+- Resumable suspension host (`host_suspend`, Increment 1): **293,120 B** (**221,184 B / 216.0 KiB** incremental; **`+4,096 B`** stripped / `+4,240 B` `.text` vs `host_bind`; **`+0 B`** stripped on sync-only hosts).
 
 Full breakdowns and historical `0.0.28` figures are in [`MEASUREMENTS.md`](MEASUREMENTS.md).
 

@@ -1,0 +1,6 @@
+Package {
+    name: "async_suspend"
+    version: "0.3.0"
+    entry: "async_suspend.main"
+    deps: [Dep { name: "runnable", source: .Path { path: "../../runnable" }, caps: [.Clock] }]
+}

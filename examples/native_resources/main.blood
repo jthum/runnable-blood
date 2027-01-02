@@ -8,13 +8,13 @@ priv struct AppState {
 
 // Multi-module host routing by kind constants to separate modules (images.blood, http.blood).
 priv layer AppHost(st: Shared<Mutex<AppState>>): runnable.Host {
-    fn call(call: runnable.HostCall, mut vm: runnable.Vm) -> runnable.HostValue fails { runnable.EsError } {
+    fn call(call: runnable.HostCall, mut vm: runnable.Vm) -> runnable.HostStep fails { runnable.EsError } {
         if call.module == "images" && call.name == "open" {
             if call.args.len() != 1u64 {
                 fail runnable.EsError.AppFail { msg: "images.open(name) requires 1 argument" }
             }
             let name = vm.as_str(call.args[0])?
-            return st.with_mutex { s => s.images.open(mut s.guard, mut vm, name)? }
+            return runnable.HostStep.Done(st.with_mutex { s => s.images.open(mut s.guard, mut vm, name)? })
         }
         fail runnable.EsError.Runtime { msg: "unknown host call ${call.module}.${call.name}", line: 0u32, func: "<host>", trace: [] }
     }
@@ -35,9 +35,9 @@ priv layer AppHost(st: Shared<Mutex<AppState>>): runnable.Host {
         }
     }
 
-    fn native_call(call: runnable.NativeCall, mut _vm: runnable.Vm) -> runnable.HostValue fails { runnable.EsError } {
+    fn native_call(call: runnable.NativeCall, mut _vm: runnable.Vm) -> runnable.HostStep fails { runnable.EsError } {
         match call.resource.kind {
-            KIND_IMAGE => st.with_mutex { s => s.images.call(call)? },
+            KIND_IMAGE => runnable.HostStep.Done(st.with_mutex { s => s.images.call(call)? }),
             _ => fail runnable.EsError.Runtime { msg: "native resource has no method '${call.name}'", line: 0u32, func: "<native>", trace: [] },
         }
     }

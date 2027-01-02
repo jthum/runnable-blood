@@ -63,9 +63,9 @@ priv fn Shop.call(mut shop: Shop, call: runnable.HostCall, mut vm: runnable.Vm) 
 
 // Implements only 'call', so imports keep the strict default.
 priv layer Shop.Host(shop: Shared<Mutex<Shop>>): runnable.Host {
-    fn call(call: runnable.HostCall, mut vm: runnable.Vm) -> runnable.HostValue fails { runnable.EsError } {
+    fn call(call: runnable.HostCall, mut vm: runnable.Vm) -> runnable.HostStep fails { runnable.EsError } {
         shop.with_mutex() { s => s.call(call, mut vm)? }
-        runnable.HostValue.null()
+        runnable.HostStep.Done(runnable.HostValue.null())
     }
 }
 

@@ -31,23 +31,23 @@ priv fn test_bindings(mut vm: Vm) -> Bindings fails { EsError } {
 }
 
 priv layer ProbeHost(c: Shared<Mutex<Counter>>): Host {
-    fn call(call: HostCall, mut vm: Vm) -> HostValue fails { EsError } {
+    fn call(call: HostCall, mut vm: Vm) -> HostStep fails { EsError } {
         if call.name == "probe" {
             let cur = c.with_mutex { s => s.n += 1u64; s.n }
-            return HostValue.num(cur.to_f64())
+            return HostStep.Done(HostValue.num(cur.to_f64()))
         }
         if call.name == "round" {
             let x = if call.args.len() > 0u64 { match call.args[0].raw { .Num(v) => v, _ => 0.0 } } else { 0.0 }
             let d = if call.args.len() > 1u64 { match call.args[1].raw { .Num(v) => v, _ => 0.0 } } else { 0.0 }
             let f = if d == 2.0 { 100.0 } else { 1.0 }
             let _ = c.with_mutex { s => s.n += 1u64; s.n }
-            return HostValue.num(std.f64.round(x * f) / f)
+            return HostStep.Done(HostValue.num(std.f64.round(x * f) / f))
         }
         if call.name == "currency" {
             let x = if call.args.len() > 0u64 { vm.to_str(call.args[0]) } else { "0" }
             let code = if call.args.len() > 1u64 { vm.to_str(call.args[1]) } else { "" }
             let _ = c.with_mutex { s => s.n += 1u64; s.n }
-            return vm.str_val("$code $x")?
+            return HostStep.Done(vm.str_val("$code $x")?)
         }
         if call.name == "app_fail_str" {
             fail EsError.AppFail { msg: "host_missing" }
@@ -63,9 +63,9 @@ priv layer ProbeHost(c: Shared<Mutex<Counter>>): Host {
         }
         if call.name == "gc_now" {
             vm.gc()
-            return HostValue.num(vm.memory_used().to_f64())
+            return HostStep.Done(HostValue.num(vm.memory_used().to_f64()))
         }
-        HostValue.null()
+        HostStep.Done(HostValue.null())
     }
 }
 
@@ -252,20 +252,20 @@ priv struct GrantState {
 }
 
 priv layer TurinHost(gs: Shared<Mutex<GrantState>>): Host {
-    fn call(call: HostCall, mut vm: Vm) -> HostValue fails { EsError } {
+    fn call(call: HostCall, mut vm: Vm) -> HostStep fails { EsError } {
         if call.module == "grant" && call.name == "use_grant" {
             let ok = gs.with_mutex { s => s.active }
             if !ok { fail EsError.Runtime { msg: "grant expired", line: 0, func: "<host>", trace: [] } }
-            return vm.str_val("granted")?
+            return HostStep.Done(vm.str_val("granted")?)
         }
         if call.module == "db" && call.name == "read" {
             let n = gs.with_mutex { s => s.reads += 1u64; s.reads }
-            return vm.str_val("row:$n")?
+            return HostStep.Done(vm.str_val("row:$n")?)
         }
         if call.module == "db" && call.name == "write" {
             fail EsError.Runtime { msg: "delegated peer has read-only db access", line: 0, func: "<host>", trace: [] }
         }
-        HostValue.null()
+        HostStep.Done(HostValue.null())
     }
 }
 
@@ -922,7 +922,7 @@ test "host bindings negative: malformed imports, conflicts, read-only, invalid e
 
 
 priv layer StressHost: Host {
-    fn call(call: HostCall, mut vm: Vm) -> HostValue fails { EsError } {
+    fn call(call: HostCall, mut vm: Vm) -> HostStep fails { EsError } {
         if call.module == "stress" && call.name == "build" {
             // Multiple host-created intermediate values while GC stress collects on every alloc
             let s1 = vm.str_val("alpha")?
@@ -935,18 +935,18 @@ priv layer StressHost: Host {
             let obj = vm.obj_new()?
             vm.obj_set(obj, "items", arr)?
             vm.obj_set(obj, "tag", s2)?
-            return obj
+            return HostStep.Done(obj)
         }
         if call.module == "stress" && call.name == "echo" {
-            if call.args.len() > 0u64 { return call.args[0] }
-            return HostValue.null()
+            if call.args.len() > 0u64 { return HostStep.Done(call.args[0]) }
+            return HostStep.Done(HostValue.null())
         }
         if call.module == "stress" && call.name == "fail_app" {
             let err_obj = vm.obj_new()?
             vm.obj_set(err_obj, "code", HostValue.num(422.0))?
             fail vm.fail_app(err_obj)
         }
-        HostValue.null()
+        HostStep.Done(HostValue.null())
     }
 }
 
@@ -1618,41 +1618,41 @@ priv struct NatTestState {
 }
 
 priv layer NatTestHost(st: Shared<Mutex<NatTestState>>): Host {
-    fn call(call: HostCall, mut vm: Vm) -> HostValue fails { EsError } {
+    fn call(call: HostCall, mut vm: Vm) -> HostStep fails { EsError } {
         if call.module == "images" && call.name == "open" {
             let id = st.with_mutex { s =>
                 let idx = s.imgs.len()
                 s.imgs.push(NatImg { width: 800u64, height: 600u64, quality: 75u64 })
                 idx
             }
-            return vm.native_val(NAT_IMAGE, id)?
+            return HostStep.Done(vm.native_val(NAT_IMAGE, id)?)
         }
         if call.module == "test" && call.name == "close_target" {
             let tgt = st.with_mutex { s => s.close_target }
             if tgt is .Some(v) {
                 let _ = vm.native_revoke(v)?
             }
-            if call.args.len() > 0u64 { return call.args[0] }
-            return HostValue.num(50.0)
+            if call.args.len() > 0u64 { return HostStep.Done(call.args[0]) }
+            return HostStep.Done(HostValue.num(50.0))
         }
         if call.module == "test" && call.name == "close_arg" {
             // Revokes its own (live) argument.
             if call.args.len() > 0u64 {
                 let _ = vm.native_revoke(call.args[0])?
             }
-            return HostValue.null()
+            return HostStep.Done(HostValue.null())
         }
         if call.module == "test" && call.name == "key_once" {
             st.with_mutex { s => s.key_evals += 1u64 }
-            return vm.str_val("quality")?
+            return HostStep.Done(vm.str_val("quality")?)
         }
         if call.module == "test" && call.name == "check_arg" {
             if call.args.len() > 0u64 {
                 let _ = vm.native_info(call.args[0])?
             }
-            return HostValue.bool(true)
+            return HostStep.Done(HostValue.bool(true))
         }
-        HostValue.null()
+        HostStep.Done(HostValue.null())
     }
 
     fn native_get(resource: NativeRef, key: str, mut vm: Vm) -> HostValue fails { EsError } {
@@ -1765,7 +1765,7 @@ priv layer NatTestHost(st: Shared<Mutex<NatTestState>>): Host {
         fail EsError.Runtime { msg: "native resource does not support writing property '$key'", line: 0u32, func: "<native>", trace: [] }
     }
 
-    fn native_call(call: NativeCall, mut vm: Vm) -> HostValue fails { EsError } {
+    fn native_call(call: NativeCall, mut vm: Vm) -> HostStep fails { EsError } {
         if (st.with_mutex { s => s.try_reenter }) {
             provide { std.sys.Clock.Fixed, Host.Strict } {
                 let _ = vm.eval("1;")?
@@ -1783,11 +1783,11 @@ priv layer NatTestHost(st: Shared<Mutex<NatTestState>>): Host {
                     s.imgs[call.resource.id].width = w
                     s.imgs[call.resource.id].height = h
                 }
-                return call.recv
+                return HostStep.Done(call.recv)
             }
             // Built-in name collision tests: slice, push, filter, trim
             if call.name == "slice" || call.name == "push" || call.name == "filter" || call.name == "trim" {
-                return vm.str_val("native:${call.name}:${call.args.len()}")?
+                return HostStep.Done(vm.str_val("native:${call.name}:${call.args.len()}")?)
             }
             if call.name == "fail_app" {
                 fail EsError.AppFail { msg: "recoverable-call" }
@@ -1796,7 +1796,7 @@ priv layer NatTestHost(st: Shared<Mutex<NatTestState>>): Host {
                 if call.args.len() > 0u64 {
                     let _ = vm.native_info(call.args[0])?
                 }
-                return HostValue.bool(true)
+                return HostStep.Done(HostValue.bool(true))
             }
             fail EsError.Runtime { msg: "unknown image method '${call.name}'", line: 0u32, func: "<native>", trace: [] }
         }
@@ -2317,5 +2317,672 @@ test "native resources: final review (handles, escaped child views, stale argume
                 }
             }
         }
+    }
+}
+
+
+// ==================== TRANSPARENT SUSPENSION (INCREMENT 1) ====================
+
+priv const NAT_CLIENT: u16 = 20u16
+
+priv struct SuspendTestState {
+    next_op: u64 = 1u64,
+    reuse_op_id: bool = false,
+    ops: Vec<(u64, str)> = [],
+    clock_ns: u64 = 0u64,
+    sync_work_ns: u64 = 0u64,
+}
+
+priv layer ManualClock(st: Shared<Mutex<SuspendTestState>>): std.sys.Clock {
+    fn now() -> u64 {
+        st.with_mutex { s => s.clock_ns }
+    }
+    fn wall() -> std.time.Timestamp {
+        provide { std.sys.Clock.Fixed } { std.sys.Clock.wall() }
+    }
+    fn zone_offset(_ts: std.time.Timestamp) -> i64 { 0i64 }
+    fn sleep(_d: std.time.Duration) {}
+}
+
+priv layer SuspendTestHost(st: Shared<Mutex<SuspendTestState>>): Host {
+    fn call(call: HostCall, mut vm: Vm) -> HostStep fails { EsError } {
+        if call.module == "http" && call.name == "get" {
+            let url = if call.args.len() > 0u64 { vm.to_str(call.args[0]) } else { "" }
+            let op_id = st.with_mutex { s =>
+                s.clock_ns += s.sync_work_ns
+                let id = if s.reuse_op_id { 7u64 } else { let n = s.next_op; s.next_op += 1u64; n }
+                s.ops.push((id, url.clone()))
+                id
+            }
+            return HostStep.Suspend(op_id)
+        }
+        if call.module == "clock" && call.name == "burn" {
+            let ms = if call.args.len() > 0u64 {
+                match call.args[0].as_num() { .Some(n) => n.to_u64(), .None => 0u64 }
+            } else { 0u64 }
+            st.with_mutex { s => s.clock_ns += ms * 1000000u64 }
+            return HostStep.Done(HostValue.num(ms.to_f64()))
+        }
+        if call.module == "client" && call.name == "open" {
+            return HostStep.Done(vm.native_val(NAT_CLIENT, 1u64)?)
+        }
+        if call.module == "client" && call.name == "inspect" {
+            if call.args.len() > 0u64 {
+                let _ = vm.native_info(call.args[0])?
+            }
+            return HostStep.Done(HostValue.bool(true))
+        }
+        HostStep.Done(HostValue.null())
+    }
+
+    fn native_get(resource: NativeRef, key: str, mut vm: Vm) -> HostValue fails { EsError } {
+        if resource.kind == NAT_CLIENT && key == "tag" {
+            return vm.str_val("client-${resource.id}")?
+        }
+        fail EsError.Runtime { msg: "unknown client property '$key'", line: 0u32, func: "<native>", trace: [] }
+    }
+
+    fn native_set(resource: NativeRef, key: str, _val: HostValue, mut _vm: Vm) fails { EsError } {
+        if resource.kind == NAT_CLIENT && key == "tag" { return }
+        fail EsError.Runtime { msg: "unknown client property '$key'", line: 0u32, func: "<native>", trace: [] }
+    }
+
+    fn native_call(call: NativeCall, mut vm: Vm) -> HostStep fails { EsError } {
+        if call.resource.kind == NAT_CLIENT && call.name == "fetch" {
+            let path = if call.args.len() > 0u64 { vm.to_str(call.args[0]) } else { "" }
+            let op_id = st.with_mutex { s =>
+                let id = if s.reuse_op_id { 7u64 } else { let n = s.next_op; s.next_op += 1u64; n }
+                s.ops.push((id, "native:$path"))
+                id
+            }
+            return HostStep.Suspend(op_id)
+        }
+        fail EsError.Runtime { msg: "unknown client method '${call.name}'", line: 0u32, func: "<native>", trace: [] }
+    }
+}
+
+priv fn status_err(r: std.Result<RunStatus, EsError>) -> str {
+    match r { .Ok(_) => "OK", .Err(e) => e.message() }
+}
+
+priv fn unit_err(r: std.Result<(), EsError>) -> str {
+    match r { .Ok(_) => "OK", .Err(e) => e.message() }
+}
+
+priv fn take_op_url(st: Shared<Mutex<SuspendTestState>>, op_id: u64) -> str {
+    st.with_mutex { s =>
+        loop (i: u64 = 0u64) {
+            if i >= s.ops.len() { break "" }
+            if s.ops[i].0 == op_id {
+                let u = s.ops[i].1.clone()
+                s.ops[i] = (0u64, "")
+                break u
+            }
+            continue(i + 1u64)
+        }
+    }
+}
+
+test "suspension: sequential ops, native methods, collection maps, nested callbacks, recovery" {
+    let st = Shared.new_mutex(SuspendTestState {})
+    defer st.release_mutex()
+    provide { ManualClock(st), SuspendTestHost(st) } {
+        let vm = Vm.new(Limits.default())
+        // 1. Sequential async host functions + native method suspension + multiple suspension points
+        let prog = compile_env(r#"
+            import http;
+            import client;
+            fn fetch_twice(prefix) {
+                let a = http.get(prefix + "/1");
+                let c = client.open();
+                let b = c.fetch(prefix + "/2");
+                return a + "+" + b;
+            }
+            let r1 = fetch_twice("u");
+            let r2 = http.get("u/3");
+            return r1 + "|" + r2;
+        "#, [], true)?
+        let status = {
+            let s = vm.enter_scope()
+            defer vm.exit_scope(move s)
+            let b = Bindings.new()
+            b.provide("http", vm.namespace("http", ["get"])?)
+            b.provide("client", vm.namespace("client", ["open"])?)
+            vm.start_with(prog, b)?
+        }
+        let steps = 0u64
+        let out = loop (cur: RunStatus = status) {
+            match cur {
+                .Completed(v) => {
+                    let s = vm.enter_scope()
+                    defer vm.exit_scope(move s)
+                    break vm.to_str(v)
+                }
+                .Suspended(tok) => {
+                    assert vm.is_suspended()
+                    steps += 1u64
+                    let url = take_op_url(st, tok.op_id)
+                    let next = {
+                        let s = vm.enter_scope()
+                        defer vm.exit_scope(move s)
+                        let resp = vm.str_val("ok:$url")?
+                        vm.resume(tok, resp)?
+                    }
+                    continue(next)
+                }
+            }
+        }
+        assert steps == 3u64
+        assert !vm.is_suspended()
+        assert out == "ok:u/1+ok:native:u/2|ok:u/3"
+
+        // 2. Native collection callbacks: items.map(http.get), items.map(fn => http.get), nested maps
+        let map_prog = compile_env(r#"
+            import http;
+            let a = ["a", "b"].map(http.get);
+            let b = ["c", "d"].map(fn(x) => http.get(x));
+            let c = [["e"], ["f", "g"]].map(fn(g) => g.map(http.get));
+            return a.join(",") + "|" + b.join(",") + "|" + c.map(fn(g) => g.join("+")).join(";");
+        "#, [], true)?
+        let st2 = {
+            let s = vm.enter_scope()
+            defer vm.exit_scope(move s)
+            let b = Bindings.new()
+            b.provide("http", vm.namespace("http", ["get"])?)
+            vm.start_with(map_prog, b)?
+        }
+        let map_steps = 0u64
+        let map_out = loop (cur: RunStatus = st2) {
+            match cur {
+                .Completed(v) => {
+                    let s = vm.enter_scope()
+                    defer vm.exit_scope(move s)
+                    break vm.to_str(v)
+                }
+                .Suspended(tok) => {
+                    map_steps += 1u64
+                    let url = take_op_url(st, tok.op_id)
+                    let next = {
+                        let s = vm.enter_scope()
+                        defer vm.exit_scope(move s)
+                        let resp = vm.str_val("[$url]")?
+                        vm.resume(tok, resp)?
+                    }
+                    continue(next)
+                }
+            }
+        }
+        assert map_steps == 7u64
+        assert map_out == "[a],[b]|[c],[d]|[e];[f]+[g]"
+
+        // 3. Recovery via resume_fail -> else (including inside items.map(http.get) and continuing to suspend after recovery)
+        let rec_prog = compile_env(r#"
+            import http;
+            fn try_get(u) { let v = http.get(u) else (e) { return "caught:" + e; }; return v; }
+            fn try_map(xs) { let v = xs.map(http.get) else (e) { return ["map_caught:" + e]; }; return v; }
+            let first = try_get("boom");
+            let mapped = try_map(["ok", "boom"]);
+            let after = http.get("final");
+            return first + "|" + mapped.join(",") + "|" + after;
+        "#, [], true)?
+        let st3 = {
+            let s = vm.enter_scope()
+            defer vm.exit_scope(move s)
+            let b = Bindings.new()
+            b.provide("http", vm.namespace("http", ["get"])?)
+            vm.start_with(rec_prog, b)?
+        }
+        let rec_out = loop (cur: RunStatus = st3) {
+            match cur {
+                .Completed(v) => {
+                    let s = vm.enter_scope()
+                    defer vm.exit_scope(move s)
+                    break vm.to_str(v)
+                }
+                .Suspended(tok) => {
+                    let url = take_op_url(st, tok.op_id)
+                    let next = {
+                        let s = vm.enter_scope()
+                        defer vm.exit_scope(move s)
+                        if url == "boom" {
+                            let err = vm.str_val("503")?
+                            vm.resume_fail(tok, err)?
+                        } else {
+                            let resp = vm.str_val("res:$url")?
+                            vm.resume(tok, resp)?
+                        }
+                    }
+                    continue(next)
+                }
+            }
+        }
+        assert rec_out == "caught:503|map_caught:503|res:final"
+    }
+}
+
+test "suspension: tokens, invalid transitions, cancel, reuse, unexpected sync suspend" {
+    let st = Shared.new_mutex(SuspendTestState { reuse_op_id: true })
+    defer st.release_mutex()
+    provide { ManualClock(st), SuspendTestHost(st) } {
+        let vm1 = Vm.new(Limits.default())
+        let vm2 = Vm.new(Limits.default())
+        let prog = compile_env(r#"
+            import http;
+            let a = http.get("first");
+            let b = http.get("second");
+            return a + ":" + b;
+        "#, [], true)?
+
+        // Start vm1 -> Suspension 1 with op_id == 7
+        let tok1 = {
+            let s = vm1.enter_scope()
+            defer vm1.exit_scope(move s)
+            let b = Bindings.new()
+            b.provide("http", vm1.namespace("http", ["get"])?)
+            match vm1.start_with(prog, b)? {
+                .Suspended(t) => t,
+                .Completed(_) => { assert false; fail EsError.Runtime { msg: "expected suspend", line: 0u32, func: "test", trace: [] } },
+            }
+        }
+        assert tok1.op_id == 7u64
+
+        // Starting another run while suspended must fail WITHOUT corrupting the live suspension
+        {
+            let s = vm1.enter_scope()
+            defer vm1.exit_scope(move s)
+            assert failure(try vm1.eval("1 + 1;")).contains("suspended")
+            assert vm1.is_suspended()
+        }
+
+        // Cross-VM token rejected on vm2 (which is not suspended) and when vm2 IS suspended with same op_id
+        {
+            let s = vm2.enter_scope()
+            defer vm2.exit_scope(move s)
+            assert status_err(try vm2.resume(tok1, HostValue.null())).contains("not suspended")
+            let b2 = Bindings.new()
+            b2.provide("http", vm2.namespace("http", ["get"])?)
+            let tok_vm2 = match vm2.start_with(prog, b2)? {
+                .Suspended(t) => t,
+                .Completed(_) => { assert false; fail EsError.Runtime { msg: "expected suspend", line: 0u32, func: "test", trace: [] } },
+            }
+            assert tok_vm2.op_id == 7u64
+            assert status_err(try vm2.resume(tok1, HostValue.null())).contains("does not belong")
+            assert unit_err(try vm2.cancel(tok1)).contains("does not belong")
+            // vm2's live suspension is still intact and cancellable with its own token
+            vm2.cancel(tok_vm2)?
+            assert !vm2.is_suspended()
+            // Double cancel and resume after cancel both fail
+            assert unit_err(try vm2.cancel(tok_vm2)).contains("not suspended")
+            assert status_err(try vm2.resume(tok_vm2, HostValue.null())).contains("not suspended")
+            // vm2 is cleanly reusable after cancel
+            assert vm2.to_str(vm2.eval("40 + 2;")?) == "42"
+        }
+
+        // Resume vm1 -> Suspension 2 with REUSED op_id == 7
+        let tok2 = {
+            let s = vm1.enter_scope()
+            defer vm1.exit_scope(move s)
+            let v1 = vm1.str_val("A")?
+            match vm1.resume(tok1, v1)? {
+                .Suspended(t) => t,
+                .Completed(_) => { assert false; fail EsError.Runtime { msg: "expected second suspend", line: 0u32, func: "test", trace: [] } },
+            }
+        }
+        assert tok2.op_id == 7u64
+        assert tok1 != tok2
+
+        // Reusing tok1 against Suspension 2 (same VM, same op_id!) must fail and NOT corrupt Suspension 2
+        {
+            let s = vm1.enter_scope()
+            defer vm1.exit_scope(move s)
+            assert status_err(try vm1.resume(tok1, HostValue.null())).contains("stale or duplicate")
+            assert status_err(try vm1.resume_fail(tok1, HostValue.null())).contains("stale or duplicate")
+            assert unit_err(try vm1.cancel(tok1)).contains("stale or duplicate")
+            assert vm1.is_suspended()
+            // Valid tok2 still completes cleanly
+            let v2 = vm1.str_val("B")?
+            match vm1.resume(tok2, v2)? {
+                .Completed(res) => assert vm1.to_str(res) == "A:B",
+                .Suspended(_) => assert false,
+            }
+            // Double resume after completion fails
+            assert status_err(try vm1.resume(tok2, HostValue.null())).contains("not suspended")
+        }
+
+        // Unexpected suspension inside synchronous run_with yields UnexpectedSuspend { op_id } and leaves VM clean
+        {
+            let s = vm1.enter_scope()
+            defer vm1.exit_scope(move s)
+            let b = Bindings.new()
+            b.provide("http", vm1.namespace("http", ["get"])?)
+            match try vm1.run_with(prog, b) {
+                .Err(.UnexpectedSuspend { op_id }) => assert op_id == 7u64,
+                _ => assert false,
+            }
+            assert !vm1.is_suspended()
+            assert vm1.to_str(vm1.eval("10 + 5;")?) == "15"
+        }
+    }
+}
+
+test "suspension: cumulative active time, limits surviving suspend, GC, native revalidation" {
+    let st = Shared.new_mutex(SuspendTestState { clock_ns: 1000000000u64 })
+    defer st.release_mutex()
+    provide { ManualClock(st), SuspendTestHost(st) } {
+        // 1. Cumulative active execution time: suspended time excluded, sync native time charged
+        let time_vm = Vm.new(Limits { max_steps: 100000, max_memory_bytes: 1048576, max_call_depth: 64, max_duration_ms: 10 })
+        let time_prog = compile_env(r#"
+            import clock;
+            import http;
+            clock.burn(4);
+            let a = http.get("pause");
+            clock.burn(4);
+            return a;
+        "#, [], true)?
+        let tok = {
+            let s = time_vm.enter_scope()
+            defer time_vm.exit_scope(move s)
+            let b = Bindings.new()
+            b.provide("clock", time_vm.namespace("clock", ["burn"])?)
+            b.provide("http", time_vm.namespace("http", ["get"])?)
+            match time_vm.start_with(time_prog, b)? {
+                .Suspended(t) => t,
+                .Completed(_) => { assert false; fail EsError.Runtime { msg: "expected suspend", line: 0u32, func: "test", trace: [] } },
+            }
+        }
+        // Advance wall clock by 60 seconds while suspended — must NOT count toward 10 ms active limit
+        st.with_mutex { x => x.clock_ns += 60000000000u64 }
+        {
+            let s = time_vm.enter_scope()
+            defer time_vm.exit_scope(move s)
+            let ok_v = time_vm.str_val("done")?
+            match time_vm.resume(tok, ok_v)? {
+                .Completed(v) => assert time_vm.to_str(v) == "done",
+                .Suspended(_) => assert false,
+            }
+        }
+
+        // Exceeding 10 ms cumulatively across two active slices (6 ms + 6 ms) DOES time out
+        let over_prog = compile_env(r#"
+            import clock;
+            import http;
+            clock.burn(6);
+            let a = http.get("pause");
+            clock.burn(6);
+            return a;
+        "#, [], true)?
+        let tok_over = {
+            let s = time_vm.enter_scope()
+            defer time_vm.exit_scope(move s)
+            let b = Bindings.new()
+            b.provide("clock", time_vm.namespace("clock", ["burn"])?)
+            b.provide("http", time_vm.namespace("http", ["get"])?)
+            match time_vm.start_with(over_prog, b)? {
+                .Suspended(t) => t,
+                .Completed(_) => { assert false; fail EsError.Runtime { msg: "expected suspend", line: 0u32, func: "test", trace: [] } },
+            }
+        }
+        st.with_mutex { x => x.clock_ns += 60000000000u64 }
+        {
+            let s = time_vm.enter_scope()
+            defer time_vm.exit_scope(move s)
+            match try time_vm.resume(tok_over, HostValue.null()) {
+                .Err(.Timeout { limit_ms }) => assert limit_ms == 10u64,
+                _ => assert false,
+            }
+            assert !time_vm.is_suspended()
+        }
+
+        // 2. Step limit and call-depth limit survive suspension
+        let step_vm = Vm.new(Limits { max_steps: 200, max_memory_bytes: 1048576, max_call_depth: 5, max_duration_ms: 0 })
+        let step_prog = compile_env(r#"
+            import http;
+            let a = 0;
+            let i = 0;
+            while (i < 5) { a = a + i; i += 1; }
+            let x = http.get("mid");
+            while (i < 30) { a = a + i; i += 1; }
+            return a;
+        "#, [], true)?
+        let step_tok = {
+            let s = step_vm.enter_scope()
+            defer step_vm.exit_scope(move s)
+            let b = Bindings.new()
+            b.provide("http", step_vm.namespace("http", ["get"])?)
+            match step_vm.start_with(step_prog, b)? {
+                .Suspended(t) => t,
+                .Completed(_) => { assert false; fail EsError.Runtime { msg: "expected suspend", line: 0u32, func: "test", trace: [] } },
+            }
+        }
+        {
+            let s = step_vm.enter_scope()
+            defer step_vm.exit_scope(move s)
+            match try step_vm.resume(step_tok, HostValue.num(1.0)) {
+                .Err(.StepLimit { limit }) => assert limit == 200u64,
+                _ => assert false,
+            }
+        }
+
+        let depth_prog = compile_env(r#"
+            import http;
+            fn f(n) {
+                if (n == 2) { let _ = http.get("d"); }
+                if (n <= 0) { return 0; }
+                return f(n - 1);
+            }
+            return f(4);
+        "#, [], true)?
+        let depth_tok = {
+            let s = step_vm.enter_scope()
+            defer step_vm.exit_scope(move s)
+            let b = Bindings.new()
+            b.provide("http", step_vm.namespace("http", ["get"])?)
+            match step_vm.start_with(depth_prog, b)? {
+                .Suspended(t) => t,
+                .Completed(_) => { assert false; fail EsError.Runtime { msg: "expected suspend", line: 0u32, func: "test", trace: [] } },
+            }
+        }
+        {
+            let s = step_vm.enter_scope()
+            defer step_vm.exit_scope(move s)
+            match try step_vm.resume(depth_tok, HostValue.null()) {
+                .Err(.CallDepthLimit { limit }) => assert limit == 5u64,
+                _ => assert false,
+            }
+        }
+
+        // Memory limit survives suspension
+        let mem_vm = Vm.new(Limits { max_steps: 100000, max_memory_bytes: 2048, max_call_depth: 16, max_duration_ms: 0 })
+        let mem_prog = compile_env(r#"
+            import http;
+            let s = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+            s = s + s;
+            s = s + s;
+            let _ = http.get("mem");
+            while (true) { s = s + s; }
+        "#, [], true)?
+        let mem_tok = {
+            let s = mem_vm.enter_scope()
+            defer mem_vm.exit_scope(move s)
+            let b = Bindings.new()
+            b.provide("http", mem_vm.namespace("http", ["get"])?)
+            match mem_vm.start_with(mem_prog, b)? {
+                .Suspended(t) => t,
+                .Completed(_) => { assert false; fail EsError.Runtime { msg: "expected suspend", line: 0u32, func: "test", trace: [] } },
+            }
+        }
+        {
+            let s = mem_vm.enter_scope()
+            defer mem_vm.exit_scope(move s)
+            match try mem_vm.resume(mem_tok, HostValue.null()) {
+                .Err(.MemoryLimit { .. }) => {},
+                _ => assert false,
+            }
+            assert !mem_vm.is_suspended()
+        }
+
+        // 3. GC during suspension + GC stress preserves all live values
+        let gc_vm = Vm.new(Limits.default())
+        gc_vm.set_gc_stress(true)
+        let gc_prog = compile_env(r#"
+            import http;
+            let keep = { list: [1, 2, 3], tag: "alive" };
+            let r = ["x", "y"].map(http.get);
+            let joined = r.join(",");
+            return "${keep.tag}:${keep.list.length}:${joined}";
+        "#, [], true)?
+        let gc_st = {
+            let s = gc_vm.enter_scope()
+            defer gc_vm.exit_scope(move s)
+            let b = Bindings.new()
+            b.provide("http", gc_vm.namespace("http", ["get"])?)
+            gc_vm.start_with(gc_prog, b)?
+        }
+        let gc_out = loop (cur: RunStatus = gc_st) {
+            match cur {
+                .Completed(v) => {
+                    let s = gc_vm.enter_scope()
+                    defer gc_vm.exit_scope(move s)
+                    break gc_vm.to_str(v)
+                }
+                .Suspended(t) => {
+                    gc_vm.gc()
+                    let u = take_op_url(st, t.op_id)
+                    let next = {
+                        let s = gc_vm.enter_scope()
+                        defer gc_vm.exit_scope(move s)
+                        let rv = gc_vm.str_val("g:$u")?
+                        gc_vm.resume(t, rv)?
+                    }
+                    continue(next)
+                }
+            }
+        }
+        assert gc_out == "alive:3:g:x,g:y"
+
+        // 4. Native resource revoked while suspended is rejected on resumption
+        let nat_vm = Vm.new(Limits.default())
+        let nat_prog = compile_env(r#"
+            import http;
+            import client;
+            let _ = http.get("wait");
+            return c.tag;
+        "#, ["c"], true)?
+        let nat_handle = {
+            let s = nat_vm.enter_scope()
+            defer nat_vm.exit_scope(move s)
+            let c = nat_vm.native_val(NAT_CLIENT, 9u64)?
+            let h = nat_vm.retain(c)?
+            let b = Bindings.new()
+            b.inject("c", c)
+            b.provide("http", nat_vm.namespace("http", ["get"])?)
+            b.provide("client", nat_vm.namespace("client", ["open"])?)
+            let tok_n = match nat_vm.start_with(nat_prog, b)? {
+                .Suspended(t) => t,
+                .Completed(_) => { assert false; fail EsError.Runtime { msg: "expected suspend", line: 0u32, func: "test", trace: [] } },
+            }
+            // Revoke c while VM is suspended!
+            let _ = nat_vm.native_revoke(c)?
+            assert status_err(try nat_vm.resume(tok_n, HostValue.null())).contains("stale native resource")
+            assert !nat_vm.is_suspended()
+            // Also verify passing a revoked native into resume() directly is rejected
+            let c2 = nat_vm.native_val(NAT_CLIENT, 10u64)?
+            let b2 = Bindings.new()
+            b2.inject("c", c2)
+            b2.provide("http", nat_vm.namespace("http", ["get"])?)
+            b2.provide("client", nat_vm.namespace("client", ["open"])?)
+            let tok_n2 = match nat_vm.start_with(nat_prog, b2)? {
+                .Suspended(t) => t,
+                .Completed(_) => { assert false; fail EsError.Runtime { msg: "expected suspend", line: 0u32, func: "test", trace: [] } },
+            }
+            assert status_err(try nat_vm.resume(tok_n2, c)).contains("stale")
+            assert !nat_vm.is_suspended()
+            h
+        }
+        nat_vm.release(nat_handle)?
+    }
+}
+
+
+test "suspension: timeout exhausted before vs during Suspend host call" {
+    let st = Shared.new_mutex(SuspendTestState { clock_ns: 1000000000u64 })
+    defer st.release_mutex()
+    provide { ManualClock(st), SuspendTestHost(st) } {
+        // Case A: budget exhausted BEFORE http.get is called -> Timeout before Host.call starts any op
+        let vm = Vm.new(Limits { max_steps: 100000, max_memory_bytes: 1048576, max_call_depth: 64, max_duration_ms: 10 })
+        let p_before = compile_env(r#"
+            import clock;
+            import http;
+            clock.burn(12);
+            return http.get("never_started");
+        "#, [], true)?
+        let ops_before = st.with_mutex { x => x.ops.len() }
+        {
+            let s = vm.enter_scope()
+            defer vm.exit_scope(move s)
+            let b = Bindings.new()
+            b.provide("clock", vm.namespace("clock", ["burn"])?)
+            b.provide("http", vm.namespace("http", ["get"])?)
+            match try vm.start_with(p_before, b) {
+                .Err(.Timeout { limit_ms }) => assert limit_ms == 10u64,
+                _ => assert false,
+            }
+            assert !vm.is_suspended()
+            assert !vm.is_timed_out()
+        }
+        assert (st.with_mutex { x => x.ops.len() }) == ops_before
+
+        // Case B: sync native work INSIDE http.get exhausts budget right before returning Suspend(op_id)
+        // Host still receives RunStatus.Suspended(tok) with tok.op_id, sees vm.is_timed_out() == true,
+        // and can cancel the already-started external op immediately (or resume -> immediate Timeout).
+        st.with_mutex { x => x.sync_work_ns = 12000000u64 } // 12 ms > 10 ms limit
+        let p_during = compile_env(r#"
+            import http;
+            let x = http.get("already_started");
+            return x + "!";
+        "#, [], true)?
+
+        // B1: Host inspects is_timed_out() and cancels immediately using tok.op_id
+        let tok1 = {
+            let s = vm.enter_scope()
+            defer vm.exit_scope(move s)
+            let b = Bindings.new()
+            b.provide("http", vm.namespace("http", ["get"])?)
+            match vm.start_with(p_during, b)? {
+                .Suspended(t) => t,
+                .Completed(_) => { assert false; fail EsError.Runtime { msg: "expected suspend", line: 0u32, func: "test", trace: [] } },
+            }
+        }
+        assert vm.is_suspended()
+        assert vm.is_timed_out()
+        assert take_op_url(st, tok1.op_id) == "already_started"
+        vm.cancel(tok1)?
+        assert !vm.is_suspended()
+        assert !vm.is_timed_out()
+
+        // B2: Even if host ignores is_timed_out() and calls resume(), resume fails immediately with Timeout
+        let tok2 = {
+            let s = vm.enter_scope()
+            defer vm.exit_scope(move s)
+            let b = Bindings.new()
+            b.provide("http", vm.namespace("http", ["get"])?)
+            match vm.start_with(p_during, b)? {
+                .Suspended(t) => t,
+                .Completed(_) => { assert false; fail EsError.Runtime { msg: "expected suspend", line: 0u32, func: "test", trace: [] } },
+            }
+        }
+        assert vm.is_timed_out()
+        let _ = take_op_url(st, tok2.op_id)
+        {
+            let s = vm.enter_scope()
+            defer vm.exit_scope(move s)
+            match try vm.resume(tok2, HostValue.null()) {
+                .Err(.Timeout { limit_ms }) => assert limit_ms == 10u64,
+                _ => assert false,
+            }
+            assert !vm.is_suspended()
+            assert !vm.is_timed_out()
+        }
+        st.with_mutex { x => x.sync_work_ns = 0u64 }
     }
 }

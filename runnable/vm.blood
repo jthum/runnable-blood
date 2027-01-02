@@ -55,16 +55,61 @@ priv struct CallbackIter {
     acc: Value,
 }
 
+/// Opaque token identifying one suspended execution in one VM.
+@derive(Copy, std.Eq)
+pub struct SuspendToken {
+    priv owner: u64,
+    priv exec_gen: u64,
+    pub op_id: u64,
+}
+
+/// Outcome of starting or resuming a resumable script execution.
+@derive(Copy)
+pub enum RunStatus {
+    Completed(HostValue),
+    Suspended(SuspendToken),
+}
+
+@derive(Copy)
+priv enum PendingSite {
+    Frame,
+    HostIter,
+}
+
+@derive(Copy)
+priv struct PendingSuspend {
+    exec_gen: u64,
+    op_id: u64,
+    site: PendingSite,
+}
+
+@derive(Copy)
+priv struct ActiveRun {
+    slot_id: u32,
+    cacheable: bool,
+    freshly_loaded: bool,
+    has_args: bool,
+    active: bool,
+}
+
+priv const HOST_OK: u8 = 0u8
+priv const HOST_FAIL: u8 = 1u8
+priv const HOST_SUSPEND: u8 = 2u8
+
 @derive(Copy)
 priv struct HostOut {
     val: Value,
-    failed: bool,
+    kind: u8,
 }
+
+priv const EXEC_DONE: u8 = 0u8
+priv const EXEC_UNWOUND: u8 = 1u8
+priv const EXEC_SUSPENDED: u8 = 2u8
 
 @derive(Copy)
 priv struct ExecOut {
     val: Value,
-    unwound: bool,
+    status: u8,
 }
 
 /// A value the host keeps alive across VM runs. Get one from Vm.retain and give
@@ -102,6 +147,7 @@ pub struct Vm {
     pub heap: Heap,
     pub steps: u64,
     priv deadline_ns: u64,
+    priv remaining_ns: u64 = 0,
     priv in_host: bool = false,
     priv gc_stress: bool = false,
     priv gc_at: u64 = 0,
@@ -124,6 +170,10 @@ pub struct Vm {
     priv recover_handlers: Vec<RecoverHandler>,
     priv iters: Vec<CallbackIter>,
     priv pending_fail: Option<Value> = .None,
+    priv exec_gen: u64 = 0,
+    priv pending_op_id: u64 = 0,
+    priv suspended: Option<PendingSuspend> = .None,
+    priv active_run: ActiveRun = ActiveRun { slot_id: 0u32, cacheable: false, freshly_loaded: false, has_args: false, active: false },
 }
 
 pub fn Vm.new(limits: Limits) -> Vm {
@@ -871,6 +921,7 @@ priv fn Vm.intern_host_fn(mut vm: Vm, mod_name: str, move sym: str) -> u32 fails
 // Calls a mounted host function. Arguments stay on the value stack for GC.
 priv fn Vm.call_host(mut vm: Vm, hid: u32, arg_start: u64, argc: u64) -> HostOut needs { std.sys.Clock, Host } fails { EsError } {
     vm.charge_step()?
+    vm.check_deadline()?
     let call = HostCall {
         module: vm.host_fns[hid.to_u64()].mod_name.clone(),
         name: vm.host_fns[hid.to_u64()].fn_name.clone(),
@@ -880,8 +931,8 @@ priv fn Vm.call_host(mut vm: Vm, hid: u32, arg_start: u64, argc: u64) -> HostOut
     defer vm.leave_host()
     let s = vm.enter_scope()
     defer vm.exit_scope(move s)
-    let res = match try Host.call(call, mut vm) {
-        .Ok(v) => v,
+    let step = match try Host.call(call, mut vm) {
+        .Ok(st) => st,
         .Err(e) => {
             if e is .AppFail { msg } {
                 let fv = match vm.pending_fail {
@@ -889,14 +940,22 @@ priv fn Vm.call_host(mut vm: Vm, hid: u32, arg_start: u64, argc: u64) -> HostOut
                     .None => vm.heap.alloc_str(msg.clone())?,
                 }
                 vm.check_deadline()?
-                return HostOut { val: fv, failed: true }
+                return HostOut { val: fv, kind: HOST_FAIL }
             }
             fail e
         }
     }
-    let raw_res = vm.unwrap_host(res)?
-    vm.check_deadline()?
-    HostOut { val: raw_res, failed: false }
+    match step {
+        .Done(res) => {
+            let raw_res = vm.unwrap_host(res)?
+            vm.check_deadline()?
+            HostOut { val: raw_res, kind: HOST_OK }
+        }
+        .Suspend(op_id) => {
+            vm.pending_op_id = op_id
+            HostOut { val: Value.Null, kind: HOST_SUSPEND }
+        }
+    }
 }
 
 priv fn Vm.call_native_get(mut vm: Vm, nid: u32, key: str) -> HostOut needs { std.sys.Clock, Host } fails { EsError } {
@@ -917,14 +976,14 @@ priv fn Vm.call_native_get(mut vm: Vm, nid: u32, key: str) -> HostOut needs { st
                     .None => vm.heap.alloc_str(msg.clone())?,
                 }
                 vm.check_deadline()?
-                return HostOut { val: fv, failed: true }
+                return HostOut { val: fv, kind: HOST_FAIL }
             }
             fail e
         }
     }
     let raw_res = vm.unwrap_host(res)?
     vm.check_deadline()?
-    HostOut { val: raw_res, failed: false }
+    HostOut { val: raw_res, kind: HOST_OK }
 }
 
 priv fn Vm.call_native_set(mut vm: Vm, nid: u32, key: str, val: Value) -> HostOut needs { std.sys.Clock, Host } fails { EsError } {
@@ -941,7 +1000,7 @@ priv fn Vm.call_native_set(mut vm: Vm, nid: u32, key: str, val: Value) -> HostOu
     match try Host.native_set(nref, key, hv, mut vm) {
         .Ok(_) => {
             vm.check_deadline()?
-            HostOut { val: val, failed: false }
+            HostOut { val: val, kind: HOST_OK }
         }
         .Err(e) => {
             if e is .AppFail { msg } {
@@ -950,7 +1009,7 @@ priv fn Vm.call_native_set(mut vm: Vm, nid: u32, key: str, val: Value) -> HostOu
                     .None => vm.heap.alloc_str(msg.clone())?,
                 }
                 vm.check_deadline()?
-                return HostOut { val: fv, failed: true }
+                return HostOut { val: fv, kind: HOST_FAIL }
             }
             fail e
         }
@@ -971,8 +1030,8 @@ priv fn Vm.call_native_method(mut vm: Vm, recv: Value, nid: u32, name: str, arg_
     defer vm.leave_host()
     let s = vm.enter_scope()
     defer vm.exit_scope(move s)
-    let res = match try Host.native_call(call, mut vm) {
-        .Ok(v) => v,
+    let step = match try Host.native_call(call, mut vm) {
+        .Ok(st) => st,
         .Err(e) => {
             if e is .AppFail { msg } {
                 let fv = match vm.pending_fail {
@@ -980,14 +1039,22 @@ priv fn Vm.call_native_method(mut vm: Vm, recv: Value, nid: u32, name: str, arg_
                     .None => vm.heap.alloc_str(msg.clone())?,
                 }
                 vm.check_deadline()?
-                return HostOut { val: fv, failed: true }
+                return HostOut { val: fv, kind: HOST_FAIL }
             }
             fail e
         }
     }
-    let raw_res = vm.unwrap_host(res)?
-    vm.check_deadline()?
-    HostOut { val: raw_res, failed: false }
+    match step {
+        .Done(res) => {
+            let raw_res = vm.unwrap_host(res)?
+            vm.check_deadline()?
+            HostOut { val: raw_res, kind: HOST_OK }
+        }
+        .Suspend(op_id) => {
+            vm.pending_op_id = op_id
+            HostOut { val: Value.Null, kind: HOST_SUSPEND }
+        }
+    }
 }
 
 priv fn Vm.leave_host(mut vm: Vm) { vm.in_host = false }
@@ -995,6 +1062,31 @@ priv fn Vm.leave_host(mut vm: Vm) { vm.in_host = false }
 // Execution is not re-entrant: a host call cannot start another run of the same VM.
 priv fn Vm.check_idle(vm: Vm) fails { EsError } {
     if vm.in_host { fail vm.rt_err("cannot run a VM from inside its own host call") }
+    if vm.suspended is .Some(_) { fail vm.rt_err("VM has a suspended execution; resume or cancel it first") }
+}
+
+priv fn Vm.pause_timer(mut vm: Vm) needs { std.sys.Clock } {
+    if vm.deadline_ns > 0u64 {
+        let now = std.sys.Clock.now()
+        vm.remaining_ns = if vm.deadline_ns > now { vm.deadline_ns - now } else { 0u64 }
+        vm.deadline_ns = 0u64
+    }
+}
+
+priv fn Vm.resume_timer(mut vm: Vm) needs { std.sys.Clock } fails { EsError } {
+    if vm.limits.max_duration_ms > 0u64 {
+        if vm.remaining_ns == 0u64 {
+            fail EsError.Timeout { limit_ms: vm.limits.max_duration_ms }
+        }
+        vm.deadline_ns = std.sys.Clock.now() + vm.remaining_ns
+    }
+}
+
+priv fn Vm.park(mut vm: Vm, op_id: u64, site: PendingSite) -> ExecOut needs { std.sys.Clock } {
+    vm.pause_timer()
+    vm.exec_gen += 1u64
+    vm.suspended = .Some(PendingSuspend { exec_gen: vm.exec_gen, op_id: op_id, site: site })
+    ExecOut { val: Value.Null, status: EXEC_SUSPENDED }
 }
 
 priv fn Vm.raise_failure(mut vm: Vm, err_val: Value) -> bool fails { EsError } {
@@ -1070,12 +1162,16 @@ priv fn Vm.invoke_value(
             let start = vm.stack.len()
             vm.stack.append_move(move args)
             let ho = vm.call_host(hid, start, argc)?
-            if ho.failed {
+            if ho.kind == HOST_SUSPEND {
+                vm.truncate_stack(start)
+                return vm.park(vm.pending_op_id, PendingSite.Frame)
+            }
+            if ho.kind == HOST_FAIL {
                 let _ = vm.raise_failure(ho.val)?
-                return ExecOut { val: Value.Null, unwound: true }
+                return ExecOut { val: Value.Null, status: EXEC_UNWOUND }
             }
             vm.truncate_stack(start)
-            ExecOut { val: ho.val, unwound: false }
+            ExecOut { val: ho.val, status: EXEC_DONE }
         }
         _ => fail vm.rt_err("value is not callable"),
     }
@@ -1236,17 +1332,20 @@ priv fn Vm.run_host_iter(mut vm: Vm) -> ExecOut needs { std.sys.Clock, Host } fa
         }
         let ho = vm.call_host(it.cb_id, arg_start, argc)?
         vm.truncate_stack(arg_start)
-        if ho.failed {
+        if ho.kind == HOST_SUSPEND {
+            return vm.park(vm.pending_op_id, PendingSite.HostIter)
+        }
+        if ho.kind == HOST_FAIL {
             let _ = vm.raise_failure(ho.val)?
             // Recovery unwound this iteration (and maybe outer ones).
             if vm.iters.len() < depth || (vm.iters.len() == depth && !(vm.iters[depth - 1u64].cb_host && vm.iters[depth - 1u64].cb_id == it.cb_id)) {
-                return ExecOut { val: Value.Null, unwound: true }
+                return ExecOut { val: Value.Null, status: EXEC_UNWOUND }
             }
             continue()
         }
         vm.step_array_iter(ho.val)?
         if vm.iters.len() < depth {
-            return ExecOut { val: vm.peek(0u64)?, unwound: false }
+            return ExecOut { val: vm.peek(0u64)?, status: EXEC_DONE }
         }
         continue()
     }
@@ -1452,7 +1551,7 @@ priv fn Vm.call_builtin(
                     vm.heap.arr_push(aid, vm.stack[arg_start + i])?
                     continue(i + 1u64)
                 }
-                return ExecOut { val: Value.Num(vm.heap.arr_len(aid).to_f64()), unwound: false }
+                return ExecOut { val: Value.Num(vm.heap.arr_len(aid).to_f64()), status: EXEC_DONE }
             }
             if mid == MID_SUM {
                 let n = vm.heap.arr_len(aid)
@@ -1461,7 +1560,7 @@ priv fn Vm.call_builtin(
                     let it = vm.heap.arr_get(aid, i)
                     if it is .Num(x) { acc += x } else { fail vm.rt_err("sum() requires numeric elements") }
                 }
-                return ExecOut { val: Value.Num(acc), unwound: false }
+                return ExecOut { val: Value.Num(acc), status: EXEC_DONE }
             }
             if mid == MID_JOIN {
                 let joined = if argc > 0u64 && !(vm.stack[arg_start + 0] is .Null) {
@@ -1479,7 +1578,7 @@ priv fn Vm.call_builtin(
                     vm.heap.join(aid, ",")?
                 }
                 let sv = vm.heap.alloc_str(move joined)?
-                return ExecOut { val: sv, unwound: false }
+                return ExecOut { val: sv, status: EXEC_DONE }
             }
             if mid == MID_INCLUDES {
                 let target = if argc > 0u64 { vm.stack[arg_start + 0] } else { Value.Null }
@@ -1491,7 +1590,7 @@ priv fn Vm.call_builtin(
                     if it.strict_eq(target, vm.heap) { break true }
                     continue(i + 1u64)
                 }
-                return ExecOut { val: Value.Bool(found), unwound: false }
+                return ExecOut { val: Value.Bool(found), status: EXEC_DONE }
             }
             if mid == MID_SLICE {
                 let n = vm.heap.arr_len(aid)
@@ -1504,7 +1603,7 @@ priv fn Vm.call_builtin(
                     vm.heap.arr_push(out_id, vm.heap.arr_get(aid, i))?
                     continue(i + 1u64)
                 }
-                return ExecOut { val: out_arr, unwound: false }
+                return ExecOut { val: out_arr, status: EXEC_DONE }
             }
             if mid == MID_FILTER || mid == MID_MAP || mid == MID_FLAT_MAP || mid == MID_FIND || mid == MID_SOME || mid == MID_EVERY || mid == MID_REDUCE || mid == MID_SORT_BY {
                 let method = vm.read_const_str(proto_id, cid)
@@ -1512,7 +1611,7 @@ priv fn Vm.call_builtin(
             }
             if mid == MID_SORT {
                 let sorted = vm.stable_sort_by_keys(aid, aid)?
-                return ExecOut { val: sorted, unwound: false }
+                return ExecOut { val: sorted, status: EXEC_DONE }
             }
             let method = vm.read_const_str(proto_id, cid)
             fail vm.rt_err("unknown array method '$method'")
@@ -1520,15 +1619,15 @@ priv fn Vm.call_builtin(
         .Str(sid, _) => {
             if mid == MID_TRIM {
                 let out_s = if vm.heap.strings.get_view(sid.to_u64()) is .Some(s) { s.trim() } else { "" }
-                return ExecOut { val: vm.heap.alloc_str(move out_s)?, unwound: false }
+                return ExecOut { val: vm.heap.alloc_str(move out_s)?, status: EXEC_DONE }
             }
             if mid == MID_TO_LOWER {
                 let out_s = if vm.heap.strings.get_view(sid.to_u64()) is .Some(s) { std.text.lower(s) } else { "" }
-                return ExecOut { val: vm.heap.alloc_str(move out_s)?, unwound: false }
+                return ExecOut { val: vm.heap.alloc_str(move out_s)?, status: EXEC_DONE }
             }
             if mid == MID_TO_UPPER {
                 let out_s = if vm.heap.strings.get_view(sid.to_u64()) is .Some(s) { std.text.upper(s) } else { "" }
-                return ExecOut { val: vm.heap.alloc_str(move out_s)?, unwound: false }
+                return ExecOut { val: vm.heap.alloc_str(move out_s)?, status: EXEC_DONE }
             }
             if mid == MID_REPLACE {
                 let replaced: Option<str> = if argc >= 2u64 && vm.stack[arg_start + 0] is .Str(fid, _) && vm.stack[arg_start + 1] is .Str(tid, _) {
@@ -1557,9 +1656,9 @@ priv fn Vm.call_builtin(
                     } else { .None }
                 }
                 if replaced is .Some(out_s) {
-                    return ExecOut { val: vm.heap.alloc_str(move out_s)?, unwound: false }
+                    return ExecOut { val: vm.heap.alloc_str(move out_s)?, status: EXEC_DONE }
                 }
-                return ExecOut { val: recv, unwound: false }
+                return ExecOut { val: recv, status: EXEC_DONE }
             }
             if mid == MID_SLICE {
                 let sub = if vm.heap.strings.get_view(sid.to_u64()) is .Some(s) {
@@ -1570,7 +1669,7 @@ priv fn Vm.call_builtin(
                     let e_at = char_offset(s, e_idx)
                     if s_at < e_at { s[s_at..e_at].clone() } else { "" }
                 } else { "" }
-                return ExecOut { val: vm.heap.alloc_str(move sub)?, unwound: false }
+                return ExecOut { val: vm.heap.alloc_str(move sub)?, status: EXEC_DONE }
             }
             if mid == MID_SPLIT {
                 let out_arr = vm.heap.alloc_array([])?
@@ -1578,7 +1677,7 @@ priv fn Vm.call_builtin(
                 // Without a separator the whole string is the only part.
                 if argc == 0u64 || vm.stack[arg_start] is .Null {
                     vm.heap.arr_push(out_id, recv)?
-                    return ExecOut { val: out_arr, unwound: false }
+                    return ExecOut { val: out_arr, status: EXEC_DONE }
                 }
                 // Re-borrow the receiver view per piece so alloc_str runs outside the
                 // borrow without cloning the full receiver string or buffering pieces.
@@ -1612,7 +1711,7 @@ priv fn Vm.call_builtin(
                         continue(step.1)
                     }
                 }
-                return ExecOut { val: out_arr, unwound: false }
+                return ExecOut { val: out_arr, status: EXEC_DONE }
             }
             if mid == MID_INCLUDES || mid == MID_STARTS_WITH || mid == MID_ENDS_WITH {
                 let matched = if argc > 0u64 && vm.stack[arg_start + 0] is .Str(arg_id, _) {
@@ -1631,7 +1730,7 @@ priv fn Vm.call_builtin(
                         else { s.ends_with(arg_s) }
                     } else { false }
                 }
-                return ExecOut { val: Value.Bool(matched), unwound: false }
+                return ExecOut { val: Value.Bool(matched), status: EXEC_DONE }
             }
             let method = vm.read_const_str(proto_id, cid)
             fail vm.rt_err("unknown string method '$method'")
@@ -1640,14 +1739,14 @@ priv fn Vm.call_builtin(
             if mid == MID_STRINGIFY {
                 let target = if argc > 0u64 { vm.stack[arg_start + 0] } else { Value.Null }
                 if target.json_omitted() {
-                    return ExecOut { val: Value.Null, unwound: false }
+                    return ExecOut { val: Value.Null, status: EXEC_DONE }
                 }
                 let js = json_stringify_depth(target, vm.heap, 0u64)?
-                return ExecOut { val: vm.heap.alloc_str(move js)?, unwound: false }
+                return ExecOut { val: vm.heap.alloc_str(move js)?, status: EXEC_DONE }
             }
             if mid == MID_PARSE {
                 let src = if argc > 0u64 { vm.stack[arg_start + 0].stringify(vm.heap)? } else { "" }
-                return ExecOut { val: json_parse(move src, mut vm.heap)?, unwound: false }
+                return ExecOut { val: json_parse(move src, mut vm.heap)?, status: EXEC_DONE }
             }
             let method = vm.read_const_str(proto_id, cid)
             fail vm.rt_err("unknown JSON method '$method'")
@@ -1670,7 +1769,7 @@ priv fn Vm.call_builtin(
                     vm.heap.arr_push(out_id, sv)?
                     continue(i + 1u64)
                 }
-                return ExecOut { val: out_arr, unwound: false }
+                return ExecOut { val: out_arr, status: EXEC_DONE }
             }
             let method = vm.read_const_str(proto_id, cid)
             fail vm.rt_err("unknown Object method '$method'")
@@ -1682,7 +1781,7 @@ priv fn Vm.call_builtin(
                     else if mid == MID_CEIL { std.f64.ceil(x) }
                     else if mid == MID_ROUND { std.f64.round(x) }
                     else { std.f64.abs(x) }
-                return ExecOut { val: Value.Num(r), unwound: false }
+                return ExecOut { val: Value.Num(r), status: EXEC_DONE }
             }
             if mid == MID_MIN || mid == MID_MAX {
                 if argc == 0u64 {
@@ -1696,7 +1795,7 @@ priv fn Vm.call_builtin(
                     acc = if mid == MID_MIN { std.f64.min(acc, v) } else { std.f64.max(acc, v) }
                     continue(i + 1u64)
                 }
-                return ExecOut { val: Value.Num(acc), unwound: false }
+                return ExecOut { val: Value.Num(acc), status: EXEC_DONE }
             }
             let method = vm.read_const_str(proto_id, cid)
             fail vm.rt_err("unknown Math method '$method'")
@@ -1749,7 +1848,7 @@ priv fn Vm.exec_loop(
 ) -> ExecOut needs { std.sys.Clock, Host } fails { EsError } {
     loop () {
         if vm.frames.len() <= target_depth {
-            return ExecOut { val: Value.Null, unwound: true }
+            return ExecOut { val: Value.Null, status: EXEC_UNWOUND }
         }
         vm.steps += 1u64
         if vm.steps > vm.limits.max_steps {
@@ -2065,10 +2164,10 @@ priv fn Vm.exec_loop(
                 vm.push(obj)
                 let ho = vm.call_native_get(nid, prop)?
                 let _ = vm.pop()?
-                if ho.failed {
+                if ho.kind == HOST_FAIL {
                     let _ = vm.raise_failure(ho.val)?
                     if vm.frames.len() <= target_depth {
-                        return ExecOut { val: Value.Null, unwound: true }
+                        return ExecOut { val: Value.Null, status: EXEC_UNWOUND }
                     }
                     continue()
                 }
@@ -2116,10 +2215,10 @@ priv fn Vm.exec_loop(
                 vm.push(val)
                 let ho = vm.call_native_set(nid, prop, val)?
                 vm.truncate_stack(vm.stack.len() - 2u64)
-                if ho.failed {
+                if ho.kind == HOST_FAIL {
                     let _ = vm.raise_failure(ho.val)?
                     if vm.frames.len() <= target_depth {
-                        return ExecOut { val: Value.Null, unwound: true }
+                        return ExecOut { val: Value.Null, status: EXEC_UNWOUND }
                     }
                     continue()
                 }
@@ -2163,10 +2262,10 @@ priv fn Vm.exec_loop(
                     vm.push(target)
                     let ho = vm.call_native_get(nid, key)?
                     let _ = vm.pop()?
-                    if ho.failed {
+                    if ho.kind == HOST_FAIL {
                         let _ = vm.raise_failure(ho.val)?
                         if vm.frames.len() <= target_depth {
-                            return ExecOut { val: Value.Null, unwound: true }
+                            return ExecOut { val: Value.Null, status: EXEC_UNWOUND }
                         }
                         continue()
                     }
@@ -2211,10 +2310,10 @@ priv fn Vm.exec_loop(
                     vm.push(val)
                     let ho = vm.call_native_set(nid, key, val)?
                     vm.truncate_stack(vm.stack.len() - 2u64)
-                    if ho.failed {
+                    if ho.kind == HOST_FAIL {
                         let _ = vm.raise_failure(ho.val)?
                         if vm.frames.len() <= target_depth {
-                            return ExecOut { val: Value.Null, unwound: true }
+                            return ExecOut { val: Value.Null, status: EXEC_UNWOUND }
                         }
                         continue()
                     }
@@ -2309,10 +2408,14 @@ priv fn Vm.exec_loop(
                 .HostFn(hid) => {
                     let start = vm.stack.len() - argc
                     let ho = vm.call_host(hid, start, argc)?
-                    if ho.failed {
+                    if ho.kind == HOST_SUSPEND {
+                        vm.truncate_stack(start - 1u64)
+                        return vm.park(vm.pending_op_id, PendingSite.Frame)
+                    }
+                    if ho.kind == HOST_FAIL {
                         let _ = vm.raise_failure(ho.val)?
                         if vm.frames.len() <= target_depth {
-                            return ExecOut { val: Value.Null, unwound: true }
+                            return ExecOut { val: Value.Null, status: EXEC_UNWOUND }
                         }
                         continue()
                     }
@@ -2352,10 +2455,14 @@ priv fn Vm.exec_loop(
             }
             if recv is .HostFn(hid) {
                 let ho = vm.call_host(hid, start, argc)?
-                if ho.failed {
+                if ho.kind == HOST_SUSPEND {
+                    vm.truncate_stack(start - 1u64)
+                    return vm.park(vm.pending_op_id, PendingSite.Frame)
+                }
+                if ho.kind == HOST_FAIL {
                     let _ = vm.raise_failure(ho.val)?
                     if vm.frames.len() <= target_depth {
-                        return ExecOut { val: Value.Null, unwound: true }
+                        return ExecOut { val: Value.Null, status: EXEC_UNWOUND }
                     }
                     continue()
                 }
@@ -2367,10 +2474,14 @@ priv fn Vm.exec_loop(
                 if !vm.heap.is_live(recv) { fail vm.rt_err("stale native resource") }
                 let mname = vm.read_const_str(proto_id, cid)
                 let ho = vm.call_native_method(recv, nid, mname, start, argc)?
-                if ho.failed {
+                if ho.kind == HOST_SUSPEND {
+                    vm.truncate_stack(start - 1u64)
+                    return vm.park(vm.pending_op_id, PendingSite.Frame)
+                }
+                if ho.kind == HOST_FAIL {
                     let _ = vm.raise_failure(ho.val)?
                     if vm.frames.len() <= target_depth {
-                        return ExecOut { val: Value.Null, unwound: true }
+                        return ExecOut { val: Value.Null, status: EXEC_UNWOUND }
                     }
                     continue()
                 }
@@ -2389,7 +2500,8 @@ priv fn Vm.exec_loop(
                     if vm.try_start_array_iter(mid, aid, cb_hid, true, start, argc)? {
                         if vm.iters.len() > before {
                             let hout = vm.run_host_iter()?
-                            if hout.unwound {
+                            if hout.status == EXEC_SUSPENDED { return hout }
+                            if hout.status == EXEC_UNWOUND {
                                 if vm.frames.len() <= target_depth { return hout }
                             }
                         }
@@ -2410,7 +2522,7 @@ priv fn Vm.exec_loop(
                 let made = vm.heap.str_len(sid)
                 if made > work { vm.charge_work(made - work)? }
             }
-            if out.unwound {
+            if out.status == EXEC_UNWOUND {
                 if vm.frames.len() <= target_depth { return out }
                 continue()
             }
@@ -2433,7 +2545,7 @@ priv fn Vm.exec_loop(
                 continue()
             }
             if vm.frames.len() <= target_depth {
-                return ExecOut { val: res, unwound: false }
+                return ExecOut { val: res, status: EXEC_DONE }
             }
             vm.push(res)
             continue()
@@ -2458,7 +2570,7 @@ priv fn Vm.exec_loop(
             let err_val = vm.pop()?
             let _ = vm.raise_failure(err_val)?
             if vm.frames.len() <= target_depth {
-                return ExecOut { val: Value.Null, unwound: true }
+                return ExecOut { val: Value.Null, status: EXEC_UNWOUND }
             }
             continue()
         }
@@ -2470,8 +2582,11 @@ priv fn Vm.exec_loop(
 priv fn Vm.arm_deadline(mut vm: Vm) needs { std.sys.Clock } {
     if vm.limits.max_duration_ms > 0u64 {
         let span = if vm.limits.max_duration_ms > 1000000000000u64 { 1000000000000u64 } else { vm.limits.max_duration_ms }
-        vm.deadline_ns = std.sys.Clock.now() + span * 1000000u64
+        let span_ns = span * 1000000u64
+        vm.remaining_ns = span_ns
+        vm.deadline_ns = std.sys.Clock.now() + span_ns
     } else {
+        vm.remaining_ns = 0u64
         vm.deadline_ns = 0u64
     }
 }
@@ -2484,6 +2599,11 @@ priv fn Vm.abandon(mut vm: Vm) {
     vm.recover_handlers.clear()
     vm.iters.clear()
     vm.pending_fail = .None
+    vm.suspended = .None
+    vm.exec_gen += 1u64
+    vm.active_run.active = false
+    vm.deadline_ns = 0u64
+    vm.remaining_ns = 0u64
     vm.gc()
 }
 
@@ -2495,7 +2615,191 @@ priv fn Vm.run_top(mut vm: Vm, callee: Value, move args: Vec<Value>) -> Value ne
     vm.arm_deadline()
     errdefer vm.abandon()
     let out = vm.invoke_value(callee, move args)?
+    if out.status == EXEC_SUSPENDED {
+        fail EsError.UnexpectedSuspend { op_id: vm.pending_op_id }
+    }
     out.val
+}
+
+priv fn Vm.finish_active_run(mut vm: Vm, val: Value) -> HostValue fails { EsError } {
+    let ar = vm.active_run
+    vm.active_run.active = false
+    if ar.active {
+        let slot_id = ar.slot_id
+        let single_proto = vm.programs[slot_id.to_u64()].proto_ids.len() <= 1u64
+        let no_retained = vm.retained.len() == vm.free_retained.len()
+        let no_scoped = vm.scope_roots.len() == 0u64
+        let scalar_ret = !(val is .Closure(_, _) || val is .Array(_, _) || val is .Object(_, _))
+        let can_drop = single_proto || (!ar.has_args && no_retained && no_scoped && scalar_ret)
+        if ar.cacheable {
+            if !can_drop {
+                if vm.last_run_slot is .Some(ls) && ls == slot_id {
+                    vm.last_run_slot = .None
+                }
+            } else if ar.freshly_loaded {
+                vm.last_run_slot = .Some(slot_id)
+            }
+        } else if can_drop {
+            vm.free_program(slot_id)
+        }
+    }
+    vm.push(val)
+    vm.maybe_gc()
+    vm.stack.clear()
+    vm.root_in_scope(val)?
+    vm.wrap_host(val)
+}
+
+priv fn Vm.current_token(vm: Vm) -> SuspendToken {
+    match vm.suspended {
+        .Some(p) => SuspendToken { owner: vm.id, exec_gen: p.exec_gen, op_id: p.op_id },
+        .None => SuspendToken { owner: vm.id, exec_gen: 0u64, op_id: 0u64 },
+    }
+}
+
+pub fn Vm.is_suspended(vm: Vm) -> bool {
+    vm.suspended is .Some(_)
+}
+
+/// Returns true if the VM is currently suspended and its cumulative active
+/// `max_duration_ms` budget was already exhausted before suspension completed.
+/// Hosts can inspect this immediately upon receiving `RunStatus.Suspended(tok)`
+/// to cancel the already-started external operation (`tok.op_id`) and call
+/// `vm.cancel(tok)` without waiting for the operation to finish.
+pub fn Vm.is_timed_out(vm: Vm) -> bool {
+    vm.limits.max_duration_ms > 0u64 && vm.suspended is .Some(_) && vm.remaining_ns == 0u64
+}
+
+/// Starts a compiled program in resumable mode with no bindings or dependencies.
+pub fn Vm.start(mut vm: Vm, prog: Program) -> RunStatus needs { std.sys.Clock, Host } fails { EsError } {
+    vm.start_with(prog, Bindings.new())?
+}
+
+/// Starts a compiled program in resumable mode.
+pub fn Vm.start_with(mut vm: Vm, prog: Program, bindings: Bindings) -> RunStatus needs { std.sys.Clock, Host } fails { EsError } {
+    vm.check_idle()?
+    vm.check_poison()?
+    vm.require_scope()?
+    vm.steps = 0
+    let loaded_slot: u32 = 0u32
+    let freshly: bool = false
+    let args: Vec<Value> = []
+    {
+        let s = vm.enter_scope()
+        defer vm.exit_scope(move s)
+        args = vm.resolve_entry_args(prog, bindings)?
+        for i in 0..args.len() { vm.root_in_scope(args[i])? }
+        let loaded = vm.load_program_ref(prog)?
+        loaded_slot = loaded.0
+        freshly = loaded.1
+    }
+    let has_args = args.len() > 0u64
+    let entry_pid = vm.programs[loaded_slot.to_u64()].entry_pid
+    let entry_cl = match try vm.heap.alloc_closure(entry_pid, []) {
+        .Ok(c) => c,
+        .Err(e) => {
+            if freshly { vm.free_program(loaded_slot) }
+            fail e
+        }
+    }
+    vm.active_run = ActiveRun { slot_id: loaded_slot, cacheable: true, freshly_loaded: freshly, has_args: has_args, active: true }
+    vm.arm_deadline()
+    errdefer vm.abandon()
+    let out = vm.invoke_value(entry_cl, move args)?
+    if out.status == EXEC_SUSPENDED {
+        return RunStatus.Suspended(vm.current_token())
+    }
+    RunStatus.Completed(vm.finish_active_run(out.val)?)
+}
+
+/// Resumes a suspended execution with a normal return value.
+pub fn Vm.resume(mut vm: Vm, token: SuspendToken, val: HostValue) -> RunStatus needs { std.sys.Clock, Host } fails { EsError } {
+    vm.check_poison()?
+    vm.require_scope()?
+    if vm.in_host { fail vm.rt_err("cannot resume a VM from inside its own host call") }
+    let .Some(p) = vm.suspended else {
+        fail vm.rt_err("VM is not suspended")
+    }
+    if token.owner != vm.id {
+        fail vm.rt_err("suspend token does not belong to this VM")
+    }
+    if token.exec_gen != p.exec_gen || token.op_id != p.op_id {
+        fail vm.rt_err("stale or duplicate suspend token")
+    }
+    vm.suspended = .None
+    vm.exec_gen += 1u64
+    errdefer vm.abandon()
+    let raw = vm.unwrap_host(val)?
+    vm.reject_stale_native(raw)?
+    vm.resume_timer()?
+    vm.check_deadline()?
+    let out = match p.site {
+        .Frame => {
+            if vm.frames.len() == 0u64 {
+                ExecOut { val: raw, status: EXEC_DONE }
+            } else {
+                vm.push(raw)
+                vm.exec_loop(0u64)?
+            }
+        }
+        .HostIter => {
+            vm.step_array_iter(raw)?
+            if vm.iters.len() > 0u64 && vm.iters[vm.iters.len() - 1u64].cb_host && vm.iters[vm.iters.len() - 1u64].frame_depth == vm.frames.len() {
+                let hout = vm.run_host_iter()?
+                if hout.status == EXEC_SUSPENDED { return RunStatus.Suspended(vm.current_token()) }
+            }
+            vm.exec_loop(0u64)?
+        }
+    }
+    if out.status == EXEC_SUSPENDED {
+        return RunStatus.Suspended(vm.current_token())
+    }
+    RunStatus.Completed(vm.finish_active_run(out.val)?)
+}
+
+/// Resumes a suspended execution with a recoverable application failure (caught by script `else`).
+pub fn Vm.resume_fail(mut vm: Vm, token: SuspendToken, err_val: HostValue) -> RunStatus needs { std.sys.Clock, Host } fails { EsError } {
+    vm.check_poison()?
+    vm.require_scope()?
+    if vm.in_host { fail vm.rt_err("cannot resume a VM from inside its own host call") }
+    let .Some(p) = vm.suspended else {
+        fail vm.rt_err("VM is not suspended")
+    }
+    if token.owner != vm.id {
+        fail vm.rt_err("suspend token does not belong to this VM")
+    }
+    if token.exec_gen != p.exec_gen || token.op_id != p.op_id {
+        fail vm.rt_err("stale or duplicate suspend token")
+    }
+    vm.suspended = .None
+    vm.exec_gen += 1u64
+    errdefer vm.abandon()
+    let raw = vm.unwrap_host(err_val)?
+    vm.reject_stale_native(raw)?
+    vm.resume_timer()?
+    vm.check_deadline()?
+    let _ = vm.raise_failure(raw)?
+    let out = vm.exec_loop(0u64)?
+    if out.status == EXEC_SUSPENDED {
+        return RunStatus.Suspended(vm.current_token())
+    }
+    RunStatus.Completed(vm.finish_active_run(out.val)?)
+}
+
+/// Cancels a suspended execution, releasing all execution state and leaving the VM reusable.
+pub fn Vm.cancel(mut vm: Vm, token: SuspendToken) fails { EsError } {
+    vm.check_poison()?
+    if vm.in_host { fail vm.rt_err("cannot cancel a VM from inside its own host call") }
+    let .Some(p) = vm.suspended else {
+        fail vm.rt_err("VM is not suspended")
+    }
+    if token.owner != vm.id {
+        fail vm.rt_err("suspend token does not belong to this VM")
+    }
+    if token.exec_gen != p.exec_gen || token.op_id != p.op_id {
+        fail vm.rt_err("stale or duplicate suspend token")
+    }
+    vm.abandon()
 }
 
 // Last injected value wins. Searches newest to oldest and stops at the first match.

@@ -31,6 +31,8 @@ pub enum EsError {
     AppFail { msg: str },
     // Uncaught application failure leaving the VM.
     Failed { msg: str, line: u32, func: str, trace: Vec<StackFrame> },
+    // Host suspended an external operation during a synchronous run/eval/call.
+    UnexpectedSuspend { op_id: u64 },
 }
 
 priv fn format_trace(trace: Vec<StackFrame>) -> str {
@@ -57,6 +59,7 @@ pub fn EsError.message(e: EsError) -> str {
         .InvalidEnv { msg } => "EnvError: $msg",
         .AppFail { msg } => "ApplicationFailure: $msg",
         .Failed { msg, line, func, trace } => "Failure at $func (line $line): $msg${format_trace(trace)}",
+        .UnexpectedSuspend { op_id } => "UnexpectedSuspendError: host suspended operation $op_id inside synchronous run; use start/start_with",
     }
 }
 

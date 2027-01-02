@@ -1,0 +1,208 @@
+namespace async_suspend
+
+// Demonstrates Increment 1: transparent suspension, sequential async operations,
+// collection mapping over async host functions, recovery with `else`, and a
+// practical host-side cancellation pattern (timeout, client disconnect, shutdown).
+
+priv struct PendingOp {
+    op_id: u64,
+    kind: str,
+    target: str,
+    cancelled: bool = false,
+}
+
+priv struct AsyncState {
+    next_op: u64 = 1u64,
+    pending: Vec<PendingOp> = [],
+    disallow_suspend: bool = false,
+}
+
+priv fn AsyncState.enqueue(mut s: AsyncState, move kind: str, move target: str) -> u64 fails { runnable.EsError } {
+    // Host-side suspension prohibition without any VM-specific mechanism:
+    // a host holding a short-lived lock or non-suspendable section simply rejects it here.
+    if s.disallow_suspend {
+        fail runnable.EsError.Runtime { msg: "suspension prohibited inside critical section", line: 0u32, func: "<host>", trace: [] }
+    }
+    let id = s.next_op
+    s.next_op += 1u64
+    s.pending.push(PendingOp { op_id: id, kind: move kind, target: move target })
+    id
+}
+
+priv fn AsyncState.take_op(mut s: AsyncState, op_id: u64) -> Option<PendingOp> {
+    loop (i: u64 = 0u64) {
+        if i >= s.pending.len() { break .None }
+        if s.pending[i].op_id == op_id && !s.pending[i].cancelled {
+            let op = PendingOp { op_id: s.pending[i].op_id, kind: s.pending[i].kind.clone(), target: s.pending[i].target.clone(), cancelled: false }
+            s.pending[i].cancelled = true
+            break .Some(op)
+        }
+        continue(i + 1u64)
+    }
+}
+
+priv fn AsyncState.cancel_op(mut s: AsyncState, op_id: u64) -> bool {
+    loop (i: u64 = 0u64) {
+        if i >= s.pending.len() { break false }
+        if s.pending[i].op_id == op_id && !s.pending[i].cancelled {
+            s.pending[i].cancelled = true
+            break true
+        }
+        continue(i + 1u64)
+    }
+}
+
+priv layer AsyncHost(st: Shared<Mutex<AsyncState>>): runnable.Host {
+    fn call(call: runnable.HostCall, mut vm: runnable.Vm) -> runnable.HostStep fails { runnable.EsError } {
+        if call.module == "http" && call.name == "get" {
+            if call.args.len() != 1u64 {
+                fail runnable.EsError.AppFail { msg: "http.get(url) requires 1 argument" }
+            }
+            let url = vm.as_str(call.args[0])?
+            let op_id = st.with_mutex { s => s.enqueue("http.get", move url)? }
+            return runnable.HostStep.Suspend(op_id)
+        }
+        fail runnable.EsError.Runtime { msg: "unknown host call ${call.module}.${call.name}", line: 0u32, func: "<host>", trace: [] }
+    }
+}
+
+priv enum CancelReason {
+    None,
+    Timeout,
+    ClientDisconnect,
+    AppShutdown,
+}
+
+// Drives a resumable VM execution with zero Scope held across async I/O.
+// External cancellation (timeout, client disconnect, shutdown) cancels both
+// the pending host operation and the suspended VM.
+priv fn drive(
+    mut vm: runnable.Vm,
+    st: Shared<Mutex<AsyncState>>,
+    prog: runnable.Program,
+    cancel_on_step: u64,
+    cancel_reason: CancelReason,
+) -> str needs { std.sys.Clock, runnable.Host } fails { runnable.EsError } {
+    let status = {
+        let s = vm.enter_scope()
+        defer vm.exit_scope(move s)
+        let b = runnable.Bindings.new()
+        b.provide("http", vm.namespace("http", ["get"])?)
+        vm.start_with(prog, b)?
+    }
+    let step = 0u64
+    loop (cur: runnable.RunStatus = status) {
+        match cur {
+            .Completed(v) => {
+                let s = vm.enter_scope()
+                defer vm.exit_scope(move s)
+                break vm.to_str(v)
+            }
+            .Suspended(tok) => {
+                step += 1u64
+                if cancel_on_step > 0u64 && step == cancel_on_step {
+                    let _ = st.with_mutex { s => s.cancel_op(tok.op_id) }
+                    vm.cancel(tok)?
+                    let why = match cancel_reason {
+                        .Timeout => "timeout",
+                        .ClientDisconnect => "client_disconnect",
+                        .AppShutdown => "app_shutdown",
+                        .None => "cancelled",
+                    }
+                    break "cancelled:$why(op=${tok.op_id})"
+                }
+                let .Some(op) = st.with_mutex { s => s.take_op(tok.op_id) } else {
+                    vm.cancel(tok)?
+                    break "cancelled:missing_op"
+                }
+                let next = {
+                    let s = vm.enter_scope()
+                    defer vm.exit_scope(move s)
+                    if op.target.contains("503") {
+                        let err = vm.str_val("upstream 503 for ${op.target}")?
+                        vm.resume_fail(tok, err)?
+                    } else {
+                        let body = vm.str_val("body(${op.target})")?
+                        vm.resume(tok, body)?
+                    }
+                }
+                continue(next)
+            }
+        }
+    }
+}
+
+priv fn run_all() -> str needs { std.sys.Clock } fails { runnable.EsError } {
+    let st = Shared.new_mutex(AsyncState {})
+    defer st.release_mutex()
+    provide { AsyncHost(st) } {
+        let vm = runnable.Vm.new(runnable.Limits.default())
+
+        // 1. Sequential async operations + recovery + collection map
+        let seq_prog = runnable.compile(r#"
+            import http;
+            let user = http.get("/users/42");
+            fn get_or_fallback(u) { let v = http.get(u) else (err) { return "fallback(" + err + ")"; }; return v; }
+            let fallback = get_or_fallback("/profile/503");
+            let items = ["/a", "/b"].map(http.get);
+            return user + " | " + fallback + " | " + items.join(",");
+        "#)?
+        let r1 = drive(mut vm, st, seq_prog, 0u64, CancelReason.None)?
+
+        // 2. Host-side cancellation on timeout, client disconnect, and shutdown
+        let r2 = drive(mut vm, st, seq_prog, 2u64, CancelReason.Timeout)?
+        let r3 = drive(mut vm, st, seq_prog, 1u64, CancelReason.ClientDisconnect)?
+        let r4 = drive(mut vm, st, seq_prog, 3u64, CancelReason.AppShutdown)?
+
+        // 3. Unexpected suspension in a synchronous run_with: host gets op_id to cancel external op
+        let r5 = {
+            let s = vm.enter_scope()
+            defer vm.exit_scope(move s)
+            let b = runnable.Bindings.new()
+            b.provide("http", vm.namespace("http", ["get"])?)
+            match try vm.run_with(seq_prog, b) {
+                .Err(.UnexpectedSuspend { op_id }) => {
+                    let cancelled = st.with_mutex { x => x.cancel_op(op_id) }
+                    "sync_unexpected_suspend:op=$op_id,cleaned=$cancelled"
+                }
+                _ => "unexpected_ok",
+            }
+        }
+
+        // 4. Host-prohibited suspension inside a non-suspendable section
+        st.with_mutex { x => x.disallow_suspend = true }
+        let r6 = match try drive(mut vm, st, seq_prog, 0u64, CancelReason.None) {
+            .Err(e) => if e.message().contains("suspension prohibited") { "prohibited:ok" } else { "prohibited:wrong" },
+            .Ok(_) => "prohibited:unexpected_ok",
+        }
+        st.with_mutex { x => x.disallow_suspend = false }
+
+        "1: $r1\n2: $r2\n3: $r3\n4: $r4\n5: $r5\n6: $r6\n"
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    match try run_all() {
+        .Ok(out) => {
+            std.sys.Stdio.write_out(out)?
+            0u8
+        }
+        .Err(e) => {
+            std.sys.Stdio.write_out("${e.message()}\n")?
+            1u8
+        }
+    }
+}
+
+test "async_suspend example: sequential ops, recovery, cancel patterns, sync cleanup, prohibition" {
+    provide { std.sys.Clock.Fixed } {
+        let out = run_all()?
+        assert out.contains("1: body(/users/42) | fallback(upstream 503 for /profile/503) | body(/a),body(/b)")
+        assert out.contains("2: cancelled:timeout(")
+        assert out.contains("3: cancelled:client_disconnect(")
+        assert out.contains("4: cancelled:app_shutdown(")
+        assert out.contains("5: sync_unexpected_suspend:")
+        assert out.contains("cleaned=true")
+        assert out.contains("6: prohibited:ok")
+    }
+}

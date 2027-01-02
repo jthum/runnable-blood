@@ -682,3 +682,48 @@ All size builds use identical flags (`--release --opt z --lto full --strip-blame
 | `chain_obj_alloc_5k` (rebuilt object) | 4.60 / **6.59** / 9.12 ms | 4.40 / **4.50** / 8.66 ms | **2.50× slower** than native; +6.74 MB extra VM allocs; 1 GC cycle |
 
 All three chaining benchmarks assert identical final host state (`status == 201`, `headers == 5000`, `body_len == 2`). Both `chain_native_5k` and `chain_obj_cached_5k` incur the exact same `2,765,600 B` VM string-literal allocation across 35,000 chains and **0 B** of chaining-wrapper allocation.
+
+
+---
+
+## Increment 1 — Transparent Suspension (Blood `0.0.30`)
+
+Measured side-by-side against `main` (`63a4bad`) with identical harnesses, flags, and 7 interleaved runs (49 samples per workload).
+
+### Binary size (`--release --opt z --lto full --strip-blame` + `strip`, vs `min_host_without` 71,936 B)
+
+| Binary | `main` (`63a4bad`) | Increment 1 (`suspension`) | Stripped Delta | `.text` Delta | Incremental vs `min_host_without` |
+|---|---:|---:|---:|---:|---:|
+| `host_plain` | 276,736 B (`.text`: 206,332) | 276,736 B (`.text`: 207,132) | **+0 B** | +800 B | 200.0 KiB |
+| `host_bind` | 289,024 B (`.text`: 219,420) | 289,024 B (`.text`: 220,140) | **+0 B** | +720 B | 212.0 KiB |
+| `host_native` | 313,600 B (`.text`: 239,852) | 313,600 B (`.text`: 240,380) | **+0 B** | +528 B | 236.0 KiB |
+| `host_suspend` | — | **293,120 B** (`.text`: 223,660) | **+4.0 KiB** vs `host_bind` | +4,240 B | **216.0 KiB** |
+
+### Synchronous path overhead (median of 49 interleaved samples)
+
+| Workload | `--opt z` `main` | `--opt z` Inc 1 (Delta) | `--release` `main` | `--release` Inc 1 (Delta) |
+|---|---:|---:|---:|---:|
+| `prop_rw_50k` | 19.27 ms | 19.01 ms (-1.4%) | 11.43 ms | 11.33 ms (-0.9%) |
+| `collections_2k` | 3.04 ms | 3.01 ms (-1.0%) | 1.84 ms | 1.80 ms (-2.1%) |
+| `host_call_10k` | 2.52 ms | 2.51 ms (-0.5%) | 1.77 ms | 1.70 ms (-4.0%) |
+| `native_get_10k` | 2.39 ms | 2.43 ms (+1.8%) | 1.52 ms | 1.52 ms (-0.4%) |
+| `native_set_10k` | 2.18 ms | 2.20 ms (+1.0%) | 1.44 ms | 1.44 ms (-0.2%) |
+| `native_call_10k` | 2.97 ms | 3.02 ms (+1.7%) | 1.98 ms | 2.09 ms (+5.6%) |
+| `chain_native_5k` | 2.72 ms | 2.81 ms (+3.3%) | 1.95 ms | 2.06 ms (+5.8%) |
+
+
+### Memory & allocations (Increment 1 standalone, fresh-process `mem_probe`)
+
+- `size_of<Vm>()`: **880 B** (vs 816 B on `main`, +64 B inline).
+- Suspension-specific heap allocations: **0 B** (`PendingSuspend` is inline on `Vm`).
+
+| Scenario | Count | VM-Accounted / VM | Process `VmRSS` Delta | `VmRSS` / VM |
+|---|---:|---:|---:|---:|
+| Empty `Vm.new` | 10,000 | 0 B | 8,700 KiB | **891 B** |
+| Minimal suspended (`http.get`) | 10,000 | **374 B** | **36,528 KiB** (~35.7 MiB) | **3.74 KiB** |
+| Rich suspended (array + obj + closure) | 1,000 | **1,262 B** | 5,160 KiB | **5.28 KiB** |
+
+### Verification
+- Unit tests: **35/35** workspace suites pass.
+- Conformance: **34/34** pass.
+- Fuzzer: **20,000** normal + **20,000** `--gc-stress` cases pass (0 slow/failures).

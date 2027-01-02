@@ -18,7 +18,7 @@ pub struct NativeRef {
 }
 
 /// One method call from a script on an opaque native resource.
-/// `recv` is the validated receiver value; a mutating/builder method can return `call.recv`
+/// `recv` is the validated receiver value; a mutating/builder method can return `HostStep.Done(call.recv)`
 /// directly for zero-allocation chaining.
 pub struct NativeCall {
     pub recv: HostValue,
@@ -27,18 +27,24 @@ pub struct NativeCall {
     pub args: Vec<HostValue>,
 }
 
+/// Result of a host function or native method call.
+/// `@derive(Copy)` (32 B): zero heap allocation and zero drop glue on the sync path.
+@derive(Copy)
+pub enum HostStep {
+    Done(HostValue),
+    Suspend(u64),
+}
+
 /// What a VM asks of its embedder. Provide a layer around code that runs scripts.
-/// Default implementations keep existing hosts source-compatible and fail with clear errors
-/// for unsupported native operations.
 pub service Host default Host.Strict {
-    fn call(_call: HostCall, mut _vm: Vm) -> HostValue fails { EsError } { HostValue.null() }
+    fn call(_call: HostCall, mut _vm: Vm) -> HostStep fails { EsError } { HostStep.Done(HostValue.null()) }
     fn native_get(_resource: NativeRef, key: str, mut _vm: Vm) -> HostValue fails { EsError } {
         fail EsError.Runtime { msg: "native resource does not support reading property '$key'", line: 0u32, func: "<native>", trace: [] }
     }
     fn native_set(_resource: NativeRef, key: str, _val: HostValue, mut _vm: Vm) fails { EsError } {
         fail EsError.Runtime { msg: "native resource does not support writing property '$key'", line: 0u32, func: "<native>", trace: [] }
     }
-    fn native_call(call: NativeCall, mut _vm: Vm) -> HostValue fails { EsError } {
+    fn native_call(call: NativeCall, mut _vm: Vm) -> HostStep fails { EsError } {
         fail EsError.Runtime { msg: "unknown native method '${call.name}'", line: 0u32, func: "<native>", trace: [] }
     }
 }
