@@ -344,11 +344,11 @@ test "hardening: limits, set_limits, set_root, handles, nesting depth, GC pressu
         defer vm.exit_scope(move _sc_vm)
         let low = vm.limits()
         low.max_memory_bytes = 8192
-        vm.set_limits(low)
+        vm.set_limits(low)?
         assert failure(try vm.str_val(repeat_str("a", 12000))).starts_with("MemoryLimitError")
         let high = vm.limits()
         high.max_memory_bytes = 65536
-        vm.set_limits(high)
+        vm.set_limits(high)?
         assert vm.str_val(repeat_str("a", 12000))?.type_name() == "string"
 
         // Preflight syntax failure resets vm.steps and abandon reclaims memory
@@ -2896,6 +2896,9 @@ test "suspension: cumulative active time, limits surviving suspend, GC, native r
                 .Completed(_) => { assert false; fail EsError.Runtime { msg: "expected suspend", line: 0u32, func: "test", trace: [] } },
             }
             assert status_err(try nat_vm.resume(tok_n2, c)).contains("stale")
+            // Invalid resume value leaves the legitimate suspension intact and usable
+            assert nat_vm.is_suspended()
+            nat_vm.cancel(tok_n2)?
             assert !nat_vm.is_suspended()
             h
         }
@@ -4320,5 +4323,237 @@ test "callbacks: nested host-function callbacks (3 levels: sync, suspend, fail, 
         }
         assert vm.native_conts.len() == 0u64
         assert vm.pending is .None
+    }
+}
+
+
+// --- Phase 1 Correctness & Contract Fix Regressions ---
+
+struct Phase1CbLog {
+    next_op: u64 = 1u64,
+    next_cont: u64 = 1u64,
+    pending: Vec<u64> = [],
+    done: Vec<(u64, u8)> = [], // (cont_id, 0=Ok, 1=AppFail, 2=Terminal, 3=Cancelled)
+    double_done: bool = false,
+    reentry_failed: bool = false,
+}
+
+layer Phase1Host(log: Shared<Mutex<Phase1CbLog>>): Host {
+    fn call(call: HostCall, mut vm: Vm) -> HostStep fails { EsError } {
+        if call.module == "io" && call.name == "wait" {
+            let op_id = log.with_mutex { l => { let id = l.next_op; l.next_op += 1u64; id } }
+            return HostStep.Suspend(op_id)
+        }
+        if call.module == "cb" && call.name == "wrap" {
+            let cid = log.with_mutex { l => { let id = l.next_cont; l.next_cont += 1u64; l.pending.push(id); id } }
+            errdefer log.with_mutex { l => { if l.pending.len() > 0u64 { let _ = l.pending.pop() catch { std.NotFound => 0u64 } } } }
+            return vm.call_script(call.args[0], [], cid)?
+        }
+        if call.module == "host" && call.name == "try_set_limits" {
+            vm.set_limits(Limits.default())?
+            return HostStep.Done(HostValue.null())
+        }
+        HostStep.Done(HostValue.num(0.0))
+    }
+    fn on_callback_done(cont_id: u64, outcome: CallbackOutcome, mut vm: Vm) -> HostStep fails { EsError } {
+        let tag: u8 = match outcome {
+            .Ok(_) => 0u8,
+            .AppFail(_) => 1u8,
+            .Terminal => 2u8,
+            .Cancelled => 3u8,
+        }
+        // On Terminal cleanup, verify script re-entry is rejected
+        if outcome is .Terminal {
+            let re = provide { std.sys.Clock.Fixed, Host.Strict } { try vm.eval("1 + 1;") }
+            if re.is_err() {
+                log.with_mutex { l => { l.reentry_failed = true } }
+            }
+        }
+        log.with_mutex { l => {
+            let found = false
+            let keep: Vec<u64> = []
+            for i in 0..l.pending.len() {
+                if l.pending[i] == cont_id && !found { found = true } else { keep.push(l.pending[i]) }
+            }
+            if !found { l.double_done = true }
+            l.pending = move keep
+            l.done.push((cont_id, tag))
+        } }
+        match outcome {
+            .Ok(v) => HostStep.Done(v),
+            .AppFail(e) => fail vm.fail_app(e),
+            .Terminal => HostStep.Done(HostValue.null()),
+            .Cancelled => HostStep.Done(HostValue.null()),
+        }
+    }
+}
+
+test "phase 1 fix 1: poisoning suspended VM allows cancel cleanup with LIFO Terminal and keeps VM poisoned" {
+    let log = Shared.new_mutex(Phase1CbLog {})
+    defer log.release_mutex()
+    provide { std.sys.Clock.Fixed, Phase1Host(log) } {
+        let vm = Vm.new(Limits.default())
+        let other = Vm.new(Limits.default())
+        let prog = compile_with(r#"cb.wrap(fn () => cb.wrap(fn () => io.wait()));"#, ["io", "cb"])?
+        let s_outer = vm.enter_scope()
+        defer vm.exit_scope(move s_outer)
+        let b = Bindings.new()
+        b.inject("io", vm.namespace("io", ["wait"])?)
+        b.inject("cb", vm.namespace("cb", ["wrap"])?)
+        let tok = match vm.start_with(prog, b)? {
+            .Suspended(t) => t,
+            .Completed(_) => { assert false; fail EsError.Runtime { msg: "expected suspend", line: 0u32, func: "test", trace: [] } },
+        }
+        // Poison vm while suspended with 2 nested native_conts
+        let wrong_s = other.enter_scope()
+        vm.exit_scope(move wrong_s)
+        assert vm.is_suspended()
+        // Ordinary resume is rejected because VM is poisoned
+        assert status_err(try vm.resume(tok, HostValue.num(1.0))).contains("poisoned")
+        // cancel() is permitted on a poisoned VM strictly for LIFO Terminal cleanup
+        vm.cancel(tok)?
+        assert !vm.is_suspended()
+        // Duplicate cancel is rejected
+        assert (try vm.cancel(tok)).is_err()
+        // VM remains permanently poisoned for ordinary execution
+        assert failure(try vm.eval("1 + 2;")).contains("poisoned")
+        let (pending_n, done_list, dbl, re_fail) = log.with_mutex { l => (l.pending.len(), l.done.clone(), l.double_done, l.reentry_failed) }
+        assert pending_n == 0u64
+        assert !dbl
+        assert re_fail
+        assert done_list.len() == 2u64
+        // Reverse LIFO order: cont 2 then cont 1, both Terminal (2u8)
+        assert done_list[0].0 == 2u64 && done_list[0].1 == 2u8
+        assert done_list[1].0 == 1u64 && done_list[1].1 == 2u8
+    }
+}
+
+test "phase 1 fix 2: invalid resume/resume_fail values leave legitimate suspension usable" {
+    let log = Shared.new_mutex(Phase1CbLog {})
+    defer log.release_mutex()
+    provide { std.sys.Clock.Fixed, Phase1Host(log) } {
+        let vm = Vm.new(Limits.default())
+        let other = Vm.new(Limits.default())
+        let s0 = vm.enter_scope()
+        defer vm.exit_scope(move s0)
+        let s1 = other.enter_scope()
+        defer other.exit_scope(move s1)
+        let foreign = other.str_val("from_other")?
+        let rev_nat = vm.native_val(1u16, 77u64)?
+        assert vm.native_revoke(rev_nat)?
+        let prog = compile_with(r#"cb.wrap(fn () { let v = io.wait() else "recovered"; return v; });"#, ["io", "cb"])?
+        let b = Bindings.new()
+        b.inject("io", vm.namespace("io", ["wait"])?)
+        b.inject("cb", vm.namespace("cb", ["wrap"])?)
+
+        // Case A: resume() rejects foreign and revoked-native values without consuming suspension
+        let tok1 = match vm.start_with(prog, b)? {
+            .Suspended(t) => t,
+            .Completed(_) => { assert false; fail EsError.Runtime { msg: "expected suspend", line: 0u32, func: "test", trace: [] } },
+        }
+        assert status_err(try vm.resume(tok1, foreign)).contains("does not belong to this VM")
+        assert vm.is_suspended()
+        assert status_err(try vm.resume(tok1, rev_nat)).contains("stale")
+        assert vm.is_suspended()
+        // Legitimate resume still succeeds!
+        let out1 = match vm.resume(tok1, vm.str_val("ok_val")?)? {
+            .Completed(v) => vm.to_str(v),
+            .Suspended(_) => { assert false; "" },
+        }
+        assert out1 == "ok_val"
+
+        // Case B: resume_fail() rejects foreign and revoked-native values without consuming suspension
+        let tok2 = match vm.start_with(prog, b)? {
+            .Suspended(t) => t,
+            .Completed(_) => { assert false; fail EsError.Runtime { msg: "expected suspend", line: 0u32, func: "test", trace: [] } },
+        }
+        assert status_err(try vm.resume_fail(tok2, foreign)).contains("does not belong to this VM")
+        assert vm.is_suspended()
+        assert status_err(try vm.resume_fail(tok2, rev_nat)).contains("stale")
+        assert vm.is_suspended()
+        // Legitimate resume_fail still succeeds and recovers via else!
+        let out2 = match vm.resume_fail(tok2, vm.str_val("err")?)? {
+            .Completed(v) => vm.to_str(v),
+            .Suspended(_) => { assert false; "" },
+        }
+        assert out2 == "recovered"
+        let (pending_n, dbl) = log.with_mutex { l => (l.pending.len(), l.double_done) }
+        assert pending_n == 0u64 && !dbl
+    }
+}
+
+test "phase 1 fix 3: set_limits requires idle healthy VM and honours live memory floor" {
+    let log = Shared.new_mutex(Phase1CbLog {})
+    defer log.release_mutex()
+    provide { std.sys.Clock.Fixed, Phase1Host(log) } {
+        let vm = Vm.new(Limits { max_steps: 50000, max_memory_bytes: 65536, max_call_depth: 32, max_duration_ms: 1000 })
+        let s = vm.enter_scope()
+        defer vm.exit_scope(move s)
+
+        // Live retained allocation cannot be undercut by set_limits; previous limits stay intact
+        let big = vm.str_val(repeat_str("x", 4000))?
+        let h = vm.retain(big)?
+        let too_low = Limits { max_steps: 100, max_memory_bytes: 1024, max_call_depth: 8, max_duration_ms: 50 }
+        let res_low = try vm.set_limits(too_low)
+        assert res_low.is_err()
+        assert vm.limits().max_memory_bytes == 65536u64
+        assert vm.limits().max_steps == 50000u64
+        vm.release(h)?
+
+        // Rejected inside host call
+        let bh = Bindings.new()
+        bh.inject("host", vm.namespace("host", ["try_set_limits"])?)
+        assert (try vm.eval_with("host.try_set_limits();", bh)).is_err()
+
+        // Rejected while suspended
+        let prog = compile_with("io.wait();", ["io"])?
+        let bi = Bindings.new()
+        bi.inject("io", vm.namespace("io", ["wait"])?)
+        let tok = match vm.start_with(prog, bi)? {
+            .Suspended(t) => t,
+            .Completed(_) => { assert false; fail EsError.Runtime { msg: "expected suspend", line: 0u32, func: "test", trace: [] } },
+        }
+        assert (try vm.set_limits(Limits.default())).is_err()
+        assert vm.limits().max_memory_bytes == 65536u64
+        vm.cancel(tok)?
+
+        // Rejected when poisoned
+        let other = Vm.new(Limits.default())
+        let ws = other.enter_scope()
+        vm.exit_scope(move ws)
+        assert (try vm.set_limits(Limits.default())).is_err()
+    }
+}
+
+test "phase 1 fix 4: retain, obj_set and arr_push trigger GC before MemoryLimit and preserve rooting/rollback" {
+    provide { std.sys.Clock.Fixed, Host.Strict } {
+        // Under tight cap with reclaimable garbage, retain / obj_set / arr_push collect instead of failing prematurely
+        let vm = Vm.new(Limits { max_steps: 100000, max_memory_bytes: 8192, max_call_depth: 32, max_duration_ms: 0 })
+        vm.set_gc_stress(true)
+        let s = vm.enter_scope()
+        defer vm.exit_scope(move s)
+        let obj = vm.obj_new()?
+        let arr = vm.arr_new()?
+        let v_str = vm.str_val("rooted_value")?
+        // Create garbage in inner scope so heap is near cap
+        {
+            let inner = vm.enter_scope()
+            defer vm.exit_scope(move inner)
+            let _ = vm.str_val(repeat_str("g", 5000))?
+        }
+        // Now inner garbage is unrooted; obj_set, arr_push, retain must collect and succeed while keeping args rooted!
+        vm.obj_set(obj, "k1", v_str)?
+        vm.arr_push(arr, v_str)?
+        let h = vm.retain(v_str)?
+        assert vm.as_str(vm.obj_get(obj, "k1")?)? == "rooted_value"
+        assert vm.as_str(vm.get(h)?)? == "rooted_value"
+        vm.release(h)?
+
+        // Rollback when truly out of memory: object/array stay intact
+        let pin = vm.str_val(repeat_str("p", 7500))?
+        let _hp = vm.retain(pin)?
+        let res_obj = try vm.obj_set(obj, repeat_str("z", 1000), v_str)
+        assert res_obj.is_err()
+        assert vm.as_str(vm.obj_get(obj, "k1")?)? == "rooted_value"
     }
 }

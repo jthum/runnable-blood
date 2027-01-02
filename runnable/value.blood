@@ -415,6 +415,15 @@ pub fn Heap.obj_get(h: Heap, id: u32, key: str) -> Value {
 }
 
 pub fn Heap.obj_set(mut h: Heap, id: u32, move key: str, val: Value) fails { EsError } {
+    if h.obj_try_set(id, move key, val) is .Some(k) {
+        let n = h.objects[id.to_u64()].keys.len()
+        let cost = 40u64 + k.len() + if n > INDEX_AT { 16u64 } else if n == INDEX_AT { 16u64 * (n + 1u64) } else { 0u64 }
+        fail EsError.MemoryLimit { used: h.mem_bytes + cost, limit: h.max_memory_bytes }
+    }
+}
+
+// Like obj_set, but returns the key without changing the heap if charging fails.
+pub fn Heap.obj_try_set(mut h: Heap, id: u32, move key: str, val: Value) -> Option<str> {
     let oid = id.to_u64()
     if oid < h.objects.len() {
         let n = h.objects[oid].keys.len()
@@ -423,12 +432,14 @@ pub fn Heap.obj_set(mut h: Heap, id: u32, move key: str, val: Value) fails { EsE
             h.objects[oid].vals.set(pos, val) catch { std.NotFound => () }
         } else {
             let cost = 40u64 + key.len() + if n > INDEX_AT { 16u64 } else if n == INDEX_AT { 16u64 * (n + 1u64) } else { 0u64 }
-            h.charge(cost)?
+            if h.mem_bytes + cost > h.max_memory_bytes { return .Some(move key) }
+            h.mem_bytes += cost
             h.objects[oid].keys.push(move key)
             h.objects[oid].vals.push(val)
             if n >= INDEX_AT { h.objects[oid].reindex() }
         }
     }
+    .None
 }
 
 pub fn Heap.obj_find(h: Heap, id: u32, key: str) -> Option<u64> {

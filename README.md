@@ -145,7 +145,7 @@ Close nested scopes in LIFO order (the reverse order `defer` gives automatically
 
 ### Memory cap
 
-`Limits.max_memory_bytes` (default 1 MiB) covers **VM-accounted memory only**. It is not a limit on total allocator usage or process memory. The following allocations fall outside the cap:
+`Limits.max_memory_bytes` (default 1 MiB) covers **VM-accounted memory only**. It is not a limit on total allocator usage or process memory. Observed process-RSS multipliers (e.g., 1.28×–7.38× post-GC accounted bytes across measured workloads in `docs/verification-feasibility.md`) are workload-specific measurements, not guaranteed upper bounds. The following allocations fall outside the cap:
 
 - Host source text.
 - Transient lexer/compiler buffers.
@@ -186,7 +186,9 @@ Resumable execution API on `Vm`:
 Key guarantees:
 - **Zero new syntax or bytecode:** scripts write ordinary sequential code, `items.map(http.get)`, nested closures, and `else` recovery blocks.
 - **Cumulative active execution time:** `Limits.max_duration_ms` pauses while suspended and charges active VM execution plus synchronous native time. External operation timeouts and wall-clock deadlines belong to the host via `vm.cancel(token)`. If the budget is exhausted *before* a host call, the VM fails with `EsError.Timeout` before calling the host. If synchronous work *inside* a host call exhausts the budget just before returning `HostStep.Suspend(op_id)`, the VM still returns `RunStatus.Suspended(tok)` so the host receives `tok.op_id` to cancel the already-started external operation; `vm.is_timed_out()` reports `true`, and any `resume`/`resume_fail` fails immediately with `EsError.Timeout`.
-- **Token integrity:** `SuspendToken` carries `(owner, exec_gen, op_id)`. Duplicate, stale, cross-VM, and reused-`op_id` tokens are rejected without corrupting a live suspension.
+- **Token integrity:** `SuspendToken` carries `(owner, exec_gen, op_id)`. Duplicate, stale, cross-VM, and reused-`op_id` tokens are rejected without corrupting a live suspension. Both `resume` and `resume_fail` validate the token *and* the supplied value (foreign VM, stale, or revoked native) before consuming the suspension, so rejected arguments leave the legitimate suspension usable.
+- **Poisoning & cleanup:** A poisoned VM stays permanently unusable for ordinary execution, but `vm.cancel(token)` remains allowed strictly as a cleanup path: outstanding native continuations receive exactly-once LIFO `CallbackOutcome.Terminal` cleanup with no script re-entry.
+- **`set_limits` & memory charging:** `vm.set_limits(limits)` is fallible (`fails { EsError }`) and permitted only on an idle, healthy VM (not poisoned, not suspended, not inside a host call); lowering `max_memory_bytes` below live accounted usage after collection fails and leaves the previous limits intact. `retain`, `obj_set`, and `arr_push` follow the same `make_room`-before-charge allocation policy as other heap APIs while keeping arguments rooted across collection.
 - **Unexpected sync suspend:** synchronous `run`/`run_with`/`eval`/`eval_with`/`call` fails with `EsError.UnexpectedSuspend { op_id }`, resetting the VM and giving the host the `op_id` to cancel any external operation it already started.
 - **Example:** `examples/async_suspend/` demonstrates sequential async operations, `items.map(http.get)`, `resume_fail` -> `else` recovery, timeout/disconnect/shutdown cancellation, sync unexpected-suspend cleanup, and host-side suspension prohibition.
 

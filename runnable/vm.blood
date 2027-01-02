@@ -345,8 +345,19 @@ pub fn Vm.limits(vm: Vm) -> Limits {
     vm.limits
 }
 
-/// Replaces execution limits and synchronizes the heap's memory cap and GC threshold.
-pub fn Vm.set_limits(mut vm: Vm, limits: Limits) {
+/// Replaces execution limits on an idle, healthy VM and synchronizes the heap's
+/// memory cap and GC threshold. Fails on poisoned, suspended, or active-host-call VMs,
+/// or if `limits.max_memory_bytes` is below live accounted usage after collection.
+/// A failed change leaves the previous limits intact.
+pub fn Vm.set_limits(mut vm: Vm, limits: Limits) fails { EsError } {
+    vm.check_poison()?
+    vm.check_idle()?
+    if limits.max_memory_bytes < vm.heap.mem_bytes {
+        vm.gc()
+        if limits.max_memory_bytes < vm.heap.mem_bytes {
+            fail EsError.MemoryLimit { used: vm.heap.mem_bytes, limit: limits.max_memory_bytes }
+        }
+    }
     vm.limits = limits
     vm.heap.max_memory_bytes = limits.max_memory_bytes
     if vm.gc_at > limits.max_memory_bytes {
@@ -417,7 +428,19 @@ pub fn Vm.fail_app(mut vm: Vm, val: HostValue) -> EsError {
 pub fn Vm.retain(mut vm: Vm, v: HostValue) -> Handle fails { EsError } {
     vm.check_poison()?
     let raw = vm.unwrap_host(v)?
-    vm.heap.charge(RETAIN_COST)?
+    let retry = vm.gc_stress || match try vm.heap.charge(RETAIN_COST) {
+        .Ok(_) => false,
+        .Err(.MemoryLimit { .. }) => true,
+        .Err(e) => fail e,
+    }
+    if retry {
+        let base = vm.stack.len()
+        vm.push(raw)
+        errdefer vm.truncate_stack(base)
+        vm.gc()
+        vm.heap.charge(RETAIN_COST)?
+        vm.truncate_stack(base)
+    }
     if vm.free_retained.len() > 0u64 {
         let slot = vm.free_retained.pop() ?? 0u64
         vm.retained[slot].val = raw
@@ -723,7 +746,20 @@ pub fn Vm.obj_set(mut vm: Vm, obj: HostValue, move key: str, val: HostValue) fai
     let raw_obj = vm.unwrap_host(obj)?
     if raw_obj is .Object(id, _) {
         let raw_val = vm.unwrap_host(val)?
-        vm.heap.obj_set(id, move key, raw_val)?
+        let pending: Option<str> = if vm.gc_stress {
+            .Some(move key)
+        } else {
+            vm.heap.obj_try_set(id, move key, raw_val)
+        }
+        if pending is .Some(k) {
+            let base = vm.stack.len()
+            vm.push(raw_obj)
+            vm.push(raw_val)
+            errdefer vm.truncate_stack(base)
+            vm.gc()
+            vm.heap.obj_set(id, k, raw_val)?
+            vm.truncate_stack(base)
+        }
     } else {
         fail vm.rt_err("obj_set called on non-object")
     }
@@ -755,7 +791,20 @@ pub fn Vm.arr_push(mut vm: Vm, arr: HostValue, val: HostValue) fails { EsError }
     let raw_arr = vm.unwrap_host(arr)?
     if raw_arr is .Array(id, _) {
         let raw_val = vm.unwrap_host(val)?
-        vm.heap.arr_push(id, raw_val)?
+        let retry = vm.gc_stress || match try vm.heap.arr_push(id, raw_val) {
+            .Ok(_) => false,
+            .Err(.MemoryLimit { .. }) => true,
+            .Err(e) => fail e,
+        }
+        if retry {
+            let base = vm.stack.len()
+            vm.push(raw_arr)
+            vm.push(raw_val)
+            errdefer vm.truncate_stack(base)
+            vm.gc()
+            vm.heap.arr_push(id, raw_val)?
+            vm.truncate_stack(base)
+        }
     } else {
         fail vm.rt_err("arr_push called on non-array")
     }
@@ -3022,10 +3071,15 @@ priv fn Vm.abandon_with(mut vm: Vm, outcome: CallbackOutcome) needs { std.sys.Cl
         let nc = vm.native_conts.pop() catch { std.NotFound => break }
         vm.in_host = true
         vm.allow_call_script = false
-        let s = vm.enter_scope()
-        let _ = try Host.on_callback_done(nc.cont_id, outcome, mut vm)
-        vm.clear_staged_call()
-        vm.exit_scope(move s)
+        if !vm.poisoned {
+            let s = vm.enter_scope()
+            let _ = try Host.on_callback_done(nc.cont_id, outcome, mut vm)
+            vm.clear_staged_call()
+            vm.exit_scope(move s)
+        } else {
+            let _ = try Host.on_callback_done(nc.cont_id, outcome, mut vm)
+            vm.clear_staged_call()
+        }
         vm.in_host = false
     }
     vm.clear_staged_call()
@@ -3168,11 +3222,11 @@ pub fn Vm.resume(mut vm: Vm, token: SuspendToken, val: HostValue) -> RunStatus n
     if token.exec_gen != exec_gen || token.op_id != op_id {
         fail vm.rt_err("stale or duplicate suspend token")
     }
+    let raw = vm.unwrap_host(val)?
+    vm.reject_stale_native(raw)?
     vm.pending = .None
     vm.exec_gen += 1u64
     errdefer vm.abandon()
-    let raw = vm.unwrap_host(val)?
-    vm.reject_stale_native(raw)?
     vm.resume_timer()?
     vm.check_deadline()?
     let out = if site == SITE_FRAME {
@@ -3214,11 +3268,11 @@ pub fn Vm.resume_fail(mut vm: Vm, token: SuspendToken, err_val: HostValue) -> Ru
     if token.exec_gen != exec_gen || token.op_id != op_id {
         fail vm.rt_err("stale or duplicate suspend token")
     }
+    let raw = vm.unwrap_host(err_val)?
+    vm.reject_stale_native(raw)?
     vm.pending = .None
     vm.exec_gen += 1u64
     errdefer vm.abandon()
-    let raw = vm.unwrap_host(err_val)?
-    vm.reject_stale_native(raw)?
     vm.resume_timer()?
     vm.check_deadline()?
     if vm.raise_failure(raw)? == EXEC_SUSPENDED {
@@ -3231,9 +3285,11 @@ pub fn Vm.resume_fail(mut vm: Vm, token: SuspendToken, err_val: HostValue) -> Ru
     RunStatus.Completed(vm.finish_active_run(out.val)?)
 }
 
-/// Cancels a suspended execution, releasing all execution state and leaving the VM reusable.
+/// Cancels a suspended execution, releasing all execution state and leaving a healthy VM reusable.
+/// Allowed on a poisoned VM strictly as a cleanup path: outstanding native continuations still
+/// receive exactly-once LIFO `CallbackOutcome.Terminal` cleanup with no script re-entry, while
+/// the VM remains permanently poisoned for ordinary execution.
 pub fn Vm.cancel(mut vm: Vm, token: SuspendToken) needs { std.sys.Clock, Host } fails { EsError } {
-    vm.check_poison()?
     if vm.in_host { fail vm.rt_err("cannot cancel a VM from inside its own host call") }
     let PendingState.Suspended { exec_gen, op_id, site } = vm.pending else {
         fail vm.rt_err("VM is not suspended")
@@ -3244,7 +3300,8 @@ pub fn Vm.cancel(mut vm: Vm, token: SuspendToken) needs { std.sys.Clock, Host } 
     if token.exec_gen != exec_gen || token.op_id != op_id {
         fail vm.rt_err("stale or duplicate suspend token")
     }
-    vm.abandon_with(CallbackOutcome.Cancelled)
+    let outcome = if vm.poisoned { CallbackOutcome.Terminal } else { CallbackOutcome.Cancelled }
+    vm.abandon_with(outcome)
 }
 
 // Last injected value wins. Searches newest to oldest and stops at the first match.

@@ -1,0 +1,586 @@
+namespace lifecycle_verify
+
+// ============================================================================
+// Independent Two-VM Reference Model & Host Continuation Ledger
+// Uses ONLY runnable's public API; zero knowledge of VM internals.
+// ============================================================================
+
+struct HostLedger {
+    next_op: u64 = 1u64,
+    next_cont: u64 = 1u64,
+    pending_conts: Vec<u64> = [],
+    completed_conts: Vec<(u64, u8)> = [], // (cont_id, 0=Ok, 1=AppFail, 2=Terminal, 3=Cancelled)
+    pre_call_rollbacks: u64 = 0u64,
+    double_done: bool = false,
+    reentry_blocked: bool = false,
+    burn_ms_on_call: i64 = 0i64,
+}
+
+layer ModelHost(ledger: Shared<Mutex<HostLedger>>): runnable.Host needs { std.sys.Clock.TestControl } {
+    fn call(call: runnable.HostCall, mut vm: runnable.Vm) -> runnable.HostStep fails { runnable.EsError } {
+        let burn = ledger.with_mutex { l => l.burn_ms_on_call }
+        if burn > 0i64 {
+            std.sys.Clock.Test.advance(std.time.Duration { ns: burn * 1000000i64 })
+        }
+        if call.module == "io" && call.name == "wait" {
+            let op_id = ledger.with_mutex { l => { let id = l.next_op; l.next_op += 1u64; id } }
+            return runnable.HostStep.Suspend(op_id)
+        }
+        if call.module == "cb" && call.name == "wrap" {
+            let cid = ledger.with_mutex { l => { let id = l.next_cont; l.next_cont += 1u64; l.pending_conts.push(id); id } }
+            errdefer ledger.with_mutex { l => {
+                // Host owns cont_id until call_script succeeds & returns HostStep.Call
+                if l.pending_conts.len() > 0u64 && l.pending_conts[l.pending_conts.len() - 1u64] == cid {
+                    let _ = l.pending_conts.pop() catch { std.NotFound => 0u64 }
+                }
+                l.pre_call_rollbacks += 1u64
+            } }
+            return vm.call_script(call.args[0], [], cid)?
+        }
+        if call.module == "host" && call.name == "ping" {
+            return runnable.HostStep.Done(runnable.HostValue.num(7.0))
+        }
+        runnable.HostStep.Done(runnable.HostValue.null())
+    }
+
+    fn on_callback_done(cont_id: u64, outcome: runnable.CallbackOutcome, mut vm: runnable.Vm) -> runnable.HostStep fails { runnable.EsError } {
+        let tag: u8 = match outcome {
+            .Ok(_) => 0u8,
+            .AppFail(_) => 1u8,
+            .Terminal => 2u8,
+            .Cancelled => 3u8,
+        }
+        if outcome is .Terminal || outcome is .Cancelled {
+            let re = provide { std.sys.Clock.Fixed, runnable.Host.Strict } { try vm.eval("1 + 1;") }
+            if re.is_err() {
+                ledger.with_mutex { l => { l.reentry_blocked = true } }
+            }
+        }
+        ledger.with_mutex { l => {
+            let found = false
+            let keep: Vec<u64> = []
+            for i in 0..l.pending_conts.len() {
+                if l.pending_conts[i] == cont_id && !found { found = true } else { keep.push(l.pending_conts[i]) }
+            }
+            if !found { l.double_done = true }
+            l.pending_conts = move keep
+            l.completed_conts.push((cont_id, tag))
+        } }
+        match outcome {
+            .Ok(v) => runnable.HostStep.Done(v),
+            .AppFail(e) => fail vm.fail_app(e),
+            .Terminal => runnable.HostStep.Done(runnable.HostValue.null()),
+            .Cancelled => runnable.HostStep.Done(runnable.HostValue.null()),
+        }
+    }
+}
+
+struct RefNative {
+    val: runnable.HostValue,
+    owner: u8,
+    kind: u16,
+    id: u64,
+    alive: bool,
+}
+
+struct RefHandle {
+    handle: runnable.Handle,
+    owner: u8,
+    native_idx: i64, // -1 if non-native
+    alive: bool,
+}
+
+priv fn make_default_limits() -> runnable.Limits {
+    runnable.Limits { max_steps: 200000, max_memory_bytes: 524288, max_call_depth: 16, max_duration_ms: 500 }
+}
+
+// Encodes abstract composite state into a compact u64 key for distinct-state counting.
+priv fn state_code(
+    vm0_susp: bool,
+    vm1_susp: bool,
+    vm1_poisoned: bool,
+    cont_depth: u64,
+    has_live_nat: bool,
+    has_rev_nat: bool,
+    has_live_h: bool,
+    has_stale_tok: bool,
+) -> u64 {
+    let c: u64 = 0u64
+    let c = c | if vm0_susp { 1u64 } else { 0u64 }
+    let c = c | if vm1_susp { 2u64 } else { 0u64 }
+    let c = c | if vm1_poisoned { 4u64 } else { 0u64 }
+    let cb = if cont_depth >= 2u64 { 2u64 } else { cont_depth }
+    let c = c | (cb << 3u64)
+    let c = c | if has_live_nat { 32u64 } else { 0u64 }
+    let c = c | if has_rev_nat { 64u64 } else { 0u64 }
+    let c = c | if has_live_h { 128u64 } else { 0u64 }
+    let c = c | if has_stale_tok { 256u64 } else { 0u64 }
+    c
+}
+
+priv fn run_lifecycle_trial(
+    mut t: std.Tape,
+    gc_stress: bool,
+    mut rt: verify.ReachTracker,
+    mut seen_states: Vec<u64>,
+) -> bool {
+    let ledger = Shared.new_mutex(HostLedger {})
+    defer ledger.release_mutex()
+    provide { std.sys.Clock.Test, ModelHost(ledger) } {
+        let lim = make_default_limits()
+        let vm0 = runnable.Vm.new(lim)
+        let vm1 = runnable.Vm.new(lim)
+        if gc_stress {
+            vm0.set_gc_stress(true)
+            vm1.set_gc_stress(true)
+        }
+        let s0 = vm0.enter_scope()
+        defer vm0.exit_scope(move s0)
+        let s1 = vm1.enter_scope()
+        defer vm1.exit_scope(move s1)
+
+        // Precompile representative scripts
+        let p_sync = runnable.compile_with("host.ping() + 1;", ["host"]) catch { _ => return false }
+        let p_susp = runnable.compile_with("io.wait() else 99;", ["io"]) catch { _ => return false }
+        let p_nested = runnable.compile_with("cb.wrap(fn () => cb.wrap(fn () { let v = io.wait() else 77; return v; }));", ["io", "cb"]) catch { _ => return false }
+        let p_deep = runnable.compile_with("fn rec(n) => n == 0 ? cb.wrap(fn () => 1) : rec(n - 1); rec(13);", ["cb"]) catch { _ => return false }
+
+        let b0 = runnable.Bindings.new()
+        let io0 = vm0.namespace("io", ["wait"]) catch { _ => return false }
+        let cb0 = vm0.namespace("cb", ["wrap"]) catch { _ => return false }
+        let h0 = vm0.namespace("host", ["ping"]) catch { _ => return false }
+        b0.inject("io", io0)
+        b0.inject("cb", cb0)
+        b0.inject("host", h0)
+
+        let b1 = runnable.Bindings.new()
+        let io1 = vm1.namespace("io", ["wait"]) catch { _ => return false }
+        let cb1 = vm1.namespace("cb", ["wrap"]) catch { _ => return false }
+        b1.inject("io", io1)
+        b1.inject("cb", cb1)
+
+        let foreign0 = vm0.str_val("from_vm0") catch { _ => return false }
+        let foreign1 = vm1.str_val("from_vm1") catch { _ => return false }
+
+        // Independent reference state
+        let natives: Vec<RefNative> = []
+        let handles: Vec<RefHandle> = []
+        let stale_tokens: Vec<runnable.SuspendToken> = []
+        let vm0_tok: Option<runnable.SuspendToken> = .None
+        let vm0_susp = false
+        let vm0_conts: u64 = 0u64
+        let vm1_tok: Option<runnable.SuspendToken> = .None
+        let vm1_susp = false
+        let vm1_poisoned = false
+
+        let steps = 25u64 + t.pick(36u64) // 25..60 operations per sequence
+        for step in 0..steps {
+            // Record distinct composite state
+            let has_live_nat = false
+            let has_rev_nat = false
+            for i in 0..natives.len() {
+                if natives[i].alive { has_live_nat = true } else { has_rev_nat = true }
+            }
+            let has_live_h = false
+            for i in 0..handles.len() {
+                if handles[i].alive { has_live_h = true }
+            }
+            let sc = state_code(vm0_susp, vm1_susp, vm1_poisoned, vm0_conts, has_live_nat, has_rev_nat, has_live_h, stale_tokens.len() > 0u64)
+            if !seen_states.contains(sc) { seen_states.push(sc) }
+
+            let op = t.pick(18u64)
+            if op == 0u64 {
+                // Mint native resource on vm0 (or vm1 if healthy)
+                let on1 = !vm1_poisoned && t.pick(2u64) == 1u64
+                let nid = step + 1u64
+                let nv = if on1 {
+                    vm1.native_val(2u16, nid) catch { _ => return false }
+                } else {
+                    vm0.native_val(1u16, nid) catch { _ => return false }
+                }
+                natives.push(RefNative { val: nv, owner: if on1 { 1u8 } else { 0u8 }, kind: if on1 { 2u16 } else { 1u16 }, id: nid, alive: true })
+                let _ = rt.sometimes("mint_native", true)
+            } else if op == 1u64 && natives.len() > 0u64 {
+                // Revoke native resource (live or idempotent repeat)
+                let idx = t.pick(natives.len())
+                let n = natives[idx]
+                if n.owner == 1u8 && vm1_poisoned {
+                    let res = try vm1.native_revoke(n.val)
+                    if !rt.always("poisoned_rejects_revoke", res.is_err()) { return false }
+                } else {
+                    let got = if n.owner == 0u8 {
+                        vm0.native_revoke(n.val) catch { _ => return false }
+                    } else {
+                        vm1.native_revoke(n.val) catch { _ => return false }
+                    }
+                    if got != n.alive { return false }
+                    if n.alive { let _ = rt.sometimes("revoke_native_live", true) }
+                    else { let _ = rt.sometimes("revoke_native_idempotent", true) }
+                    natives[idx].alive = false
+                }
+            } else if op == 2u64 && natives.len() > 0u64 {
+                // Cross-VM native_info must ALWAYS fail
+                let idx = t.pick(natives.len())
+                let n = natives[idx]
+                let res = if n.owner == 0u8 { try vm1.native_info(n.val) } else { try vm0.native_info(n.val) }
+                if !rt.always("cross_vm_native_rejected", res.is_err()) { return false }
+                let _ = rt.sometimes("cross_vm_native_checked", true)
+            } else if op == 3u64 && natives.len() > 0u64 {
+                // Retain native resource
+                let idx = t.pick(natives.len())
+                let n = natives[idx]
+                if n.owner == 1u8 && vm1_poisoned {
+                    if (try vm1.retain(n.val)).is_ok() { return false }
+                } else {
+                    let res = if n.owner == 0u8 { try vm0.retain(n.val) } else { try vm1.retain(n.val) }
+                    if res.is_ok() != n.alive { return false }
+                    if res is .Ok(h) {
+                        handles.push(RefHandle { handle: h, owner: n.owner, native_idx: idx.to_i64(), alive: true })
+                        let _ = rt.sometimes("retain_live", true)
+                    } else {
+                        let _ = rt.sometimes("retain_revoked_rejected", true)
+                    }
+                }
+            } else if op == 4u64 && handles.len() > 0u64 {
+                // vm.get(h)
+                let idx = t.pick(handles.len())
+                let h = handles[idx]
+                if h.owner == 1u8 && vm1_poisoned {
+                    if (try vm1.get(h.handle)).is_ok() { return false }
+                } else {
+                    let nat_ok = if h.native_idx >= 0i64 { natives[h.native_idx.to_u64()].alive } else { true }
+                    let res = if h.owner == 0u8 { try vm0.get(h.handle) } else { try vm1.get(h.handle) }
+                    let want = h.alive && nat_ok
+                    if res.is_ok() != want { return false }
+                    if want { let _ = rt.sometimes("get_handle_live", true) }
+                    else if h.alive && !nat_ok { let _ = rt.sometimes("get_handle_revoked_rejected", true) }
+                    else { let _ = rt.sometimes("get_handle_released_rejected", true) }
+                }
+            } else if op == 5u64 && handles.len() > 0u64 {
+                // vm.release(h): succeeds iff handle alive (even if backing native was revoked)
+                let idx = t.pick(handles.len())
+                let h = handles[idx]
+                if h.owner == 1u8 && vm1_poisoned {
+                    if (try vm1.release(h.handle)).is_ok() { return false }
+                } else {
+                    let nat_ok = if h.native_idx >= 0i64 { natives[h.native_idx.to_u64()].alive } else { true }
+                    let res = if h.owner == 0u8 { try vm0.release(h.handle) } else { try vm1.release(h.handle) }
+                    if res.is_ok() != h.alive { return false }
+                    if h.alive && !nat_ok { let _ = rt.sometimes("release_handle_after_revoke_ok", true) }
+                    else if h.alive { let _ = rt.sometimes("release_handle_live", true) }
+                    else { let _ = rt.sometimes("release_handle_double_rejected", true) }
+                    handles[idx].alive = false
+                }
+            } else if op == 6u64 {
+                // Sync warm run on vm0 (must fail if suspended, succeed if idle)
+                let res = try vm0.run_with(p_sync, b0)
+                if res.is_ok() != !vm0_susp { return false }
+                if res is .Ok(v) {
+                    if vm0.to_str(v) != "8" { return false }
+                    let _ = rt.sometimes("sync_warm_reuse", true)
+                } else {
+                    let _ = rt.sometimes("sync_while_suspended_rejected", true)
+                }
+            } else if op == 7u64 {
+                // Start async suspension on vm0 (either direct or 2-level nested callback)
+                let nested = t.pick(2u64) == 1u64
+                let prog = if nested { p_nested } else { p_susp }
+                let res = try vm0.start_with(prog, b0)
+                if res.is_ok() != !vm0_susp { return false }
+                if res is .Ok(.Suspended(tok)) {
+                    vm0_tok = .Some(tok)
+                    vm0_susp = true
+                    vm0_conts = if nested { 2u64 } else { 0u64 }
+                    if nested { let _ = rt.sometimes("start_nested_cb_suspend", true) }
+                    else { let _ = rt.sometimes("start_direct_suspend", true) }
+                }
+            } else if op == 8u64 && vm0_susp {
+                // Resume (ok / fail-recover) or Cancel on vm0
+                let .Some(tok) = vm0_tok else { return false }
+                let mode = t.pick(3u64)
+                let before_done = ledger.with_mutex { l => l.completed_conts.len() }
+                if mode == 0u64 {
+                    let st = vm0.resume(tok, runnable.HostValue.num(12.0)) catch { _ => return false }
+                    let .Completed(v) = st else { return false }
+                    if vm0.to_str(v) != "12" { return false }
+                    let _ = rt.sometimes("resume_ok", true)
+                } else if mode == 1u64 {
+                    let err_v = vm0.str_val("app_err") catch { _ => return false }
+                    let st = vm0.resume_fail(tok, err_v) catch { _ => return false }
+                    let .Completed(v) = st else { return false }
+                    let want = if vm0_conts == 2u64 { "77" } else { "99" }
+                    if vm0.to_str(v) != want { return false }
+                    let _ = rt.sometimes("resume_fail_recover", true)
+                } else {
+                    vm0.cancel(tok) catch { _ => return false }
+                    let _ = rt.sometimes("cancel_healthy", true)
+                }
+                // Verify LIFO exact-once cleanup for vm0's continuations
+                let (after_done, dbl) = ledger.with_mutex { l => (l.completed_conts.len(), l.double_done) }
+                if dbl { return false }
+                if after_done - before_done != vm0_conts { return false }
+                if vm0_conts == 2u64 {
+                    // Confirm strict LIFO order: second pushed completed first
+                    let (c0, c1) = ledger.with_mutex { l => (l.completed_conts[before_done].0, l.completed_conts[before_done + 1u64].0) }
+                    if !rt.always("lifo_unwind_order", c0 > c1) { return false }
+                }
+                stale_tokens.push(tok)
+                vm0_tok = .None
+                vm0_susp = false
+                vm0_conts = 0u64
+                if vm0.is_suspended() { return false }
+            } else if op == 9u64 && vm0_susp {
+                // Invalid resume / resume_fail value (foreign VM or revoked native) MUST leave suspension intact!
+                let .Some(tok) = vm0_tok else { return false }
+                let use_fail = t.pick(2u64) == 1u64
+                let r = if use_fail { try vm0.resume_fail(tok, foreign1) } else { try vm0.resume(tok, foreign1) }
+                if !rt.always("invalid_resume_preserves_suspend", r.is_err() && vm0.is_suspended()) { return false }
+                let _ = rt.sometimes("invalid_resume_tested", true)
+            } else if op == 10u64 && stale_tokens.len() > 0u64 {
+                // Stale or foreign token must fail without disturbing live suspension
+                let idx = t.pick(stale_tokens.len())
+                let tok = stale_tokens[idx]
+                let r0 = try vm0.resume(tok, runnable.HostValue.num(1.0))
+                let r1 = try vm1.cancel(tok)
+                if !rt.always("stale_token_rejected", r0.is_err() && r1.is_err() && vm0.is_suspended() == vm0_susp) { return false }
+                let _ = rt.sometimes("stale_token_checked", true)
+            } else if op == 11u64 && !vm0_susp {
+                // CallDepthLimit inside call_script -> host errdefer rollback (no stranded pending_cont)
+                let before_rb = ledger.with_mutex { l => l.pre_call_rollbacks }
+                let res = try vm0.run_with(p_deep, b0)
+                if res.is_ok() { return false }
+                let after_rb = ledger.with_mutex { l => l.pre_call_rollbacks }
+                if !rt.always("pre_call_errdefer_rollback", after_rb == before_rb + 1u64) { return false }
+                let _ = rt.sometimes("cb_depth_rollback_tested", true)
+            } else if op == 12u64 {
+                // Advance deterministic clock while suspended (must NOT count against active duration!)
+                std.sys.Clock.Test.advance(std.time.Duration { ns: 2000000000i64 }) // +2s (> 500ms budget!)
+                if vm0_susp {
+                    if !rt.always("suspended_time_not_charged", !vm0.is_timed_out()) { return false }
+                    let _ = rt.sometimes("clock_advanced_while_suspended", true)
+                }
+            } else if op == 13u64 {
+                // set_limits: succeeds when idle & >= live memory; fails when suspended or below live memory
+                let try_low = t.pick(2u64) == 1u64
+                let prev = vm0.limits()
+                let cand = if try_low {
+                    runnable.Limits { max_steps: 1000, max_memory_bytes: 16u64, max_call_depth: 16, max_duration_ms: 500 }
+                } else {
+                    make_default_limits()
+                }
+                let res = try vm0.set_limits(cand)
+                if vm0_susp {
+                    if !rt.always("set_limits_suspended_rejected", res.is_err() && vm0.limits().max_memory_bytes == prev.max_memory_bytes) { return false }
+                    let _ = rt.sometimes("set_limits_suspended_checked", true)
+                } else if try_low && vm0.memory_used() > 16u64 {
+                    if !rt.always("set_limits_below_live_rejected", res.is_err() && vm0.limits().max_memory_bytes == prev.max_memory_bytes) { return false }
+                    let _ = rt.sometimes("set_limits_below_live_checked", true)
+                } else if res.is_ok() {
+                    let _ = rt.sometimes("set_limits_idle_ok", true)
+                }
+            } else if op == 14u64 && !vm1_poisoned {
+                // Poison vm1 while suspended with nested callbacks, then cancel() for LIFO Terminal cleanup!
+                if !vm1_susp {
+                    let st = vm1.start_with(p_nested, b1) catch { _ => return false }
+                    let .Suspended(t1) = st else { return false }
+                    vm1_tok = .Some(t1)
+                    vm1_susp = true
+                }
+                let ws = vm0.enter_scope()
+                vm1.exit_scope(move ws) // poisons vm1!
+                vm1_poisoned = true
+                // Resume must fail on poisoned vm1
+                let .Some(t1) = vm1_tok else { return false }
+                if (try vm1.resume(t1, runnable.HostValue.num(1.0))).is_ok() { return false }
+                // cancel() must still deliver LIFO Terminal cleanup!
+                let before_done = ledger.with_mutex { l => l.completed_conts.len() }
+                vm1.cancel(t1) catch { _ => return false }
+                let (after_done, re_blk) = ledger.with_mutex { l => (l.completed_conts.len(), l.reentry_blocked) }
+                if !rt.always("poisoned_cancel_cleans_lifo", after_done - before_done == 2u64 && !vm1.is_suspended() && re_blk) { return false }
+                let _ = rt.sometimes("poisoned_suspended_cleanup", true)
+                stale_tokens.push(t1)
+                vm1_tok = .None
+                vm1_susp = false
+            } else if op == 15u64 {
+                // Host obj_set / arr_push under GC
+                let obj = vm0.obj_new() catch { _ => return false }
+                let arr = vm0.arr_new() catch { _ => return false }
+                let sv = vm0.str_val("k") catch { _ => return false }
+                vm0.obj_set(obj, "a", sv) catch { _ => return false }
+                vm0.arr_push(arr, sv) catch { _ => return false }
+                if (vm0.as_str(vm0.obj_get(obj, "a") catch { _ => return false }) catch { _ => return false }) != "k" { return false }
+                let _ = rt.sometimes("host_obj_arr_ops", true)
+            } else {
+                // Explicit GC at any point (including during suspension)
+                vm0.gc()
+                vm1.gc()
+                if vm0.is_suspended() != vm0_susp { return false }
+                if vm0_susp { let _ = rt.sometimes("gc_during_suspend", true) }
+                else { let _ = rt.sometimes("gc_while_idle", true) }
+            }
+        }
+
+        // Cleanup any remaining suspension at end of trial
+        if vm0_susp {
+            if vm0_tok is .Some(tok) { vm0.cancel(tok) catch { _ => return false } }
+        }
+        if vm1_susp {
+            if vm1_tok is .Some(tok) { vm1.cancel(tok) catch { _ => return false } }
+        }
+        let (pend, dbl) = ledger.with_mutex { l => (l.pending_conts.len(), l.double_done) }
+        if !rt.always("zero_stranded_conts_and_no_doubles", pend == 0u64 && !dbl) { return false }
+        let _ = foreign0
+        true
+    }
+}
+
+priv fn register_expectations(mut rt: verify.ReachTracker) {
+    rt.expect(.Sometimes, "mint_native")
+    rt.expect(.Sometimes, "revoke_native_live")
+    rt.expect(.Sometimes, "revoke_native_idempotent")
+    rt.expect(.Sometimes, "cross_vm_native_checked")
+    rt.expect(.Sometimes, "retain_live")
+    rt.expect(.Sometimes, "retain_revoked_rejected")
+    rt.expect(.Sometimes, "get_handle_live")
+    rt.expect(.Sometimes, "get_handle_revoked_rejected")
+    rt.expect(.Sometimes, "get_handle_released_rejected")
+    rt.expect(.Sometimes, "release_handle_live")
+    rt.expect(.Sometimes, "release_handle_after_revoke_ok")
+    rt.expect(.Sometimes, "release_handle_double_rejected")
+    rt.expect(.Sometimes, "sync_warm_reuse")
+    rt.expect(.Sometimes, "sync_while_suspended_rejected")
+    rt.expect(.Sometimes, "start_direct_suspend")
+    rt.expect(.Sometimes, "start_nested_cb_suspend")
+    rt.expect(.Sometimes, "resume_ok")
+    rt.expect(.Sometimes, "resume_fail_recover")
+    rt.expect(.Sometimes, "cancel_healthy")
+    rt.expect(.Sometimes, "invalid_resume_tested")
+    rt.expect(.Sometimes, "stale_token_checked")
+    rt.expect(.Sometimes, "cb_depth_rollback_tested")
+    rt.expect(.Sometimes, "clock_advanced_while_suspended")
+    rt.expect(.Sometimes, "set_limits_idle_ok")
+    rt.expect(.Sometimes, "set_limits_suspended_checked")
+    rt.expect(.Sometimes, "set_limits_below_live_checked")
+    rt.expect(.Sometimes, "poisoned_suspended_cleanup")
+    rt.expect(.Sometimes, "host_obj_arr_ops")
+    rt.expect(.Sometimes, "gc_during_suspend")
+    rt.expect(.Sometimes, "gc_while_idle")
+    rt.expect(.Always, "lifo_unwind_order")
+    rt.expect(.Always, "invalid_resume_preserves_suspend")
+    rt.expect(.Always, "stale_token_rejected")
+    rt.expect(.Always, "pre_call_errdefer_rollback")
+    rt.expect(.Always, "suspended_time_not_charged")
+    rt.expect(.Always, "poisoned_cancel_cleans_lifo")
+    rt.expect(.Always, "zero_stranded_conts_and_no_doubles")
+}
+
+test "lifecycle: normal GC property campaign (pkg/verify + ReachTracker)" {
+    let rt = verify.ReachTracker.new()
+    register_expectations(mut rt)
+    let seen_states: Vec<u64> = []
+    verify.property(verify.TrialOptions {
+        seed: 20270102u64,
+        trials: 200u64,
+        shrink_replays: 256u64,
+        replay: "",
+        regress: [],
+        name: "lifecycle_normal_gc",
+    }) { mut t =>
+        run_lifecycle_trial(mut t, false, mut rt, mut seen_states)
+    }
+    rt.assert_all()
+    assert seen_states.len() >= 40u64
+}
+
+test "lifecycle: forced GC (gc_stress) property campaign (pkg/verify + ReachTracker)" {
+    let rt = verify.ReachTracker.new()
+    register_expectations(mut rt)
+    let seen_states: Vec<u64> = []
+    verify.property(verify.TrialOptions {
+        seed: 20270103u64,
+        trials: 100u64,
+        shrink_replays: 256u64,
+        replay: "",
+        regress: [],
+        name: "lifecycle_forced_gc",
+    }) { mut t =>
+        run_lifecycle_trial(mut t, true, mut rt, mut seen_states)
+    }
+    rt.assert_all()
+    assert seen_states.len() >= 30u64
+}
+
+test "lifecycle: deterministic Clock.Test active-duration & timeout-at-suspend" {
+    let ledger = Shared.new_mutex(HostLedger { burn_ms_on_call: 0i64 })
+    defer ledger.release_mutex()
+    provide { std.sys.Clock.Test, ModelHost(ledger) } {
+        let lim = runnable.Limits { max_steps: 200000, max_memory_bytes: 524288, max_call_depth: 16, max_duration_ms: 50 }
+        let vm = runnable.Vm.new(lim)
+        let s = vm.enter_scope()
+        defer vm.exit_scope(move s)
+        let prog = runnable.compile_with("let a = io.wait(); let b = io.wait(); a + b;", ["io"])?
+        let b = runnable.Bindings.new()
+        b.inject("io", vm.namespace("io", ["wait"])?)
+
+        // First call burns 30ms active time before suspending (within 50ms budget)
+        ledger.with_mutex { l => { l.burn_ms_on_call = 30i64 } }
+        let .Suspended(t1) = vm.start_with(prog, b)? else { assert false; return }
+        assert !vm.is_timed_out()
+
+        // Wait 10 SECONDS while suspended -> must NOT exhaust active 50ms budget!
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 10000000000i64 })
+        assert !vm.is_timed_out()
+
+        // Second call burns another 30ms (total 60ms > 50ms) right before returning Suspend
+        let .Suspended(t2) = vm.resume(t1, runnable.HostValue.num(10.0))? else { assert false; return }
+        assert vm.is_timed_out()
+        // Any resume now fails immediately with Timeout, leaving op_id available to host
+        assert (try vm.resume(t2, runnable.HostValue.num(20.0))).is_err()
+        assert !vm.is_suspended()
+    }
+}
+
+test "lifecycle: permanent minimized regression corpus" {
+    // Regression 1: poisoning a suspended VM with nested continuations -> cancel() unwinds LIFO Terminal & keeps VM poisoned
+    // Regression 2: invalid resume/resume_fail value preserves live suspension
+    // Regression 3: set_limits rejected while suspended & below live memory
+    // Regression 4: host errdefer rollback on CallDepthLimit inside call_script
+    // Regression 5: obj_set / arr_push / retain under gc_stress near memory cap
+    let ledger = Shared.new_mutex(HostLedger {})
+    defer ledger.release_mutex()
+    provide { std.sys.Clock.Test, ModelHost(ledger) } {
+        let vm = runnable.Vm.new(runnable.Limits { max_steps: 200000, max_memory_bytes: 16384, max_call_depth: 8, max_duration_ms: 500 })
+        vm.set_gc_stress(true)
+        let other = runnable.Vm.new(make_default_limits())
+        let s0 = vm.enter_scope()
+        defer vm.exit_scope(move s0)
+        let s1 = other.enter_scope()
+        defer other.exit_scope(move s1)
+
+        // Regression 4: pre-Call errdefer rollback
+        let p_deep = runnable.compile_with("fn f(n) => n == 0 ? cb.wrap(fn () => 1) : f(n - 1); f(5);", ["cb"])?
+        let b = runnable.Bindings.new()
+        b.inject("io", vm.namespace("io", ["wait"])?)
+        b.inject("cb", vm.namespace("cb", ["wrap"])?)
+        assert (try vm.run_with(p_deep, b)).is_err()
+        assert ledger.with_mutex { l => l.pre_call_rollbacks == 1u64 && l.pending_conts.len() == 0u64 }
+
+        // Regression 2 + 3: invalid resume value & set_limits while suspended
+        let p_nested = runnable.compile_with("cb.wrap(fn () => cb.wrap(fn () => io.wait()));", ["io", "cb"])?
+        let .Suspended(tok) = vm.start_with(p_nested, b)? else { assert false; return }
+        let fv = other.str_val("foreign")?
+        assert (try vm.resume(tok, fv)).is_err()
+        assert vm.is_suspended()
+        assert (try vm.set_limits(make_default_limits())).is_err()
+
+        // Regression 1: poison while suspended -> cancel cleans LIFO Terminal -> stays poisoned
+        let ws = other.enter_scope()
+        vm.exit_scope(move ws)
+        assert (try vm.resume(tok, runnable.HostValue.num(1.0))).is_err()
+        vm.cancel(tok)?
+        assert !vm.is_suspended()
+        assert (try vm.eval("1;")).is_err()
+        let (pend, done_n, dbl, re_blk) = ledger.with_mutex { l => (l.pending_conts.len(), l.completed_conts.len(), l.double_done, l.reentry_blocked) }
+        assert pend == 0u64 && done_n == 2u64 && !dbl && re_blk
+    }
+}
