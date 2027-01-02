@@ -414,6 +414,16 @@ pub fn Heap.obj_get(h: Heap, id: u32, key: str) -> Value {
     }
 }
 
+pub fn Heap.obj_set_cost(h: Heap, id: u32, key: str) -> u64 {
+    let oid = id.to_u64()
+    if oid < h.objects.len() {
+        let n = h.objects[oid].keys.len()
+        if h.objects[oid].find(key) < n { return 0u64 }
+        return 40u64 + key.len() + if n > INDEX_AT { 16u64 } else if n == INDEX_AT { 16u64 * (n + 1u64) } else { 0u64 }
+    }
+    0u64
+}
+
 pub fn Heap.obj_set(mut h: Heap, id: u32, move key: str, val: Value) fails { EsError } {
     let oid = id.to_u64()
     if oid < h.objects.len() {

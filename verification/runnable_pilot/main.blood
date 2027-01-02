@@ -1,0 +1,94 @@
+namespace runnable_pilot
+
+layer PilotHost: runnable.Host {
+    fn call(call: runnable.HostCall, mut vm: runnable.Vm) -> runnable.HostStep fails { runnable.EsError } {
+        if call.module == "host" && call.name == "add" {
+            let a = call.args[0].as_num() ?? 0.0
+            let b = call.args[1].as_num() ?? 0.0
+            return runnable.HostStep.Done(runnable.HostValue.num(a + b))
+        }
+        if call.module == "host" && call.name == "log" {
+            return runnable.HostStep.Done(runnable.HostValue.bool(true))
+        }
+        runnable.HostStep.Done(runnable.HostValue.null())
+    }
+}
+
+priv fn median_ns(mut xs: Vec<u64>) -> u64 {
+    xs.sort()
+    xs[xs.len() / 2u64]
+}
+
+priv fn fmt_us(ns: u64) -> str {
+    let whole = ns / 1000u64
+    let frac = (ns % 1000u64) / 10u64
+    let pad = if frac < 10u64 { "0" } else { "" }
+    "${whole}.${pad}${frac}"
+}
+
+priv fn run_warm(mut vm: runnable.Vm, prog: runnable.Program, b: runnable.Bindings, to_json: bool) -> u64 needs { std.sys.Clock } fails { runnable.EsError } {
+    let t0 = std.sys.Clock.now()
+    let s = vm.enter_scope()
+    defer vm.exit_scope(move s)
+    let r = provide { PilotHost } { vm.run_with(prog, b)? }
+    if to_json { let _ = vm.to_json(r)? }
+    std.sys.Clock.now() - t0
+}
+
+priv fn run_cold_w3(src: str) -> u64 needs { std.sys.Clock } fails { runnable.EsError } {
+    let lim = runnable.Limits { max_steps: 2000000, max_memory_bytes: 4194304, max_call_depth: 64, max_duration_ms: 5000 }
+    let t0 = std.sys.Clock.now()
+    let vm = runnable.Vm.new(lim)
+    let s = vm.enter_scope()
+    defer vm.exit_scope(move s)
+    let host_ns = vm.namespace("host", ["add", "log"])?
+    let b = runnable.Bindings.new()
+    b.inject("host", host_ns)
+    let r = provide { PilotHost } { vm.eval_with(src, b)? }
+    let _ = vm.to_json(r)?
+    std.sys.Clock.now() - t0
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, runnable.EsError } {
+    let lim = runnable.Limits { max_steps: 2000000, max_memory_bytes: 4194304, max_call_depth: 64, max_duration_ms: 5000 }
+    let vm = runnable.Vm.new(lim)
+    let root_s = vm.enter_scope()
+    defer vm.exit_scope(move root_s)
+    let host_ns = vm.namespace("host", ["add", "log"])?
+    let b = runnable.Bindings.new()
+    b.inject("host", host_ns)
+
+    let w1_src = "fn fib(n) => n < 2 ? n : fib(n - 1) + fib(n - 2); fn make_adder(base) => fn (x) => base + x; let add5 = make_adder(5); let acc = 0; let i = 0; while (i < 100) { acc = acc + add5(i); i = i + 1; } fib(20) + acc;"
+    let w1_prog = runnable.compile_with(w1_src, ["host"])?
+    let s1: Vec<u64> = []
+    for _ in 0..5 { let _ = run_warm(mut vm, w1_prog, b, false)? }
+    for _ in 0..25 { s1.push(run_warm(mut vm, w1_prog, b, false)?) }
+    std.sys.Stdio.write_out("runnable  W1_fib20_closures_warm       median=${fmt_us(median_ns(mut s1))} us\n")?
+
+    let w2_src = "let sum = 0; let i = 0; while (i < 1000) { sum = host.add(sum, i); i = i + 1; } sum;"
+    let w2_prog = runnable.compile_with(w2_src, ["host"])?
+    let s2: Vec<u64> = []
+    for _ in 0..5 { let _ = run_warm(mut vm, w2_prog, b, false)? }
+    for _ in 0..25 { s2.push(run_warm(mut vm, w2_prog, b, false)?) }
+    std.sys.Stdio.write_out("runnable  W2_host_calls_1000_warm      median=${fmt_us(median_ns(mut s2))} us\n")?
+
+    let w3_src = "let items = []; let i = 1; while (i <= 50) { items.push({ id: i, title: \"Article $${i}\", published: (i % 3 != 0), views: (i * 37) % 500, category: (i % 2 == 0) ? \"eng\" : \"news\" }); i = i + 1; } let filtered = items.filter(this.published && this.views >= 100).map(fn (it) { return { id: it.id, slug: \"$${it.category}-$${it.id}\", title: it.title, score: it.views * 1.5 }; }).sortBy(-this.score); let top = []; let total = 0; let k = 0; while (k < 5 && k < filtered.length) { top.push(filtered[k]); total = total + filtered[k].score; k = k + 1; } host.log(\"rendered \"); ({ count: filtered.length, top_total: total, top: top });"
+    let w3_prog = runnable.compile_with(w3_src, ["host"]) catch { e => { std.sys.Stdio.write_out("W3 compile err: ${e.message()}\n")?; return 1u8 } }
+    let s3: Vec<u64> = []
+    for _ in 0..5 { let _ = run_warm(mut vm, w3_prog, b, true)? }
+    for _ in 0..25 { s3.push(run_warm(mut vm, w3_prog, b, true)?) }
+    std.sys.Stdio.write_out("runnable  W3_cms_handler_warm          median=${fmt_us(median_ns(mut s3))} us\n")?
+
+    let s3c: Vec<u64> = []
+    for _ in 0..3 { let _ = run_cold_w3(w3_src)? }
+    for _ in 0..15 { s3c.push(run_cold_w3(w3_src)?) }
+    std.sys.Stdio.write_out("runnable  W3_cms_handler_cold          median=${fmt_us(median_ns(mut s3c))} us\n")?
+
+    let w4_src = "let orders = []; let i = 1; while (i <= 20) { orders.push({ id: i, paid: (i % 4 != 0), total: i * 12.5, tier: (i % 5 == 0) ? \"gold\" : \"std\" }); i = i + 1; } fn risky(x) { if (x > 100) { fail \"quota\"; } return x * 0.9; } let sum = 0; for (o in orders) { if (o.paid) { let net = risky(o.total) else o.total; if (o.tier == \"gold\") { net = net - 5; } sum = sum + net; } } host.log(\"policy_ok\"); sum;"
+    let w4_prog = runnable.compile_with(w4_src, ["host"]) catch { e => { std.sys.Stdio.write_out("W4 compile err: ${e.message()}\n")?; return 1u8 } }
+    let s4: Vec<u64> = []
+    for _ in 0..5 { let _ = run_warm(mut vm, w4_prog, b, false)? }
+    for _ in 0..25 { s4.push(run_warm(mut vm, w4_prog, b, false)?) }
+    std.sys.Stdio.write_out("runnable  W4_turin_policy_warm         median=${fmt_us(median_ns(mut s4))} us\n")?
+    0u8
+}

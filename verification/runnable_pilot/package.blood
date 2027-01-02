@@ -1,0 +1,6 @@
+Package {
+    name: "runnable_pilot"
+    version: "0.1.0"
+    entry: "runnable_pilot.main"
+    deps: [Dep { name: "runnable", source: .Path { path: "../../runnable" }, caps: [.Clock] }]
+}

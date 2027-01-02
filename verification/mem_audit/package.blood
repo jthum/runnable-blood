@@ -1,0 +1,6 @@
+Package {
+    name: "mem_audit"
+    version: "0.1.0"
+    entry: "mem_audit.main"
+    deps: [Dep { name: "runnable", source: .Path { path: "../../runnable" }, caps: [.Clock] }]
+}

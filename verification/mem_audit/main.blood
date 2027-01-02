@@ -1,0 +1,119 @@
+namespace mem_audit
+
+layer SuspendHost: runnable.Host {
+    fn call(call: runnable.HostCall, mut vm: runnable.Vm) -> runnable.HostStep fails { runnable.EsError } {
+        if call.module == "io" && call.name == "fetch" {
+            return runnable.HostStep.Suspend(1u64)
+        }
+        runnable.HostStep.Done(runnable.HostValue.null())
+    }
+}
+
+priv fn read_rss_kib() -> u64 needs { std.sys.Fs } {
+    let txt = std.sys.Fs.read_text("/proc/self/status") catch { _ => return 0u64 }
+    let lines = txt.split("\n")
+    for i in 0..lines.len() {
+        let ln = lines[i]
+        if ln.starts_with("VmRSS:") {
+            let parts = ln.split(" ")
+            for j in 0..parts.len() {
+                let n = std.num.parse_u64(parts[j].trim()) ?? 0u64
+                if n > 0u64 { return n }
+            }
+        }
+    }
+    0u64
+}
+
+priv fn diff_u64(a: u64, b: u64) -> u64 { if a > b { a - b } else { 0u64 } }
+
+priv fn run_and_retain(mut vm: runnable.Vm, prog: runnable.Program) -> runnable.Handle needs { std.sys.Clock } fails { runnable.EsError } {
+    let s = vm.enter_scope()
+    defer vm.exit_scope(move s)
+    let r = provide { runnable.Host.Strict } { vm.run(prog)? }
+    vm.retain(r)?
+}
+
+priv fn start_suspended(mut vm: runnable.Vm, prog: runnable.Program) -> runnable.RunStatus needs { std.sys.Clock } fails { runnable.EsError } {
+    let s = vm.enter_scope()
+    defer vm.exit_scope(move s)
+    let io_ns = vm.namespace("io", ["fetch"])?
+    let b = runnable.Bindings.new()
+    b.inject("io", io_ns)
+    provide { SuspendHost } { vm.start_with(prog, b)? }
+}
+
+priv fn run_workload(mode: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { runnable.EsError } {
+    let rss0 = read_rss_kib()
+    let lim = runnable.Limits { max_steps: 2000000, max_memory_bytes: 16777216, max_call_depth: 64, max_duration_ms: 5000 }
+    if mode == "idle" {
+        let vms: Vec<runnable.Vm> = []
+        for _ in 0..1000 { vms.push(runnable.Vm.new(lim)) }
+        let rss1 = read_rss_kib()
+        let acct = vms[0].memory_used()
+        let sz = std.mem.size_of<runnable.Vm>()
+        let d = diff_u64(rss1, rss0)
+        return "mode=idle n=1000 vm_struct_B=$sz acct_per_vm_B=$acct rss_before_KiB=$rss0 rss_after_KiB=$rss1 rss_delta_KiB=$d"
+    }
+    if mode == "strings" || mode == "objects" || mode == "closures" {
+        let src = if mode == "strings" {
+            "let out = []; let i = 0; while (i < 500) { out.push(\"item_$${i}_payload_abcdefghij\"); i = i + 1; } out;"
+        } else if mode == "objects" {
+            "let out = []; let i = 0; while (i < 200) { out.push({ id: i, slug: \"post-$${i}\", title: \"Post Title $${i}\", published: true, score: i * 1.5, tags: [\"news\", \"tech\"], meta: { author: \"jay\", views: i * 10 } }); i = i + 1; } out;"
+        } else {
+            "fn mk(a, b, c, d) => fn (x) => a + b + c + d + x; let out = []; let i = 0; while (i < 500) { out.push(mk(i, i+1, i+2, i+3)); i = i + 1; } out;"
+        }
+        let prog = runnable.compile(src)?
+        let vms: Vec<runnable.Vm> = []
+        let handles: Vec<runnable.Handle> = []
+        let acct_pre_gc: u64 = 0
+        let acct_post_gc: u64 = 0
+        for idx in 0..100 {
+            let vm = runnable.Vm.new(lim)
+            let h = run_and_retain(mut vm, prog)?
+            if idx == 0u64 { acct_pre_gc = vm.memory_used() }
+            vm.gc()
+            if idx == 0u64 { acct_post_gc = vm.memory_used() }
+            vms.push(move vm)
+            handles.push(h)
+        }
+        let rss1 = read_rss_kib()
+        let d = diff_u64(rss1, rss0)
+        return "mode=$mode n=100 acct_pre_gc_B=$acct_pre_gc acct_post_gc_B=$acct_post_gc rss_before_KiB=$rss0 rss_after_KiB=$rss1 rss_delta_KiB=$d live_vms=${vms.len()} handles=${handles.len()}"
+    }
+    if mode == "suspended" {
+        let src = "let xs = [1, 2, 3, 4]; xs.map(io.fetch);"
+        let prog = runnable.compile_with(src, ["io"])?
+        let vms: Vec<runnable.Vm> = []
+        let acct_post: u64 = 0
+        for idx in 0..1000 {
+            let vm = runnable.Vm.new(lim)
+            let st = start_suspended(mut vm, prog)?
+            if idx == 0u64 { acct_post = vm.memory_used() }
+            let _ = st
+            vms.push(move vm)
+        }
+        let rss1 = read_rss_kib()
+        let d = diff_u64(rss1, rss0)
+        return "mode=suspended n=1000 acct_per_vm_B=$acct_post rss_before_KiB=$rss0 rss_after_KiB=$rss1 rss_delta_KiB=$d live_vms=${vms.len()}"
+    }
+    if mode == "single_objects" {
+        let src = "let out = []; let i = 0; while (i < 200) { out.push({ id: i, slug: \"post-$${i}\", title: \"Post Title $${i}\", published: true, score: i * 1.5, tags: [\"news\", \"tech\"], meta: { author: \"jay\", views: i * 10 } }); i = i + 1; } out;"
+        let prog = runnable.compile(src)?
+        let vm = runnable.Vm.new(lim)
+        let h = run_and_retain(mut vm, prog)?
+        vm.gc()
+        let acct = vm.memory_used()
+        let _ = h
+        return "mode=single_objects acct_post_gc_B=$acct"
+    }
+    "unknown mode"
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.sys.IoError, runnable.EsError } {
+    let args = std.os.args()
+    let mode = if args.len() > 0u64 { args[0].clone() } else { "single_objects" }
+    let line = run_workload(mode)?
+    std.sys.Stdio.write_out("$line\n")?
+    0u8
+}

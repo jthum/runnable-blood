@@ -675,7 +675,7 @@ priv fn normal_limits() -> runnable.Limits {
 
 priv fn check_reuse(mut vm: runnable.Vm, seed: u64) needs { std.sys.Clock } {
     vm.gc()
-    vm.set_limits(normal_limits())
+    if (try vm.set_limits(normal_limits())).is_err() { broken() }
     let s = vm.enter_scope()
     defer vm.exit_scope(move s)
     let result = provide { FuzzHost(seed) } {
@@ -786,25 +786,143 @@ priv fn percent(n: u64, total: u64) -> str {
     "${whole}.${pad}${frac}"
 }
 
+priv fn fuzz_usage() -> str {
+    "usage: fuzz [--cases N] [--seed S] [--corpus PATH] [--gc-stress] | fuzz [CASES [FIRST_SEED [CORPUS]]] [--gc-stress] | fuzz replay SEED [--corpus PATH] [--gc-stress]\n"
+}
+
+priv fn parse_u64_strict(s: str) -> Option<u64> {
+    if s.len() == 0u64 { return .None }
+    let v = std.num.parse_u64(s) catch { _ => return .None }
+    .Some(v)
+}
+
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, runnable.Host } fails { std.sys.IoError, std.Malformed } {
     let raw_args = std.os.args()
     let stress = false
-    let args: Vec<str> = []
-    for i in 0..raw_args.len() {
-        if raw_args[i] == "--gc-stress" { stress = true } else { args.push(raw_args[i].clone()) }
+    let replay = false
+    let cases_opt: Option<u64> = .None
+    let seed_opt: Option<u64> = .None
+    let corpus_opt: Option<str> = .None
+    let pos: Vec<str> = []
+    let i: u64 = 0u64
+    while i < raw_args.len() {
+        let a = raw_args[i]
+        if a == "--gc-stress" {
+            stress = true
+            i += 1u64
+        } else if a == "--cases" {
+            if i + 1u64 >= raw_args.len() {
+                std.sys.Stdio.write_err_bytes("error: --cases requires a value\n${fuzz_usage()}")?
+                return 2u8
+            }
+            let .Some(n) = parse_u64_strict(raw_args[i + 1u64]) else {
+                std.sys.Stdio.write_err_bytes("error: invalid --cases value: ${raw_args[i + 1u64]}\n${fuzz_usage()}")?
+                return 2u8
+            }
+            cases_opt = .Some(n)
+            i += 2u64
+        } else if a == "--seed" {
+            if i + 1u64 >= raw_args.len() {
+                std.sys.Stdio.write_err_bytes("error: --seed requires a value\n${fuzz_usage()}")?
+                return 2u8
+            }
+            let .Some(n) = parse_u64_strict(raw_args[i + 1u64]) else {
+                std.sys.Stdio.write_err_bytes("error: invalid --seed value: ${raw_args[i + 1u64]}\n${fuzz_usage()}")?
+                return 2u8
+            }
+            seed_opt = .Some(n)
+            i += 2u64
+        } else if a == "--corpus" {
+            if i + 1u64 >= raw_args.len() {
+                std.sys.Stdio.write_err_bytes("error: --corpus requires a path\n${fuzz_usage()}")?
+                return 2u8
+            }
+            corpus_opt = .Some(raw_args[i + 1u64].clone())
+            i += 2u64
+        } else if a.starts_with("-") {
+            std.sys.Stdio.write_err_bytes("error: unknown argument: ${a}\n${fuzz_usage()}")?
+            return 2u8
+        } else {
+            pos.push(a.clone())
+            i += 1u64
+        }
     }
-    let replay = args.len() > 0u64 && args[0] == "replay"
-    let corpus_path = if args.len() > 2u64 { args[2].clone() } else { "fuzz/corpus.txt" }
-    let pool = Pool.new(std.sys.Fs.read_text(corpus_path)?.split("\n////\n"))
-    let first = arg_num(args, 1u64, 1u64)
-    if replay {
-        let src = make_case(first, pool)
+    if pos.len() > 0u64 && pos[0] == "replay" {
+        replay = true
+        if cases_opt is .Some(_) {
+            std.sys.Stdio.write_err_bytes("error: --cases cannot be combined with replay\n${fuzz_usage()}")?
+            return 2u8
+        }
+        if pos.len() > 3u64 {
+            std.sys.Stdio.write_err_bytes("error: unexpected argument: ${pos[3]}\n${fuzz_usage()}")?
+            return 2u8
+        }
+        if pos.len() >= 2u64 {
+            let .Some(n) = parse_u64_strict(pos[1]) else {
+                std.sys.Stdio.write_err_bytes("error: invalid replay seed: ${pos[1]}\n${fuzz_usage()}")?
+                return 2u8
+            }
+            seed_opt = .Some(n)
+        }
+        if pos.len() == 3u64 && corpus_opt is .None {
+            corpus_opt = .Some(pos[2].clone())
+        }
+        let .Some(rseed) = seed_opt else {
+            std.sys.Stdio.write_err_bytes("error: replay requires a seed\n${fuzz_usage()}")?
+            return 2u8
+        }
+        let corpus_path = corpus_opt ?? "fuzz/corpus.txt"
+        std.sys.Stdio.write_out("fuzz: mode=replay seed=${rseed} corpus=${corpus_path} gc_stress=${stress}\n")?
+        let pool = Pool.new(std.sys.Fs.read_text(corpus_path)?.split("\n////\n"))
+        let src = make_case(rseed, pool)
         std.sys.Stdio.write_out("${src}\n")?
-        let outcome = run_case(first, src, stress)
+        let outcome = run_case(rseed, src, stress)
         std.sys.Stdio.write_out("// outcome ${outcome}\n")?
         return 0u8
     }
-    let cases = arg_num(args, 0u64, 20000u64)
+    if pos.len() > 3u64 {
+        std.sys.Stdio.write_err_bytes("error: unexpected argument: ${pos[3]}\n${fuzz_usage()}")?
+        return 2u8
+    }
+    if pos.len() >= 1u64 {
+        if cases_opt is .Some(_) {
+            std.sys.Stdio.write_err_bytes("error: duplicate case count (both --cases and positional)\n${fuzz_usage()}")?
+            return 2u8
+        }
+        let .Some(n) = parse_u64_strict(pos[0]) else {
+            std.sys.Stdio.write_err_bytes("error: invalid case count: ${pos[0]}\n${fuzz_usage()}")?
+            return 2u8
+        }
+        cases_opt = .Some(n)
+    }
+    if pos.len() >= 2u64 {
+        if seed_opt is .Some(_) {
+            std.sys.Stdio.write_err_bytes("error: duplicate seed (both --seed and positional)\n${fuzz_usage()}")?
+            return 2u8
+        }
+        let .Some(n) = parse_u64_strict(pos[1]) else {
+            std.sys.Stdio.write_err_bytes("error: invalid starting seed: ${pos[1]}\n${fuzz_usage()}")?
+            return 2u8
+        }
+        seed_opt = .Some(n)
+    }
+    if pos.len() == 3u64 {
+        if corpus_opt is .Some(_) {
+            std.sys.Stdio.write_err_bytes("error: duplicate corpus (both --corpus and positional)\n${fuzz_usage()}")?
+            return 2u8
+        }
+        corpus_opt = .Some(pos[2].clone())
+    }
+    let cases = cases_opt ?? 20000u64
+    if cases == 0u64 {
+        std.sys.Stdio.write_err_bytes("error: cases must be > 0\n${fuzz_usage()}")?
+        return 2u8
+    }
+    let first = seed_opt ?? 1u64
+    let last = first + cases - 1u64
+    let corpus_path = corpus_opt ?? "fuzz/corpus.txt"
+    std.sys.Stdio.write_out("fuzz: cases=${cases} seeds=${first}..${last} corpus=${corpus_path} gc_stress=${stress}\n")?
+    let pool = Pool.new(std.sys.Fs.read_text(corpus_path)?.split("\n////\n"))
     let started = std.sys.Clock.now()
     let compiled: u64 = 0
     let ran: u64 = 0
