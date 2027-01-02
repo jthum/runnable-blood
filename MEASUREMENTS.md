@@ -789,3 +789,54 @@ Measured side-by-side against `main` (`d4229ca`, with Increment 1 merged) using 
 - Unit tests: **43/43** workspace suites pass (including forced-GC tests, collection host-function callbacks, and 3-level nested `HostFn` callbacks).
 - Conformance: **34/34** pass.
 - Fuzzer: **20,000** normal + **20,000** `--gc-stress` cases pass (0 slow/failures).
+
+## Lifecycle verification — fast path for host memory charging (Blood `0.0.30`)
+
+Isolated `chain_obj_alloc_5k`: 21 interleaved process pairs pinned to CPU 2, 147 samples per build. Median (IQR), in milliseconds. The initial fix 4 (`b8e3c48`) and the fast path (`c9af9b4`) were measured in separate runs against `main` `37883aa`.
+
+| Build | Before fast path: main | Before: `b8e3c48` | After fast path: main | After: `c9af9b4` |
+|---|---:|---:|---:|---:|
+| `--release` | 4.761 (4.547–7.306) | 5.424 (4.984–7.781), +13.93% | 4.743 (4.510–6.826) | 4.599 (4.516–6.831), −3.05% |
+| `--release --opt z --lto full` | 7.027 (6.808–9.798) | 7.855 (7.574–10.626), +11.77% | 6.872 (6.724–9.093) | 6.883 (6.618–8.873), +0.15% |
+
+The isolated distribution includes garbage-collection iterations. After the fast path, the median paired difference was −0.31% (`--release`) and −0.27% (`--opt z --lto full`). Memory use and GC counts were unchanged.
+
+### Binary size (`--release --opt z --lto full --strip-blame` + `strip`; incremental over `min_host_without` 71,936 B)
+
+| Host | Stripped `37883aa` → `c9af9b4` | Incremental | `.text` `37883aa` → `c9af9b4` |
+|---|---:|---:|---:|
+| `host_plain` | 284,928 → 284,928 B | 212,992 B | 214,492 → 214,732 B (+240 B) |
+| `host_bind` | 297,216 → 297,216 B | 225,280 B | 227,772 → 227,916 B (+144 B) |
+| `host_native` | 321,792 → 321,792 B | 249,856 B | 248,556 → 248,796 B (+240 B) |
+| `host_full` | 305,408 → 305,408 B | 233,472 B | 233,548 → 234,044 B (+496 B) |
+
+`Vm` size: **904 B** before and after.
+
+### Full benchmark suite (`--release`, 7 interleaved process pairs pinned to CPU 2 = 49 samples)
+
+| Workload | `37883aa` | `c9af9b4` | Delta |
+|---|---:|---:|---:|
+| `prop_rw_50k` | 11.457 ms | 11.134 ms | -2.82% |
+| `collections_2k` | 1.864 ms | 1.836 ms | -1.49% |
+| `host_call_10k` | 1.696 ms | 1.709 ms | +0.82% |
+| `chain_obj_cached_5k` | 2.665 ms | 2.736 ms | +2.64% |
+| `chain_obj_alloc_5k` | 5.073 ms | 5.195 ms | +2.39% |
+| `native_get_10k` | 1.451 ms | 1.504 ms | +3.62% |
+| `native_set_10k` | 1.443 ms | 1.429 ms | -0.94% |
+| `native_call_10k` | 2.129 ms | 2.169 ms | +1.89% |
+| `chain_native_5k` | 2.138 ms | 2.187 ms | +2.30% |
+| `suspend_resume_10k` | 1.969 ms | 1.971 ms | +0.11% |
+| `cancel_10k` | 4.554 ms | 4.433 ms | -2.66% |
+| `cb_sync_hit_10k` | 1.679 ms | 1.677 ms | -0.11% |
+| `cb_sync_miss_10k` | 2.531 ms | 2.532 ms | +0.05% |
+| `cb_async_10k` | 3.406 ms | 3.385 ms | -0.61% |
+| `recover_ok_20k` | 2.301 ms | 2.317 ms | +0.71% |
+| `recover_fail_20k` | 3.046 ms | 3.094 ms | +1.58% |
+
+An additional isolated check of `native_get_10k` (21 interleaved pairs, 147 samples) measured 1.456 ms (IQR 1.449–1.469) on `main` and 1.465 ms (1.451–1.487) on `c9af9b4`, +0.62%.
+
+### Verification
+
+- Workspace tests: **51/51** in each of dev, release, `--asan`, and `--guard`, including the four lifecycle model tests and the forced-GC fix 4 regression test.
+- Conformance: **34/34** pass.
+- Fuzzer: **20,000** normal + **20,000** `--gc-stress` cases pass (0 slow/failures).
