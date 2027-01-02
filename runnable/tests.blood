@@ -3806,3 +3806,519 @@ test "callbacks review: iterative HostFn chaining (no recursion) and failed-regi
         assert (st.with_mutex { s => s.active_count() }) == 0u64
     }
 }
+
+
+// Regression test for Finding #1: collection methods (map, filter, reduce, flatMap, find, some,
+// every, sortBy) receiving host functions that themselves request callbacks via vm.call_script.
+// Covers sync completion, inner suspension, on_callback_done suspension, AppFail + recovery,
+// cancellation, and forced GC.
+struct IterCbState {
+    next_id: u64,
+    next_op: u64,
+    log: Vec<str>,
+    suspend_inner: bool,
+    suspend_done: bool,
+    fail_on_val: i64,
+    recover_fail: bool,
+}
+
+priv fn IterCbState.new() -> IterCbState {
+        IterCbState {
+            next_id: 1u64,
+            next_op: 100u64,
+            log: [],
+            suspend_inner: false,
+            suspend_done: false,
+            fail_on_val: -999,
+            recover_fail: false,
+        }
+}
+
+priv layer IterCbHost(st: Shared<Mutex<IterCbState>>): Host {
+    fn call(call: HostCall, mut vm: Vm) -> HostStep fails { EsError } {
+        if call.module == "it" && call.name == "leaf" {
+            let v = (call.args[0].as_num() ?? 0.0).to_i64()
+            let (susp, fail_v, op) = st.with_mutex { s =>
+                let o = s.next_op
+                s.next_op += 1u64
+                (s.suspend_inner, s.fail_on_val, o)
+            }
+            if v == fail_v {
+                fail vm.fail_app(vm.str_val("bad_$v")?)
+            }
+            if susp {
+                return HostStep.Suspend(op)
+            }
+            return HostStep.Done(HostValue.num((v * 2).to_f64()))
+        }
+        if call.module == "it" && call.name == "map_fn" {
+            let cid = st.with_mutex { s => let id = s.next_id; s.next_id += 1u64; s.log.push("start:map:$id"); id }
+            let leaf = vm.host_fn("it", "leaf")?
+            return vm.call_script(leaf, [call.args[0]], cid)?
+        }
+        if call.module == "it" && call.name == "pred_even" {
+            let cid = st.with_mutex { s => let id = s.next_id; s.next_id += 1u64; id }
+            let leaf = vm.host_fn("it", "leaf")?
+            // leaf returns 2*x; on_callback_done turns (2*x)/2 % 2 == 0 into bool
+            return vm.call_script(leaf, [call.args[0]], 10000u64 + cid)?
+        }
+        if call.module == "it" && call.name == "reduce_fn" {
+            let acc = (call.args[0].as_num() ?? 0.0).to_i64()
+            let elem = (call.args[1].as_num() ?? 0.0).to_i64()
+            let cid = st.with_mutex { s => let id = s.next_id; s.next_id += 1u64; id }
+            let leaf = vm.host_fn("it", "leaf")?
+            return vm.call_script(leaf, [HostValue.num((acc + elem).to_f64())], 20000u64 + cid)?
+        }
+        if call.module == "it" && call.name == "flat_fn" {
+            let cid = st.with_mutex { s => let id = s.next_id; s.next_id += 1u64; id }
+            let leaf = vm.host_fn("it", "leaf")?
+            return vm.call_script(leaf, [call.args[0]], 30000u64 + cid)?
+        }
+        if call.module == "it" && call.name == "key_fn" {
+            let cid = st.with_mutex { s => let id = s.next_id; s.next_id += 1u64; id }
+            let leaf = vm.host_fn("it", "leaf")?
+            return vm.call_script(leaf, [call.args[0]], 40000u64 + cid)?
+        }
+        fail EsError.Runtime { msg: "unexpected iter host call: ${call.module}.${call.name}", line: 0, func: "", trace: [] }
+    }
+    fn on_callback_done(cont_id: u64, outcome: CallbackOutcome, mut vm: Vm) -> HostStep fails { EsError } {
+        match outcome {
+            .Ok(v) => {
+                let n = (v.as_num() ?? 0.0).to_i64()
+                if cont_id < 10000u64 {
+                    let (susp_done, op) = st.with_mutex { s =>
+                        s.log.push("ok:map:$cont_id")
+                        let o = s.next_op
+                        s.next_op += 1u64
+                        (s.suspend_done, o)
+                    }
+                    if susp_done {
+                        return HostStep.Suspend(op)
+                    }
+                    return HostStep.Done(HostValue.num((n + 1).to_f64()))
+                }
+                if cont_id < 20000u64 {
+                    // pred_even: leaf doubled x, so orig = n / 2
+                    return HostStep.Done(HostValue.bool(((n / 2) % 2) == 0))
+                }
+                if cont_id < 30000u64 {
+                    // reduce_fn: leaf doubled (acc + elem), halve back + 1
+                    return HostStep.Done(HostValue.num(((n / 2) + 1).to_f64()))
+                }
+                if cont_id < 40000u64 {
+                    // flat_fn: return [orig, n]
+                    let arr = vm.arr_new()?
+                    vm.arr_push(arr, HostValue.num((n / 2).to_f64()))?
+                    vm.arr_push(arr, HostValue.num(n.to_f64()))?
+                    return HostStep.Done(arr)
+                }
+                // key_fn (sortBy): negate for descending order
+                HostStep.Done(HostValue.num((-n).to_f64()))
+            }
+            .AppFail(e) => {
+                let rec = st.with_mutex { s => s.log.push("fail:$cont_id"); s.recover_fail }
+                if rec {
+                    return HostStep.Done(HostValue.num(777.0))
+                }
+                fail vm.fail_app(e)
+            }
+            .Cancelled => {
+                st.with_mutex { s => s.log.push("cancel:$cont_id") }
+                HostStep.Done(HostValue.null())
+            }
+            .Terminal => {
+                st.with_mutex { s => s.log.push("term:$cont_id") }
+                HostStep.Done(HostValue.null())
+            }
+        }
+    }
+}
+
+test "callbacks: collection methods with host functions requesting callbacks" {
+    let st = Shared.new_mutex(IterCbState.new())
+    defer st.release_mutex()
+    provide { std.sys.Clock.Fixed, IterCbHost(st) } {
+        let vm = Vm.new(Limits.default())
+        vm.set_gc_stress(true)
+
+        // 1. Synchronous completion across all 8 callback collection methods
+        {
+            let s = vm.enter_scope()
+            defer vm.exit_scope(move s)
+            let b = Bindings.new()
+            b.provide("it", vm.namespace("it", ["map_fn", "pred_even", "reduce_fn", "flat_fn", "key_fn"])?)
+            let r1 = vm.eval_with("import it; return [1, 2, 3].map(it.map_fn);", b)?
+            assert vm.to_json(r1)? == "[3,5,7]"
+            let r2 = vm.eval_with("import it; return [1, 2, 3, 4].filter(it.pred_even);", b)?
+            assert vm.to_json(r2)? == "[2,4]"
+            let r3 = vm.eval_with("import it; return [1, 2, 3].reduce(it.reduce_fn, 0);", b)?
+            assert vm.to_json(r3)? == "9"
+            let r4 = vm.eval_with("import it; return [2, 5].flatMap(it.flat_fn);", b)?
+            assert vm.to_json(r4)? == "[2,4,5,10]"
+            let r5 = vm.eval_with("import it; return [1, 3, 4, 6].find(it.pred_even);", b)?
+            assert vm.to_json(r5)? == "4"
+            let r6 = vm.eval_with("import it; return [1, 3, 4].some(it.pred_even);", b)?
+            assert vm.to_json(r6)? == "true"
+            let r7 = vm.eval_with("import it; return [2, 4, 6].every(it.pred_even);", b)?
+            assert vm.to_json(r7)? == "true"
+            let r8 = vm.eval_with("import it; return [1, 3, 2].sortBy(it.key_fn);", b)?
+            assert vm.to_json(r8)? == "[3,2,1]"
+        }
+        assert vm.native_conts.len() == 0u64
+        assert vm.pending is .None
+
+        // 2. Inner suspension + resume across map elements
+        st.with_mutex { s => s.log.clear(); s.suspend_inner = true; s.suspend_done = false }
+        {
+            let s = vm.enter_scope()
+            defer vm.exit_scope(move s)
+            let b = Bindings.new()
+            b.provide("it", vm.namespace("it", ["map_fn"])?)
+            let p = compile("import it; return [10, 20].map(it.map_fn);")?
+            let st1 = vm.start_with(p, b)?
+            let tok1 = match st1 { .Suspended(t) => t, _ => { assert false; SuspendToken { owner: 0, exec_gen: 0, op_id: 0 } } }
+            let st2 = vm.resume(tok1, HostValue.num(20.0))?
+            let tok2 = match st2 { .Suspended(t) => t, _ => { assert false; SuspendToken { owner: 0, exec_gen: 0, op_id: 0 } } }
+            let st3 = vm.resume(tok2, HostValue.num(40.0))?
+            match st3 {
+                .Completed(v) => assert vm.to_json(v)? == "[21,41]",
+                _ => assert false,
+            }
+        }
+        assert vm.native_conts.len() == 0u64
+        assert vm.pending is .None
+
+        // 3. on_callback_done itself suspends inside run_host_iter (verifies SITE_HOST_ITER resume!)
+        st.with_mutex { s => s.log.clear(); s.suspend_inner = false; s.suspend_done = true }
+        {
+            let s = vm.enter_scope()
+            defer vm.exit_scope(move s)
+            let b = Bindings.new()
+            b.provide("it", vm.namespace("it", ["map_fn"])?)
+            let p = compile("import it; return [5, 6].map(it.map_fn);")?
+            let st1 = vm.start_with(p, b)?
+            let tok1 = match st1 { .Suspended(t) => t, _ => { assert false; SuspendToken { owner: 0, exec_gen: 0, op_id: 0 } } }
+            let st2 = vm.resume(tok1, HostValue.num(50.0))?
+            let tok2 = match st2 { .Suspended(t) => t, _ => { assert false; SuspendToken { owner: 0, exec_gen: 0, op_id: 0 } } }
+            let st3 = vm.resume(tok2, HostValue.num(60.0))?
+            match st3 {
+                .Completed(v) => assert vm.to_json(v)? == "[50,60]",
+                _ => assert false,
+            }
+        }
+        assert vm.native_conts.len() == 0u64
+        assert vm.pending is .None
+
+        // 4. Failure caught by script else, AND recovery in on_callback_done
+        st.with_mutex { s => s.log.clear(); s.suspend_inner = false; s.suspend_done = false; s.fail_on_val = 2; s.recover_fail = false }
+        {
+            let s = vm.enter_scope()
+            defer vm.exit_scope(move s)
+            let b = Bindings.new()
+            b.provide("it", vm.namespace("it", ["map_fn"])?)
+            let r = vm.eval_with("import it; let out = [1, 2, 3].map(it.map_fn) else (err) { return err; }; return out;", b)?
+            assert vm.as_str(r)? == "bad_2"
+        }
+        st.with_mutex { s => s.recover_fail = true }
+        {
+            let s = vm.enter_scope()
+            defer vm.exit_scope(move s)
+            let b = Bindings.new()
+            b.provide("it", vm.namespace("it", ["map_fn"])?)
+            let r = vm.eval_with("import it; return [1, 2, 3].map(it.map_fn);", b)?
+            assert vm.to_json(r)? == "[3,777,7]"
+        }
+        assert vm.native_conts.len() == 0u64
+        assert vm.pending is .None
+
+        // 5. Cancellation while suspended inside collection host-fn callback
+        st.with_mutex { s => s.log.clear(); s.suspend_inner = true; s.fail_on_val = -999; s.recover_fail = false }
+        {
+            let s = vm.enter_scope()
+            defer vm.exit_scope(move s)
+            let b = Bindings.new()
+            b.provide("it", vm.namespace("it", ["map_fn"])?)
+            let p = compile("import it; return [1, 2].map(it.map_fn);")?
+            let st1 = vm.start_with(p, b)?
+            let tok1 = match st1 { .Suspended(t) => t, _ => { assert false; SuspendToken { owner: 0, exec_gen: 0, op_id: 0 } } }
+            vm.cancel(tok1)?
+        }
+        let clog = st.with_mutex { s => join_csv(s.log) }
+        assert clog.contains("cancel:")
+        assert vm.native_conts.len() == 0u64
+        assert vm.pending is .None
+        assert !vm.is_suspended()
+
+        // Also exercise cb.map_wrap directly via the existing CallbackTest host!
+        let cb_st = Shared.new_mutex(CbTestState {})
+        defer cb_st.release_mutex()
+        provide { std.sys.Clock.Fixed, CbTestHost(cb_st) } {
+            let cb_vm = Vm.new(Limits.default())
+            cb_vm.set_gc_stress(true)
+            let s = cb_vm.enter_scope()
+            defer cb_vm.exit_scope(move s)
+            let b = Bindings.new()
+            b.provide("cb", cb_vm.namespace("cb", ["map_wrap"])?)
+            let p = compile(r#"import cb; return ["a", "b"].map(cb.map_wrap);"#)?
+            let st1 = cb_vm.start_with(p, b)?
+            let tok1 = match st1 { .Suspended(t) => t, _ => { assert false; SuspendToken { owner: 0, exec_gen: 0, op_id: 0 } } }
+            let st2 = cb_vm.resume(tok1, cb_vm.str_val("A")?)?
+            let tok2 = match st2 { .Suspended(t) => t, _ => { assert false; SuspendToken { owner: 0, exec_gen: 0, op_id: 0 } } }
+            match cb_vm.resume(tok2, cb_vm.str_val("B")?)? {
+                .Completed(v) => assert cb_vm.to_json(v)? == "[\"A\",\"B\"]",
+                _ => assert false,
+            }
+            assert cb_vm.native_conts.len() == 0u64
+            assert cb_vm.pending is .None
+        }
+        st.with_mutex { s => s.suspend_inner = false }
+        {
+            let s = vm.enter_scope()
+            defer vm.exit_scope(move s)
+            let r = vm.eval("return 42;")?
+            assert vm.to_str(r) == "42"
+        }
+    }
+}
+
+// Regression test for Finding #2: nested HostFn -> HostFn -> HostFn callbacks (3 levels).
+// Verifies strict LIFO completion, exact-once delivery, intermediate value propagation,
+// suspension, mid-chain on_callback_done suspension, AppFail propagation & mid-chain recovery
+// (both sync and resume_fail), cancellation, and zero pending state afterward.
+struct NestedHfState {
+    next_op: u64,
+    log: Vec<str>,
+    leaf_mode: str,        // "ok" | "suspend" | "fail"
+    mid_recover: bool,
+    mid_suspend_done: bool,
+}
+
+priv fn NestedHfState.new() -> NestedHfState {
+        NestedHfState {
+            next_op: 500u64,
+            log: [],
+            leaf_mode: "ok",
+            mid_recover: false,
+            mid_suspend_done: false,
+        }
+}
+
+priv layer NestedHfHost(st: Shared<Mutex<NestedHfState>>): Host {
+    fn call(call: HostCall, mut vm: Vm) -> HostStep fails { EsError } {
+        if call.module == "h" && call.name == "outer" {
+            st.with_mutex { s => s.log.push("enter:outer") }
+            let mid = vm.host_fn("h", "mid")?
+            return vm.call_script(mid, [call.args[0]], 1u64)?
+        }
+        if call.module == "h" && call.name == "mid" {
+            st.with_mutex { s => s.log.push("enter:mid") }
+            let inner = vm.host_fn("h", "inner")?
+            return vm.call_script(inner, [call.args[0]], 2u64)?
+        }
+        if call.module == "h" && call.name == "inner" {
+            st.with_mutex { s => s.log.push("enter:inner") }
+            let leaf = vm.host_fn("h", "leaf")?
+            return vm.call_script(leaf, [call.args[0]], 3u64)?
+        }
+        if call.module == "h" && call.name == "leaf" {
+            let v = (call.args[0].as_num() ?? 0.0).to_i64()
+            let (mode, op) = st.with_mutex { s =>
+                s.log.push("enter:leaf")
+                let o = s.next_op
+                s.next_op += 1u64
+                (s.leaf_mode.clone(), o)
+            }
+            if mode == "suspend" {
+                return HostStep.Suspend(op)
+            }
+            if mode == "fail" {
+                fail vm.fail_app(vm.str_val("leaf_boom")?)
+            }
+            return HostStep.Done(HostValue.num(v.to_f64()))
+        }
+        fail EsError.Runtime { msg: "unexpected h call: ${call.name}", line: 0, func: "", trace: [] }
+    }
+    fn on_callback_done(cont_id: u64, outcome: CallbackOutcome, mut vm: Vm) -> HostStep fails { EsError } {
+        let tag = if cont_id == 3u64 { "inner" } else if cont_id == 2u64 { "mid" } else { "outer" }
+        match outcome {
+            .Ok(v) => {
+                let n = (v.as_num() ?? 0.0).to_i64()
+                let (susp, op) = st.with_mutex { s =>
+                    s.log.push("ok:${tag}:${n}")
+                    let o = s.next_op
+                    s.next_op += 1u64
+                    (cont_id == 2u64 && s.mid_suspend_done, o)
+                }
+                if susp {
+                    return HostStep.Suspend(op)
+                }
+                // Distinct transforms at each level to verify exact propagation:
+                // inner: +1, mid: +100, outer: *2
+                let next_v = if cont_id == 3u64 { n + 1 } else if cont_id == 2u64 { n + 100 } else { n * 2 }
+                HostStep.Done(HostValue.num(next_v.to_f64()))
+            }
+            .AppFail(e) => {
+                let rec = st.with_mutex { s =>
+                    s.log.push("fail:$tag")
+                    cont_id == 2u64 && s.mid_recover
+                }
+                if rec {
+                    return HostStep.Done(HostValue.num(50.0))
+                }
+                fail vm.fail_app(e)
+            }
+            .Cancelled => {
+                st.with_mutex { s => s.log.push("cancel:$tag") }
+                HostStep.Done(HostValue.null())
+            }
+            .Terminal => {
+                st.with_mutex { s => s.log.push("term:$tag") }
+                HostStep.Done(HostValue.null())
+            }
+        }
+    }
+}
+
+test "callbacks: nested host-function callbacks (3 levels: sync, suspend, fail, recovery, cancel)" {
+    let st = Shared.new_mutex(NestedHfState.new())
+    defer st.release_mutex()
+    provide { std.sys.Clock.Fixed, NestedHfHost(st) } {
+        let vm = Vm.new(Limits.default())
+        vm.set_gc_stress(true)
+
+        // 1. Synchronous completion: 10 -> inner(+1)=11 -> mid(+100)=111 -> outer(*2)=222
+        {
+            let s = vm.enter_scope()
+            defer vm.exit_scope(move s)
+            let b = Bindings.new()
+            b.provide("h", vm.namespace("h", ["outer"])?)
+            let r = vm.eval_with("import h; return h.outer(10);", b)?
+            assert vm.to_str(r) == "222"
+        }
+        let log1 = st.with_mutex { s => let x = join_csv(s.log); s.log.clear(); x }
+        assert log1 == "enter:outer,enter:mid,enter:inner,enter:leaf,ok:inner:10,ok:mid:11,ok:outer:111"
+        assert vm.native_conts.len() == 0u64
+        assert vm.pending is .None
+
+        // 2. Suspension at leaf + resume: 10 -> 11 -> 111 -> 222
+        st.with_mutex { s => s.leaf_mode = "suspend"; s.mid_suspend_done = false }
+        {
+            let s = vm.enter_scope()
+            defer vm.exit_scope(move s)
+            let b = Bindings.new()
+            b.provide("h", vm.namespace("h", ["outer"])?)
+            let p = compile("import h; return h.outer(10);")?
+            let st1 = vm.start_with(p, b)?
+            let tok1 = match st1 { .Suspended(t) => t, _ => { assert false; SuspendToken { owner: 0, exec_gen: 0, op_id: 0 } } }
+            match vm.resume(tok1, HostValue.num(10.0))? {
+                .Completed(v) => assert vm.to_str(v) == "222",
+                _ => assert false,
+            }
+        }
+        let log2 = st.with_mutex { s => let x = join_csv(s.log); s.log.clear(); x }
+        assert log2 == "enter:outer,enter:mid,enter:inner,enter:leaf,ok:inner:10,ok:mid:11,ok:outer:111"
+        assert vm.native_conts.len() == 0u64
+        assert vm.pending is .None
+
+        // 3. Suspension inside mid's on_callback_done -> resume finishes outer: 50 -> *2 = 100
+        st.with_mutex { s => s.leaf_mode = "ok"; s.mid_suspend_done = true }
+        {
+            let s = vm.enter_scope()
+            defer vm.exit_scope(move s)
+            let b = Bindings.new()
+            b.provide("h", vm.namespace("h", ["outer"])?)
+            let p = compile("import h; return h.outer(10);")?
+            let st1 = vm.start_with(p, b)?
+            let tok1 = match st1 { .Suspended(t) => t, _ => { assert false; SuspendToken { owner: 0, exec_gen: 0, op_id: 0 } } }
+            match vm.resume(tok1, HostValue.num(50.0))? {
+                .Completed(v) => assert vm.to_str(v) == "100",
+                _ => assert false,
+            }
+        }
+        let log3 = st.with_mutex { s => let x = join_csv(s.log); s.log.clear(); x }
+        assert log3 == "enter:outer,enter:mid,enter:inner,enter:leaf,ok:inner:10,ok:mid:11,ok:outer:50"
+        assert vm.native_conts.len() == 0u64
+        assert vm.pending is .None
+
+        // 4a. Synchronous AppFail unrecovered: LIFO inner -> mid -> outer, caught by script else
+        st.with_mutex { s => s.leaf_mode = "fail"; s.mid_suspend_done = false; s.mid_recover = false }
+        {
+            let s = vm.enter_scope()
+            defer vm.exit_scope(move s)
+            let b = Bindings.new()
+            b.provide("h", vm.namespace("h", ["outer"])?)
+            let r = vm.eval_with("import h; let x = h.outer(10) else (e) { return e; }; return x;", b)?
+            assert vm.as_str(r)? == "leaf_boom"
+        }
+        let log4a = st.with_mutex { s => let x = join_csv(s.log); s.log.clear(); x }
+        assert log4a == "enter:outer,enter:mid,enter:inner,enter:leaf,fail:inner,fail:mid,fail:outer"
+        assert vm.native_conts.len() == 0u64
+        assert vm.pending is .None
+
+        // 4b. Synchronous AppFail recovered mid-chain by mid -> outer receives Ok(50) -> 100
+        st.with_mutex { s => s.leaf_mode = "fail"; s.mid_recover = true }
+        {
+            let s = vm.enter_scope()
+            defer vm.exit_scope(move s)
+            let b = Bindings.new()
+            b.provide("h", vm.namespace("h", ["outer"])?)
+            let r = vm.eval_with("import h; return h.outer(10);", b)?
+            assert vm.to_str(r) == "100"
+        }
+        let log4b = st.with_mutex { s => let x = join_csv(s.log); s.log.clear(); x }
+        assert log4b == "enter:outer,enter:mid,enter:inner,enter:leaf,fail:inner,fail:mid,ok:outer:50"
+        assert vm.native_conts.len() == 0u64
+        assert vm.pending is .None
+
+        // 4c. Async resume_fail recovered mid-chain by mid (tests raise_failure draining outer NativeCont!)
+        st.with_mutex { s => s.leaf_mode = "suspend"; s.mid_recover = true }
+        {
+            let s = vm.enter_scope()
+            defer vm.exit_scope(move s)
+            let b = Bindings.new()
+            b.provide("h", vm.namespace("h", ["outer"])?)
+            let p = compile("import h; return h.outer(10);")?
+            let st1 = vm.start_with(p, b)?
+            let tok1 = match st1 { .Suspended(t) => t, _ => { assert false; SuspendToken { owner: 0, exec_gen: 0, op_id: 0 } } }
+            match vm.resume_fail(tok1, vm.str_val("async_boom")?)? {
+                .Completed(v) => assert vm.to_str(v) == "100",
+                _ => assert false,
+            }
+        }
+        let log4c = st.with_mutex { s => let x = join_csv(s.log); s.log.clear(); x }
+        assert log4c == "enter:outer,enter:mid,enter:inner,enter:leaf,fail:inner,fail:mid,ok:outer:50"
+        assert vm.native_conts.len() == 0u64
+        assert vm.pending is .None
+
+        // 5. Cancellation while suspended at leaf: LIFO cancel:inner -> cancel:mid -> cancel:outer
+        st.with_mutex { s => s.leaf_mode = "suspend"; s.mid_recover = false }
+        {
+            let s = vm.enter_scope()
+            defer vm.exit_scope(move s)
+            let b = Bindings.new()
+            b.provide("h", vm.namespace("h", ["outer"])?)
+            let p = compile("import h; return h.outer(10);")?
+            let st1 = vm.start_with(p, b)?
+            let tok1 = match st1 { .Suspended(t) => t, _ => { assert false; SuspendToken { owner: 0, exec_gen: 0, op_id: 0 } } }
+            vm.cancel(tok1)?
+        }
+        let log5 = st.with_mutex { s => let x = join_csv(s.log); s.log.clear(); x }
+        assert log5 == "enter:outer,enter:mid,enter:inner,enter:leaf,cancel:inner,cancel:mid,cancel:outer"
+        assert vm.native_conts.len() == 0u64
+        assert vm.pending is .None
+        assert !vm.is_suspended()
+
+        // Verify VM remains idle & reusable after cancel
+        st.with_mutex { s => s.leaf_mode = "ok" }
+        {
+            let s = vm.enter_scope()
+            defer vm.exit_scope(move s)
+            let b = Bindings.new()
+            b.provide("h", vm.namespace("h", ["outer"])?)
+            let r = vm.eval_with("import h; return h.outer(1);", b)?
+            assert vm.to_str(r) == "204"
+        }
+        assert vm.native_conts.len() == 0u64
+        assert vm.pending is .None
+    }
+}

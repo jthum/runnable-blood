@@ -208,7 +208,7 @@ Under Blood `0.0.30` (`--release --opt z --lto full --strip-blame`, stripped), i
 - Bindings host (`host_bind`): **289,024 B** (**217,088 B / 212.0 KiB** incremental; `+4,096 B` stripped / `+4,480 B` `.text` vs `30cf637`).
 - Native resource host (`host_native`): **313,600 B** (**241,664 B / 236.0 KiB** incremental; `+24,576 B` stripped / `+21,272 B` `.text` vs `host_bind`).
 - Resumable suspension host (`host_suspend`, Increment 1): **293,120 B** (**221,184 B / 216.0 KiB** incremental; **`+4,096 B`** stripped / `+4,240 B` `.text` vs `host_bind`; **`+0 B`** stripped on sync-only hosts).
-- Full suspension + callbacks host (`host_full`, Increment 2): **301,312 B** (**229,376 B / 224.0 KiB** incremental; **`+12,288 B`** stripped vs `main host_bind`, **`+8,192 B`** over Increment 1 `host_suspend`; `.text`: 232,988 B).
+- Full suspension + callbacks host (`host_full`, Increment 2): **305,408 B** (**233,472 B / 228.0 KiB** incremental; **`+16,384 B`** stripped vs `main host_bind`, **`+12,288 B`** over Increment 1 `host_suspend`; `.text`: 233,548 B).
 
 Full breakdowns and historical `0.0.28` figures are in [`MEASUREMENTS.md`](MEASUREMENTS.md).
 

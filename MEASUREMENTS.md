@@ -738,54 +738,54 @@ Measured side-by-side against `main` (`d4229ca`, with Increment 1 merged) using 
 
 | Binary | `main` (`d4229ca`, Inc 1) | Increment 2 (`native-callbacks`) | Stripped Delta vs `main` | `.text` Delta vs `main` | Incremental vs `min_host_without` |
 |---|---:|---:|---:|---:|---:|
-| `host_plain` | 276,736 B (`.text`: 207,148) | **284,928 B** (`.text`: 214,076) | +8.0 KiB | +6,928 B | 208.0 KiB |
-| `host_bind` | 289,024 B (`.text`: 220,156) | **297,216 B** (`.text`: 226,908) | +8.0 KiB | +6,752 B | 220.0 KiB |
-| `host_native` | 313,600 B (`.text`: 240,396) | **321,792 B** (`.text`: 247,996) | +8.0 KiB | +7,600 B | 244.0 KiB |
-| `host_suspend` | 293,120 B (`.text`: 223,692) | **301,312 B** (`.text`: 231,052) | +8.0 KiB | +7,360 B | 224.0 KiB |
-| `host_full` | — | **301,312 B** (`.text`: 232,988) | **+8.0 KiB** vs `host_suspend` (+12.0 KiB vs `host_bind`) | +9,296 B vs `host_suspend` | **224.0 KiB** |
+| `host_plain` | 276,736 B (`.text`: 207,148) | **284,928 B** (`.text`: 214,492) | +8.0 KiB | +7,344 B | 208.0 KiB |
+| `host_bind` | 289,024 B (`.text`: 220,156) | **297,216 B** (`.text`: 227,772) | +8.0 KiB | +7,616 B | 220.0 KiB |
+| `host_native` | 313,600 B (`.text`: 240,396) | **321,792 B** (`.text`: 248,556) | +8.0 KiB | +8,160 B | 244.0 KiB |
+| `host_suspend` | 293,120 B (`.text`: 223,692) | **301,312 B** (`.text`: 231,500) | +8.0 KiB | +7,808 B | 224.0 KiB |
+| `host_full` | — | **305,408 B** (`.text`: 233,548) | **+12.0 KiB** vs `host_suspend` (+16.0 KiB vs `host_bind`) | +9,856 B vs `host_suspend` | **228.0 KiB** |
 
-- Unified `PendingState` + stack staging reduced `host_full` by **-4.0 KiB** stripped (305,408 B → 301,312 B) and `size_of<Vm>()` by **-56 B** (960 B → **904 B**).
-- Dropping `.HostFn` callback targets saves only **464 B** of `.text` (0 B stripped: `host_plain` 284,928 B / `.text` 213,612 B; `host_full` 301,312 B / `.text` 232,524 B), so `.HostFn` targets are retained for callback transparency.
+- Unified `PendingState` + stack staging reduced `size_of<Vm>()` by **-56 B** (960 B → **904 B**, only +24 B over Increment 1's 880 B).
+- Dropping `.HostFn` callback targets saves only **464 B** of `.text` (0 B stripped), so `.HostFn` targets are retained for callback transparency.
 
 ### Synchronous path overhead (median of 49 interleaved samples vs `main` `d4229ca`)
 
 | Workload | `--opt z` `main` | `--opt z` Inc 2 (Delta) | `--release` `main` | `--release` Inc 2 (Delta) |
 |---|---:|---:|---:|---:|
-| `prop_rw_50k` | 19.13 ms | 19.28 ms (+0.78%) | 11.36 ms | 11.32 ms (-0.36%) |
-| `collections_2k` | 3.04 ms | 3.11 ms (+2.17%) | 1.93 ms | 1.84 ms (-4.77%) |
-| `host_call_10k` | 2.52 ms | 2.55 ms (+1.05%) | 1.75 ms | 1.70 ms (-2.64%) |
-| `chain_obj_cached_5k` | 3.50 ms | 3.50 ms (+0.13%) | 2.72 ms | 2.70 ms (-0.44%) |
-| `chain_obj_alloc_5k` | 7.67 ms | 7.20 ms (-6.06%) | 5.80 ms | 4.83 ms (-16.64%) |
-| `native_get_10k` | 2.45 ms | 2.42 ms (-1.31%) | 1.52 ms | 1.45 ms (-4.75%) |
-| `native_set_10k` | 2.20 ms | 2.19 ms (-0.83%) | 1.43 ms | 1.44 ms (+0.70%) |
-| `native_call_10k` | 3.11 ms | 3.12 ms (+0.48%) | 2.08 ms | 2.14 ms (+2.86%) |
-| `chain_native_5k` | 2.84 ms | 2.94 ms (+3.31%) | 2.06 ms | 2.14 ms (+3.71%) |
+| `prop_rw_50k` | 19.42 ms | 19.43 ms (+0.06%) | 11.29 ms | 11.65 ms (+3.17%) |
+| `collections_2k` | 3.01 ms | 3.04 ms (+0.92%) | 1.79 ms | 1.83 ms (+1.80%) |
+| `host_call_10k` | 2.52 ms | 2.49 ms (-1.16%) | 1.70 ms | 1.70 ms (-0.54%) |
+| `chain_obj_cached_5k` | 3.50 ms | 3.50 ms (-0.03%) | 2.77 ms | 2.70 ms (-2.53%) |
+| `chain_obj_alloc_5k` | 7.09 ms | 6.96 ms (-1.84%) | 5.84 ms | 5.09 ms (-12.79%) |
+| `native_get_10k` | 2.42 ms | 2.41 ms (-0.45%) | 1.53 ms | 1.46 ms (-4.67%) |
+| `native_set_10k` | 2.19 ms | 2.19 ms (+0.17%) | 1.43 ms | 1.44 ms (+0.75%) |
+| `native_call_10k` | 3.06 ms | 3.08 ms (+0.72%) | 2.10 ms | 2.15 ms (+2.45%) |
+| `chain_native_5k` | 2.83 ms | 2.93 ms (+3.43%) | 2.08 ms | 2.13 ms (+2.70%) |
 
 ### Suspension, cancellation, and callback micro-benchmarks (median of 7 runs)
 
 | Benchmark (10,000 iters unless noted) | `--opt z` | `--release` | Per-op (`--release`) |
 |---|---:|---:|---:|
-| `suspend_resume_10k` | 2.76 ms | **2.09 ms** | **209 ns** |
-| `cancel_10k` | 7.34 ms | **5.09 ms** | **509 ns** |
-| `cb_sync_hit_10k` | 2.47 ms | **1.70 ms** | **170 ns** |
-| `cb_sync_miss_10k` | 3.90 ms | **2.59 ms** | **259 ns** (+89 ns vs hit) |
-| `cb_async_10k` | 4.94 ms | **3.54 ms** | **354 ns** |
-| `recover_ok_20k` | 3.79 ms | **2.34 ms** | **117 ns** |
-| `recover_fail_20k` | 4.94 ms | **3.14 ms** | **157 ns** |
+| `suspend_resume_10k` | 2.76 ms | **1.99 ms** | **199 ns** |
+| `cancel_10k` | 7.21 ms | **4.57 ms** | **457 ns** |
+| `cb_sync_hit_10k` | 2.56 ms | **1.69 ms** | **169 ns** |
+| `cb_sync_miss_10k` | 3.92 ms | **2.55 ms** | **255 ns** (+86 ns vs hit) |
+| `cb_async_10k` | 4.89 ms | **3.38 ms** | **338 ns** |
+| `recover_ok_20k` | 4.01 ms | **2.30 ms** | **115 ns** |
+| `recover_fail_20k` | 5.13 ms | **3.10 ms** | **155 ns** |
 
 ### Memory & scalability (`Vm` size = 904 B vs 880 B on `main` Inc 1; fresh-process `mem_probe`)
 
 | Scenario | Count | VM-Accounted / VM | Process `VmRSS` Delta | `VmRSS` / VM |
 |---|---:|---:|---:|---:|
-| Empty `Vm.new` | 10,000 | 0 B | **8,936 KiB** | **915 B** |
-| Minimal suspended (`http.get`) | 10,000 | **374 B** (349 B post-GC, 55 B post-cancel) | **36,996 KiB** (~36.1 MiB) | **3.79 KiB** |
-| Rich suspended (array + obj + closure) | 1,000 | **1,262 B** (1,187 B post-GC) | **5,176 KiB** | **5.30 KiB** |
-| Suspended callback (`cache.remember`) | 1,000 | **762 B** (712 B post-GC, 116 B post-cancel) | **4,316 KiB** | **4.42 KiB** |
+| Empty `Vm.new` | 10,000 | 0 B | **9,000 KiB** | **922 B** |
+| Minimal suspended (`http.get`) | 10,000 | **374 B** (349 B post-GC, 55 B post-cancel) | **37,004 KiB** (~36.1 MiB) | **3.79 KiB** |
+| Rich suspended (array + obj + closure) | 1,000 | **1,262 B** (1,187 B post-GC) | **5,184 KiB** | **5.31 KiB** |
+| Suspended callback (`cache.remember`) | 1,000 | **762 B** (712 B post-GC, 116 B post-cancel) | **4,248 KiB** | **4.35 KiB** |
 
-- Resuming all 10,000 minimal suspended VMs to completion: **13 ms** (`--release`, 1.37 µs/VM) / **11 ms** (`--opt z`, 1.19 µs/VM).
+- Resuming all 10,000 minimal suspended VMs to completion: **11 ms** (`--release`, 1.16 µs/VM) / **12 ms** (`--opt z`, 1.27 µs/VM).
 - Suspension and callback staging allocate **0 B** on the VM heap (`PendingState` is inline; callback args are staged on `vm.stack`; `native_conts` stays at capacity 0 when unused).
 
 ### Verification
-- Unit tests: **41/41** workspace suites pass (including native-resource callbacks, explicit `vm.gc()` outcome rooting, 200-deep iterative `HostFn` chaining, and failed-registration cleanup).
+- Unit tests: **43/43** workspace suites pass (including forced-GC tests, collection host-function callbacks, and 3-level nested `HostFn` callbacks).
 - Conformance: **34/34** pass.
 - Fuzzer: **20,000** normal + **20,000** `--gc-stress` cases pass (0 slow/failures).
