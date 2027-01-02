@@ -428,12 +428,19 @@ pub fn Vm.fail_app(mut vm: Vm, val: HostValue) -> EsError {
 pub fn Vm.retain(mut vm: Vm, v: HostValue) -> Handle fails { EsError } {
     vm.check_poison()?
     let raw = vm.unwrap_host(v)?
-    let base = vm.stack.len()
-    vm.push(raw)
-    errdefer vm.truncate_stack(base)
-    vm.make_room(RETAIN_COST)
-    vm.heap.charge(RETAIN_COST)?
-    vm.truncate_stack(base)
+    let retry = vm.gc_stress || match try vm.heap.charge(RETAIN_COST) {
+        .Ok(_) => false,
+        .Err(.MemoryLimit { .. }) => true,
+        .Err(e) => fail e,
+    }
+    if retry {
+        let base = vm.stack.len()
+        vm.push(raw)
+        errdefer vm.truncate_stack(base)
+        vm.gc()
+        vm.heap.charge(RETAIN_COST)?
+        vm.truncate_stack(base)
+    }
     if vm.free_retained.len() > 0u64 {
         let slot = vm.free_retained.pop() ?? 0u64
         vm.retained[slot].val = raw
@@ -739,17 +746,19 @@ pub fn Vm.obj_set(mut vm: Vm, obj: HostValue, move key: str, val: HostValue) fai
     let raw_obj = vm.unwrap_host(obj)?
     if raw_obj is .Object(id, _) {
         let raw_val = vm.unwrap_host(val)?
-        let cost = vm.heap.obj_set_cost(id, key)
-        if cost > 0u64 {
+        let pending: Option<str> = if vm.gc_stress {
+            .Some(move key)
+        } else {
+            vm.heap.obj_try_set(id, move key, raw_val)
+        }
+        if pending is .Some(k) {
             let base = vm.stack.len()
             vm.push(raw_obj)
             vm.push(raw_val)
             errdefer vm.truncate_stack(base)
-            vm.make_room(cost)
-            vm.heap.obj_set(id, move key, raw_val)?
+            vm.gc()
+            vm.heap.obj_set(id, k, raw_val)?
             vm.truncate_stack(base)
-        } else {
-            vm.heap.obj_set(id, move key, raw_val)?
         }
     } else {
         fail vm.rt_err("obj_set called on non-object")
@@ -782,13 +791,20 @@ pub fn Vm.arr_push(mut vm: Vm, arr: HostValue, val: HostValue) fails { EsError }
     let raw_arr = vm.unwrap_host(arr)?
     if raw_arr is .Array(id, _) {
         let raw_val = vm.unwrap_host(val)?
-        let base = vm.stack.len()
-        vm.push(raw_arr)
-        vm.push(raw_val)
-        errdefer vm.truncate_stack(base)
-        vm.make_room(16u64)
-        vm.heap.arr_push(id, raw_val)?
-        vm.truncate_stack(base)
+        let retry = vm.gc_stress || match try vm.heap.arr_push(id, raw_val) {
+            .Ok(_) => false,
+            .Err(.MemoryLimit { .. }) => true,
+            .Err(e) => fail e,
+        }
+        if retry {
+            let base = vm.stack.len()
+            vm.push(raw_arr)
+            vm.push(raw_val)
+            errdefer vm.truncate_stack(base)
+            vm.gc()
+            vm.heap.arr_push(id, raw_val)?
+            vm.truncate_stack(base)
+        }
     } else {
         fail vm.rt_err("arr_push called on non-array")
     }
