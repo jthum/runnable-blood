@@ -2984,6 +2984,8 @@ test "suspension: timeout exhausted before vs during Suspend host call" {
             assert !vm.is_timed_out()
         }
         st.with_mutex { x => x.sync_work_ns = 0u64 }
+    }
+}
 
 priv fn join_csv(xs: Vec<str>) -> str {
     let out = ""
@@ -3397,5 +3399,410 @@ test "callbacks: call-depth accounting and call_script state hygiene" {
             // VM remains completely healthy after all invalid attempts
             assert vm.to_str(vm.eval("20 + 22;")?) == "42"
         }
+    }
+}
+
+
+// ==================== INCREMENT 2 CORRECTNESS REVIEW REGRESSIONS ====================
+
+priv const NAT_DB_CONN: u16 = 30u16
+
+priv struct ReviewState {
+    next_cont: u64 = 1u64,
+    next_op: u64 = 1u64,
+    active_txs: Vec<(u64, str)> = [],
+    log: Vec<str> = [],
+    ops: Vec<(u64, str)> = [],
+    chain_left: u64 = 0u64,
+    gc_verified_json: str = "",
+}
+
+priv fn ReviewState.begin_tx(mut s: ReviewState, move name: str) -> u64 {
+    let id = s.next_cont
+    s.next_cont += 1u64
+    s.active_txs.push((id, move name))
+    id
+}
+
+priv fn ReviewState.take_tx(mut s: ReviewState, id: u64) -> Option<str> {
+    loop (i: u64 = 0u64) {
+        if i >= s.active_txs.len() { break .None }
+        if s.active_txs[i].0 == id {
+            let name = s.active_txs[i].1.clone()
+            s.active_txs[i] = (0u64, "")
+            break .Some(name)
+        }
+        continue(i + 1u64)
+    }
+}
+
+priv fn ReviewState.active_count(s: ReviewState) -> u64 {
+    let n = 0u64
+    for i in 0..s.active_txs.len() {
+        if s.active_txs[i].0 != 0u64 { n += 1u64 }
+    }
+    n
+}
+
+priv layer ReviewHost(st: Shared<Mutex<ReviewState>>): Host {
+    fn call(call: HostCall, mut vm: Vm) -> HostStep fails { EsError } {
+        if call.module == "db" && call.name == "open" {
+            return HostStep.Done(vm.native_val(NAT_DB_CONN, 1u64)?)
+        }
+        if call.module == "http" && call.name == "get" {
+            let url = if call.args.len() > 0u64 { vm.to_str(call.args[0]) } else { "" }
+            let op_id = st.with_mutex { s =>
+                let id = s.next_op
+                s.next_op += 1u64
+                s.ops.push((id, url.clone()))
+                id
+            }
+            return HostStep.Suspend(op_id)
+        }
+        if call.module == "gc_cb" && call.name == "run" {
+            let cid = st.with_mutex { s => s.begin_tx("gc_probe") }
+            errdefer { let _ = st.with_mutex { s => s.take_tx(cid) } }
+            return vm.call_script(call.args[0], [], cid)?
+        }
+        if call.module == "gc_cb" && call.name == "make_obj" {
+            let o = vm.obj_new()?
+            let sv = vm.str_val("from-hostfn")?
+            vm.obj_set(o, "tag", sv)?
+            return HostStep.Done(o)
+        }
+        if call.module == "chain" && call.name == "start" {
+            let cid = st.with_mutex { s => s.begin_tx("chain_step") }
+            errdefer { let _ = st.with_mutex { s => s.take_tx(cid) } }
+            let step_fn = vm.host_fn("chain", "tick")?
+            return vm.call_script(step_fn, [], cid)?
+        }
+        if call.module == "chain" && call.name == "tick" {
+            return HostStep.Done(HostValue.num(1.0))
+        }
+        if call.module == "bad" && call.name == "fail_obj" {
+            let o = vm.obj_new()?
+            let sv = vm.str_val("E_FRESH_ERR")?
+            vm.obj_set(o, "code", sv)?
+            fail vm.fail_app(o)
+        }
+        HostStep.Done(HostValue.null())
+    }
+
+    fn native_call(call: NativeCall, mut vm: Vm) -> HostStep fails { EsError } {
+        if call.resource.kind == NAT_DB_CONN && call.name == "transaction" {
+            let name = vm.as_str(call.args[0])?
+            let cid = st.with_mutex { s =>
+                s.log.push("begin:$name")
+                s.begin_tx(name.clone())
+            }
+            // Ownership contract: errdefer cleans up cid if call_script fails (e.g. CallDepthLimit)
+            errdefer {
+                if (st.with_mutex { s => s.take_tx(cid) }) is .Some(n) {
+                    st.with_mutex { s => s.log.push("errdefer_cleanup:$n") }
+                }
+            }
+            return vm.call_script(call.args[1], [], cid)?
+        }
+        fail EsError.Runtime { msg: "unknown native method '${call.name}'", line: 0u32, func: "<native>", trace: [] }
+    }
+
+    fn on_callback_done(cont_id: u64, outcome: CallbackOutcome, mut vm: Vm) -> HostStep fails { EsError } {
+        let .Some(name) = (st.with_mutex { s => s.take_tx(cont_id) }) else {
+            return HostStep.Done(HostValue.null())
+        }
+        if name == "gc_probe" {
+            // Explicitly run GC BEFORE accessing the freshly allocated callback outcome!
+            vm.gc()
+            match outcome {
+                .Ok(v) => {
+                    let js = vm.to_json(v)?
+                    st.with_mutex { s => s.gc_verified_json = js }
+                    return HostStep.Done(v)
+                }
+                .AppFail(e) => {
+                    let js = vm.to_json(e)?
+                    st.with_mutex { s => s.gc_verified_json = js }
+                    fail vm.fail_app(e)
+                }
+                .Terminal | .Cancelled => return HostStep.Done(HostValue.null()),
+            }
+        }
+        if name == "chain_step" {
+            let rem = st.with_mutex { s =>
+                if s.chain_left > 0u64 { s.chain_left -= 1u64; s.chain_left } else { 0u64 }
+            }
+            if rem > 0u64 {
+                let next_cid = st.with_mutex { s => s.begin_tx("chain_step") }
+                errdefer { let _ = st.with_mutex { s => s.take_tx(next_cid) } }
+                let step_fn = vm.host_fn("chain", "tick")?
+                return vm.call_script(step_fn, [], next_cid)?
+            }
+            return HostStep.Done(HostValue.num(999.0))
+        }
+        match outcome {
+            .Ok(v) => {
+                st.with_mutex { s => s.log.push("commit:$name") }
+                HostStep.Done(v)
+            }
+            .AppFail(e) => {
+                st.with_mutex { s => s.log.push("rollback_appfail:$name") }
+                fail vm.fail_app(e)
+            }
+            .Terminal => {
+                st.with_mutex { s => s.log.push("rollback_term:$name") }
+                HostStep.Done(HostValue.null())
+            }
+            .Cancelled => {
+                st.with_mutex { s => s.log.push("rollback_cancel:$name") }
+                HostStep.Done(HostValue.null())
+            }
+        }
+    }
+}
+
+priv fn take_rev_op(st: Shared<Mutex<ReviewState>>, op_id: u64) -> str {
+    st.with_mutex { s =>
+        loop (i: u64 = 0u64) {
+            if i >= s.ops.len() { break "" }
+            if s.ops[i].0 == op_id {
+                let u = s.ops[i].1.clone()
+                s.ops[i] = (0u64, "")
+                break u
+            }
+            continue(i + 1u64)
+        }
+    }
+}
+
+test "callbacks review: native-resource method callbacks (sync, suspend, fail, nested, cancel)" {
+    let st = Shared.new_mutex(ReviewState {})
+    defer st.release_mutex()
+    provide { std.sys.Clock.Fixed, ReviewHost(st) } {
+        let vm = Vm.new(Limits.default())
+
+        // 1. Sync native-resource method callback + nested native-resource callbacks
+        {
+            let s = vm.enter_scope()
+            defer vm.exit_scope(move s)
+            let b = Bindings.new()
+            b.provide("db", vm.namespace("db", ["open"])?)
+            let r = vm.eval_with(r#"
+                import db;
+                let conn = db.open();
+                return conn.transaction("outer", fn() => conn.transaction("inner", fn() => "ok-native"));
+            "#, b)?
+            assert vm.to_str(r) == "ok-native"
+        }
+        let l1 = st.with_mutex { s => let x = join_csv(s.log); s.log.clear(); x }
+        assert l1 == "begin:outer,begin:inner,commit:inner,commit:outer"
+        assert (st.with_mutex { s => s.active_count() }) == 0u64
+
+        // 2. Native-resource method callback that suspends + resumes + nested failure recovery
+        let p_susp = compile_env(r#"
+            import db;
+            import http;
+            import bad;
+            let conn = db.open();
+            let a = conn.transaction("t_async", fn() => http.get("/row/1"));
+            fn try_fail(c) {
+                let v = c.transaction("t_outer", fn() => c.transaction("t_inner", fn() => bad.fail_obj())) else (e) {
+                    return "caught:" + e.code;
+                };
+                return v;
+            }
+            return a + "|" + try_fail(conn);
+        "#, [], true)?
+        let st_r = {
+            let s = vm.enter_scope()
+            defer vm.exit_scope(move s)
+            let b = Bindings.new()
+            b.provide("db", vm.namespace("db", ["open"])?)
+            b.provide("http", vm.namespace("http", ["get"])?)
+            b.provide("bad", vm.namespace("bad", ["fail_obj"])?)
+            vm.start_with(p_susp, b)?
+        }
+        let out_r = loop (cur: RunStatus = st_r) {
+            match cur {
+                .Completed(v) => {
+                    let s = vm.enter_scope()
+                    defer vm.exit_scope(move s)
+                    break vm.to_str(v)
+                }
+                .Suspended(tok) => {
+                    let u = take_rev_op(st, tok.op_id)
+                    let next = {
+                        let s = vm.enter_scope()
+                        defer vm.exit_scope(move s)
+                        vm.resume(tok, vm.str_val("val:$u")?)?
+                    }
+                    continue(next)
+                }
+            }
+        }
+        assert out_r == "val:/row/1|caught:E_FRESH_ERR"
+        let l2 = st.with_mutex { s => let x = join_csv(s.log); s.log.clear(); x }
+        assert l2 == "begin:t_async,commit:t_async,begin:t_outer,begin:t_inner,rollback_appfail:t_inner,rollback_appfail:t_outer"
+
+        // 3. Cancel while suspended inside nested native-resource callbacks -> LIFO rollback
+        let p_can = compile_env(r#"
+            import db;
+            import http;
+            let conn = db.open();
+            return conn.transaction("c_outer", fn() => conn.transaction("c_inner", fn() => http.get("/hang")));
+        "#, [], true)?
+        let tok_c = {
+            let s = vm.enter_scope()
+            defer vm.exit_scope(move s)
+            let b = Bindings.new()
+            b.provide("db", vm.namespace("db", ["open"])?)
+            b.provide("http", vm.namespace("http", ["get"])?)
+            match vm.start_with(p_can, b)? {
+                .Suspended(t) => t,
+                .Completed(_) => { assert false; fail EsError.Runtime { msg: "expected suspend", line: 0u32, func: "test", trace: [] } },
+            }
+        }
+        vm.cancel(tok_c)?
+        let l3 = st.with_mutex { s => let x = join_csv(s.log); s.log.clear(); x }
+        assert l3 == "begin:c_outer,begin:c_inner,rollback_cancel:c_inner,rollback_cancel:c_outer"
+        assert (st.with_mutex { s => s.active_count() }) == 0u64
+    }
+}
+
+test "callbacks review: explicit vm.gc() inside on_callback_done preserves freshly allocated outcomes" {
+    let st = Shared.new_mutex(ReviewState {})
+    defer st.release_mutex()
+    provide { std.sys.Clock.Fixed, ReviewHost(st) } {
+        let vm = Vm.new(Limits.default())
+
+        // 1. Fresh object returned from script callback (only reference is callback outcome)
+        {
+            let s = vm.enter_scope()
+            defer vm.exit_scope(move s)
+            let b = Bindings.new()
+            b.provide("gc_cb", vm.namespace("gc_cb", ["run", "make_obj"])?)
+            let r = vm.eval_with(r#"
+                import gc_cb;
+                return gc_cb.run(fn() => { tag: "fresh-ok", n: 42 }).tag;
+            "#, b)?
+            assert vm.to_str(r) == "fresh-ok"
+        }
+        assert (st.with_mutex { s => s.gc_verified_json.contains("fresh-ok") })
+
+        // 2. Fresh structured error object raised via AppFail inside callback
+        {
+            let s = vm.enter_scope()
+            defer vm.exit_scope(move s)
+            let b = Bindings.new()
+            b.provide("gc_cb", vm.namespace("gc_cb", ["run"])?)
+            b.provide("bad", vm.namespace("bad", ["fail_obj"])?)
+            let r = vm.eval_with(r#"
+                import gc_cb;
+                import bad;
+                fn go() {
+                    let v = gc_cb.run(fn() => bad.fail_obj()) else (e) { return e.code; };
+                    return v;
+                }
+                return go();
+            "#, b)?
+            assert vm.to_str(r) == "E_FRESH_ERR"
+        }
+        assert (st.with_mutex { s => s.gc_verified_json.contains("E_FRESH_ERR") })
+
+        // 3. Fresh object returned from HostFn callback target
+        {
+            let s = vm.enter_scope()
+            defer vm.exit_scope(move s)
+            let b = Bindings.new()
+            b.provide("gc_cb", vm.namespace("gc_cb", ["run", "make_obj"])?)
+            let r = vm.eval_with(r#"
+                import gc_cb;
+                return gc_cb.run(gc_cb.make_obj).tag;
+            "#, b)?
+            assert vm.to_str(r) == "from-hostfn"
+        }
+        assert (st.with_mutex { s => s.gc_verified_json.contains("from-hostfn") })
+
+        // 4. Fresh object passed into vm.resume() for a suspended HostFn callback (SITE_NATIVE_CONT)
+        let p_res = compile_env(r#"
+            import gc_cb;
+            import http;
+            return gc_cb.run(http.get).tag;
+        "#, [], true)?
+        let tok = {
+            let s = vm.enter_scope()
+            defer vm.exit_scope(move s)
+            let b = Bindings.new()
+            b.provide("gc_cb", vm.namespace("gc_cb", ["run"])?)
+            b.provide("http", vm.namespace("http", ["get"])?)
+            match vm.start_with(p_res, b)? {
+                .Suspended(t) => t,
+                .Completed(_) => { assert false; fail EsError.Runtime { msg: "expected suspend", line: 0u32, func: "test", trace: [] } },
+            }
+        }
+        let _ = take_rev_op(st, tok.op_id)
+        {
+            let s = vm.enter_scope()
+            defer vm.exit_scope(move s)
+            let fresh = vm.obj_new()?
+            let tv = vm.str_val("from-resume")?
+            vm.obj_set(fresh, "tag", tv)?
+            match vm.resume(tok, fresh)? {
+                .Completed(v) => assert vm.to_str(v) == "from-resume",
+                .Suspended(_) => assert false,
+            }
+        }
+        assert (st.with_mutex { s => s.gc_verified_json.contains("from-resume") })
+    }
+}
+
+test "callbacks review: iterative HostFn chaining (no recursion) and failed-registration cleanup" {
+    let st = Shared.new_mutex(ReviewState { chain_left: 200u64 })
+    defer st.release_mutex()
+    provide { std.sys.Clock.Fixed, ReviewHost(st) } {
+        // 1. 200 chained HostFn callbacks from on_callback_done run iteratively under max_call_depth=6
+        let vm = Vm.new(Limits { max_steps: 10000, max_memory_bytes: 1048576, max_call_depth: 6, max_duration_ms: 0 })
+        {
+            let s = vm.enter_scope()
+            defer vm.exit_scope(move s)
+            let b = Bindings.new()
+            b.provide("chain", vm.namespace("chain", ["start", "tick"])?)
+            let r = vm.eval_with("import chain; return chain.start();", b)?
+            assert vm.to_str(r) == "999"
+        }
+        assert (st.with_mutex { s => s.active_count() }) == 0u64
+
+        // 2. Failed registration on CallDepthLimit: host errdefer cleans up the unpushed continuation,
+        //    outer already-pushed continuations unwind LIFO via Terminal, zero stranded resources!
+        let d_vm = Vm.new(Limits { max_steps: 10000, max_memory_bytes: 1048576, max_call_depth: 5, max_duration_ms: 0 })
+        {
+            let s = d_vm.enter_scope()
+            defer d_vm.exit_scope(move s)
+            let b = Bindings.new()
+            b.provide("db", d_vm.namespace("db", ["open"])?)
+            match try d_vm.eval_with(r#"
+                import db;
+                let conn = db.open();
+                return conn.transaction("t1", fn() => conn.transaction("t2", fn() => conn.transaction("t3", fn() => 1)));
+            "#, b) {
+                .Err(.CallDepthLimit { limit }) => assert limit == 5u64,
+                _ => assert false,
+            }
+        }
+        let log_d = st.with_mutex { s => let x = join_csv(s.log); s.log.clear(); x }
+        // t1 pushed (frames=1+nc=1+frame=1 = 3 <= 5), t2 pushed (3+2 = 5 <= 5), t3 rejected in call_script (5+2 > 5 -> errdefer_cleanup:t3), then t2 and t1 unwind LIFO via rollback_term!
+        assert log_d == "begin:t1,begin:t2,begin:t3,errdefer_cleanup:t3,rollback_term:t2,rollback_term:t1"
+        assert (st.with_mutex { s => s.active_count() }) == 0u64
+
+        // 3. Failed registration on non-callable callee: host errdefer cleans up, zero stranded resources!
+        {
+            let s = d_vm.enter_scope()
+            defer d_vm.exit_scope(move s)
+            let b = Bindings.new()
+            b.provide("db", d_vm.namespace("db", ["open"])?)
+            assert failure(try d_vm.eval_with(r#"import db; let c = db.open(); c.transaction("bad_cb", 123);"#, b)).contains("not callable")
+        }
+        let log_nc = st.with_mutex { s => let x = join_csv(s.log); s.log.clear(); x }
+        assert log_nc == "begin:bad_cb,errdefer_cleanup:bad_cb"
+        assert (st.with_mutex { s => s.active_count() }) == 0u64
     }
 }
