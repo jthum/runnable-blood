@@ -2902,3 +2902,87 @@ test "suspension: cumulative active time, limits surviving suspend, GC, native r
         nat_vm.release(nat_handle)?
     }
 }
+
+
+test "suspension: timeout exhausted before vs during Suspend host call" {
+    let st = Shared.new_mutex(SuspendTestState { clock_ns: 1000000000u64 })
+    defer st.release_mutex()
+    provide { ManualClock(st), SuspendTestHost(st) } {
+        // Case A: budget exhausted BEFORE http.get is called -> Timeout before Host.call starts any op
+        let vm = Vm.new(Limits { max_steps: 100000, max_memory_bytes: 1048576, max_call_depth: 64, max_duration_ms: 10 })
+        let p_before = compile_env(r#"
+            import clock;
+            import http;
+            clock.burn(12);
+            return http.get("never_started");
+        "#, [], true)?
+        let ops_before = st.with_mutex { x => x.ops.len() }
+        {
+            let s = vm.enter_scope()
+            defer vm.exit_scope(move s)
+            let b = Bindings.new()
+            b.provide("clock", vm.namespace("clock", ["burn"])?)
+            b.provide("http", vm.namespace("http", ["get"])?)
+            match try vm.start_with(p_before, b) {
+                .Err(.Timeout { limit_ms }) => assert limit_ms == 10u64,
+                _ => assert false,
+            }
+            assert !vm.is_suspended()
+            assert !vm.is_timed_out()
+        }
+        assert (st.with_mutex { x => x.ops.len() }) == ops_before
+
+        // Case B: sync native work INSIDE http.get exhausts budget right before returning Suspend(op_id)
+        // Host still receives RunStatus.Suspended(tok) with tok.op_id, sees vm.is_timed_out() == true,
+        // and can cancel the already-started external op immediately (or resume -> immediate Timeout).
+        st.with_mutex { x => x.sync_work_ns = 12000000u64 } // 12 ms > 10 ms limit
+        let p_during = compile_env(r#"
+            import http;
+            let x = http.get("already_started");
+            return x + "!";
+        "#, [], true)?
+
+        // B1: Host inspects is_timed_out() and cancels immediately using tok.op_id
+        let tok1 = {
+            let s = vm.enter_scope()
+            defer vm.exit_scope(move s)
+            let b = Bindings.new()
+            b.provide("http", vm.namespace("http", ["get"])?)
+            match vm.start_with(p_during, b)? {
+                .Suspended(t) => t,
+                .Completed(_) => { assert false; fail EsError.Runtime { msg: "expected suspend", line: 0u32, func: "test", trace: [] } },
+            }
+        }
+        assert vm.is_suspended()
+        assert vm.is_timed_out()
+        assert take_op_url(st, tok1.op_id) == "already_started"
+        vm.cancel(tok1)?
+        assert !vm.is_suspended()
+        assert !vm.is_timed_out()
+
+        // B2: Even if host ignores is_timed_out() and calls resume(), resume fails immediately with Timeout
+        let tok2 = {
+            let s = vm.enter_scope()
+            defer vm.exit_scope(move s)
+            let b = Bindings.new()
+            b.provide("http", vm.namespace("http", ["get"])?)
+            match vm.start_with(p_during, b)? {
+                .Suspended(t) => t,
+                .Completed(_) => { assert false; fail EsError.Runtime { msg: "expected suspend", line: 0u32, func: "test", trace: [] } },
+            }
+        }
+        assert vm.is_timed_out()
+        let _ = take_op_url(st, tok2.op_id)
+        {
+            let s = vm.enter_scope()
+            defer vm.exit_scope(move s)
+            match try vm.resume(tok2, HostValue.null()) {
+                .Err(.Timeout { limit_ms }) => assert limit_ms == 10u64,
+                _ => assert false,
+            }
+            assert !vm.is_suspended()
+            assert !vm.is_timed_out()
+        }
+        st.with_mutex { x => x.sync_work_ns = 0u64 }
+    }
+}

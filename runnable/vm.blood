@@ -921,6 +921,7 @@ priv fn Vm.intern_host_fn(mut vm: Vm, mod_name: str, move sym: str) -> u32 fails
 // Calls a mounted host function. Arguments stay on the value stack for GC.
 priv fn Vm.call_host(mut vm: Vm, hid: u32, arg_start: u64, argc: u64) -> HostOut needs { std.sys.Clock, Host } fails { EsError } {
     vm.charge_step()?
+    vm.check_deadline()?
     let call = HostCall {
         module: vm.host_fns[hid.to_u64()].mod_name.clone(),
         name: vm.host_fns[hid.to_u64()].fn_name.clone(),
@@ -2658,6 +2659,15 @@ priv fn Vm.current_token(vm: Vm) -> SuspendToken {
 
 pub fn Vm.is_suspended(vm: Vm) -> bool {
     vm.suspended is .Some(_)
+}
+
+/// Returns true if the VM is currently suspended and its cumulative active
+/// `max_duration_ms` budget was already exhausted before suspension completed.
+/// Hosts can inspect this immediately upon receiving `RunStatus.Suspended(tok)`
+/// to cancel the already-started external operation (`tok.op_id`) and call
+/// `vm.cancel(tok)` without waiting for the operation to finish.
+pub fn Vm.is_timed_out(vm: Vm) -> bool {
+    vm.limits.max_duration_ms > 0u64 && vm.suspended is .Some(_) && vm.remaining_ns == 0u64
 }
 
 /// Starts a compiled program in resumable mode with no bindings or dependencies.

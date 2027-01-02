@@ -711,7 +711,19 @@ Measured side-by-side against `main` (`63a4bad`) with identical harnesses, flags
 | `native_call_10k` | 2.97 ms | 3.02 ms (+1.7%) | 1.98 ms | 2.09 ms (+5.6%) |
 | `chain_native_5k` | 2.72 ms | 2.81 ms (+3.3%) | 1.95 ms | 2.06 ms (+5.8%) |
 
+
+### Memory & allocations (Increment 1 standalone, fresh-process `mem_probe`)
+
+- `size_of<Vm>()`: **880 B** (vs 816 B on `main`, +64 B inline).
+- Suspension-specific heap allocations: **0 B** (`PendingSuspend` is inline on `Vm`).
+
+| Scenario | Count | VM-Accounted / VM | Process `VmRSS` Delta | `VmRSS` / VM |
+|---|---:|---:|---:|---:|
+| Empty `Vm.new` | 10,000 | 0 B | 8,700 KiB | **891 B** |
+| Minimal suspended (`http.get`) | 10,000 | **374 B** | **36,528 KiB** (~35.7 MiB) | **3.74 KiB** |
+| Rich suspended (array + obj + closure) | 1,000 | **1,262 B** | 5,160 KiB | **5.28 KiB** |
+
 ### Verification
-- Unit tests: **34/34** workspace suites pass.
+- Unit tests: **35/35** workspace suites pass.
 - Conformance: **34/34** pass.
 - Fuzzer: **20,000** normal + **20,000** `--gc-stress` cases pass (0 slow/failures).
