@@ -1,0 +1,271 @@
+namespace lifecycle_proto
+
+// Shared host log for verifying exact-once on_callback_done and LIFO unwind.
+struct HostLog {
+    next_op: u64 = 1u64,
+    next_cont: u64 = 1u64,
+    pending_conts: Vec<u64> = [],
+    completed_conts: Vec<(u64, u8)> = [], // (cont_id, 0=Ok, 1=AppFail, 2=Terminal, 3=Cancelled)
+    unexpected_double: bool = false,
+}
+
+layer ProtoHost(log: Shared<Mutex<HostLog>>): runnable.Host {
+    fn call(call: runnable.HostCall, mut vm: runnable.Vm) -> runnable.HostStep fails { runnable.EsError } {
+        if call.module == "io" && call.name == "wait" {
+            let op_id = log.with_mutex { l => { let id = l.next_op; l.next_op += 1u64; id } }
+            return runnable.HostStep.Suspend(op_id)
+        }
+        if call.module == "cb" && call.name == "wrap" {
+            let cont_id = log.with_mutex { l => { let id = l.next_cont; l.next_cont += 1u64; l.pending_conts.push(id); id } }
+            errdefer log.with_mutex { l => { if l.pending_conts.len() > 0u64 { let _ = l.pending_conts.pop() catch { std.NotFound => 0u64 } } } }
+            return vm.call_script(call.args[0], [], cont_id)?
+        }
+        runnable.HostStep.Done(runnable.HostValue.num(42.0))
+    }
+    fn on_callback_done(cont_id: u64, outcome: runnable.CallbackOutcome, mut vm: runnable.Vm) -> runnable.HostStep fails { runnable.EsError } {
+        let tag: u8 = match outcome {
+            .Ok(_) => 0u8,
+            .AppFail(_) => 1u8,
+            .Terminal => 2u8,
+            .Cancelled => 3u8,
+        }
+        log.with_mutex { l => {
+            let found = false
+            let keep: Vec<u64> = []
+            for i in 0..l.pending_conts.len() {
+                if l.pending_conts[i] == cont_id && !found { found = true } else { keep.push(l.pending_conts[i]) }
+            }
+            if !found { l.unexpected_double = true }
+            l.pending_conts = move keep
+            l.completed_conts.push((cont_id, tag))
+        } }
+        match outcome {
+            .Ok(v) => runnable.HostStep.Done(v),
+            .AppFail(e) => fail vm.fail_app(e),
+            .Terminal => runnable.HostStep.Done(runnable.HostValue.null()),
+            .Cancelled => runnable.HostStep.Done(runnable.HostValue.null()),
+        }
+    }
+}
+
+struct RefNative { val: runnable.HostValue, owner: u8, kind: u16, id: u64, alive: bool }
+struct RefHandle { handle: runnable.Handle, owner: u8, native_idx: i64, alive: bool }
+
+priv fn xorshift(mut s: u64) -> u64 {
+    s = s ^ (s << 13u64)
+    s = s ^ (s >> 7u64)
+    s = s ^ (s << 17u64)
+    s
+}
+
+test "lifecycle prototype: randomized state-machine sequences match reference model" (seed: u64) {
+    provide { std.sys.Clock.Fixed } {
+    let lim = runnable.Limits { max_steps: 200000, max_memory_bytes: 1048576, max_call_depth: 32, max_duration_ms: 2000 }
+    let vm0 = runnable.Vm.new(lim)
+    let vm1 = runnable.Vm.new(lim)
+    if (seed & 1u64) == 1u64 { vm0.set_gc_stress(true); vm1.set_gc_stress(true) }
+    let log = Shared.new_mutex(HostLog {})
+    defer log.release_mutex()
+    let s0 = vm0.enter_scope()
+    defer vm0.exit_scope(move s0)
+    let s1 = vm1.enter_scope()
+    defer vm1.exit_scope(move s1)
+
+    let prog = runnable.compile_with("cb.wrap(fn () { let x = io.wait() else 99; return x + 1; });", ["io", "cb"])?
+    let io0 = vm0.namespace("io", ["wait"])?
+    let cb0 = vm0.namespace("cb", ["wrap"])?
+    let b0 = runnable.Bindings.new()
+    b0.inject("io", io0)
+    b0.inject("cb", cb0)
+
+    let natives: Vec<RefNative> = []
+    let handles: Vec<RefHandle> = []
+    let stale_tokens: Vec<runnable.SuspendToken> = []
+    let cur_tok: Option<runnable.SuspendToken> = .None
+    let suspended = false
+    let rng = seed + 0x9E3779B97F4A7C15u64
+
+    for step in 0..80 {
+        rng = xorshift(mut rng)
+        let op = rng % 10u64
+        if op == 0u64 {
+            // Mint native resource on vm0 or vm1
+            let on1 = (rng >> 8u64) % 2u64 == 1u64
+            let nid = step + 1u64
+            let nv = if on1 { vm1.native_val(2u16, nid)? } else { vm0.native_val(1u16, nid)? }
+            natives.push(RefNative { val: nv, owner: if on1 { 1u8 } else { 0u8 }, kind: if on1 { 2u16 } else { 1u16 }, id: nid, alive: true })
+        } else if op == 1u64 && natives.len() > 0u64 {
+            // Revoke a native resource (idempotency check)
+            let idx = (rng >> 8u64) % natives.len()
+            let n = natives[idx]
+            let got = if n.owner == 0u8 { vm0.native_revoke(n.val)? } else { vm1.native_revoke(n.val)? }
+            assert got == n.alive
+            natives[idx].alive = false
+        } else if op == 2u64 && natives.len() > 0u64 {
+            // Cross-VM native_info must ALWAYS fail
+            let idx = (rng >> 8u64) % natives.len()
+            let n = natives[idx]
+            let res = if n.owner == 0u8 { try vm1.native_info(n.val) } else { try vm0.native_info(n.val) }
+            assert res.is_err()
+        } else if op == 3u64 && natives.len() > 0u64 {
+            // Retain native resource if alive, else expect error
+            let idx = (rng >> 8u64) % natives.len()
+            let n = natives[idx]
+            let res = if n.owner == 0u8 { try vm0.retain(n.val) } else { try vm1.retain(n.val) }
+            assert res.is_ok() == n.alive
+            if res is .Ok(h) { handles.push(RefHandle { handle: h, owner: n.owner, native_idx: idx.to_i64(), alive: true }) }
+        } else if op == 4u64 && handles.len() > 0u64 {
+            // vm.get(h): succeeds iff handle alive AND backing native alive
+            let idx = (rng >> 8u64) % handles.len()
+            let h = handles[idx]
+            let native_ok = if h.native_idx >= 0i64 { natives[h.native_idx.to_u64()].alive } else { true }
+            let res = if h.owner == 0u8 { try vm0.get(h.handle) } else { try vm1.get(h.handle) }
+            assert res.is_ok() == (h.alive && native_ok)
+        } else if op == 5u64 && handles.len() > 0u64 {
+            // vm.release(h): succeeds iff handle alive (even if backing native was revoked!)
+            let idx = (rng >> 8u64) % handles.len()
+            let h = handles[idx]
+            let res = if h.owner == 0u8 { try vm0.release(h.handle) } else { try vm1.release(h.handle) }
+            assert res.is_ok() == h.alive
+            handles[idx].alive = false
+        } else if op == 6u64 {
+            // Start suspended execution on vm0
+            let res = provide { ProtoHost(log) } { try vm0.start_with(prog, b0) }
+            assert res.is_ok() == !suspended
+            if res is .Ok(.Suspended(tok)) {
+                cur_tok = .Some(tok)
+                suspended = true
+            }
+        } else if op == 7u64 && suspended {
+            // Resume (ok or fail) or Cancel on vm0
+            let .Some(tok) = cur_tok else { assert false; break }
+            let mode = (rng >> 8u64) % 3u64
+            if mode == 0u64 {
+                let st = provide { ProtoHost(log) } { vm0.resume(tok, runnable.HostValue.num(10.0))? }
+                assert st is .Completed(_)
+            } else if mode == 1u64 {
+                let st = provide { ProtoHost(log) } { vm0.resume_fail(tok, vm0.str_val("boom")?)? }
+                assert st is .Completed(_)
+            } else {
+                provide { ProtoHost(log) } { vm0.cancel(tok)? }
+            }
+            stale_tokens.push(tok)
+            cur_tok = .None
+            suspended = false
+            assert !vm0.is_suspended()
+            // All native continuations must have completed exactly once
+            let pending_left = log.with_mutex { l => l.pending_conts.len() }
+            assert pending_left == 0u64
+        } else if op == 8u64 && stale_tokens.len() > 0u64 {
+            // Reusing a stale token on vm0 or vm1 must ALWAYS fail without disturbing live suspension
+            let idx = (rng >> 8u64) % stale_tokens.len()
+            let tok = stale_tokens[idx]
+            let r0 = provide { ProtoHost(log) } { try vm0.resume(tok, runnable.HostValue.num(1.0)) }
+            let r1 = provide { ProtoHost(log) } { try vm1.cancel(tok) }
+            assert r0.is_err()
+            assert r1.is_err()
+            assert vm0.is_suspended() == suspended
+        } else {
+            // Explicit GC at any point (including during suspension)
+            vm0.gc()
+            vm1.gc()
+            assert vm0.is_suspended() == suspended
+        }
+    }
+    if suspended {
+        if cur_tok is .Some(tok) { provide { ProtoHost(log) } { vm0.cancel(tok)? } }
+    }
+    let (pending, double) = log.with_mutex { l => (l.pending_conts.len(), l.unexpected_double) }
+    assert pending == 0u64
+    assert !double
+    }
+}
+
+test "differential prototype: normal vs gc_stress, eval vs run, fresh vs reused VM" {
+    provide { std.sys.Clock.Fixed } {
+    let scripts = [
+        "let xs = [5, 2, 9, 1, 5]; xs.sort().map(this * 2).filter(this > 4).join(\",\");",
+        "fn fact(n) => n <= 1 ? 1 : n * fact(n - 1); fact(10);",
+        "let o = { a: 1, b: [2, 3] }; JSON.stringify({ ...o, c: o?.missing ?? 99 });",
+        "fn bad(x) { if (x < 0) { fail \"neg\"; } return x * 3; } [bad(2) else 0, bad(-1) else (e) { return e; }].join(\":\");",
+    ]
+    let lim = runnable.Limits { max_steps: 200000, max_memory_bytes: 1048576, max_call_depth: 32, max_duration_ms: 2000 }
+    let vm_reuse = runnable.Vm.new(lim)
+    let s_reuse = vm_reuse.enter_scope()
+    defer vm_reuse.exit_scope(move s_reuse)
+    for i in 0..scripts.len() {
+        let src = scripts[i]
+        let prog = runnable.compile(src)?
+        // 1. Fresh VM, normal GC, eval
+        let vm_a = runnable.Vm.new(lim)
+        let out_a = { let sa = vm_a.enter_scope(); defer vm_a.exit_scope(move sa); vm_a.to_str(provide { runnable.Host.Strict } { vm_a.eval(src)? }) }
+        // 2. Fresh VM, gc_stress, compiled run
+        let vm_b = runnable.Vm.new(lim)
+        vm_b.set_gc_stress(true)
+        let out_b = { let sb = vm_b.enter_scope(); defer vm_b.exit_scope(move sb); vm_b.to_str(provide { runnable.Host.Strict } { vm_b.run(prog)? }) }
+        // 3. Reused VM, compiled run
+        let out_c = vm_reuse.to_str(provide { runnable.Host.Strict } { vm_reuse.run(prog)? })
+        assert out_a == out_b
+        assert out_a == out_c
+    }
+    }
+}
+
+test "probe finding 1: poisoning a suspended VM strands native_conts" {
+    provide { std.sys.Clock.Fixed } {
+        let log = Shared.new_mutex(HostLog {})
+        defer log.release_mutex()
+        let lim = runnable.Limits { max_steps: 200000, max_memory_bytes: 1048576, max_call_depth: 32, max_duration_ms: 2000 }
+        let vm = runnable.Vm.new(lim)
+        let other = runnable.Vm.new(lim)
+        let s_outer = vm.enter_scope()
+        defer vm.exit_scope(move s_outer)
+        let prog = runnable.compile_with("cb.wrap(fn () => io.wait());", ["io", "cb"])?
+        let io_ns = vm.namespace("io", ["wait"])?
+        let cb_ns = vm.namespace("cb", ["wrap"])?
+        let b = runnable.Bindings.new()
+        b.inject("io", io_ns)
+        b.inject("cb", cb_ns)
+        let st = provide { ProtoHost(log) } { vm.start_with(prog, b)? }
+        let .Suspended(tok) = st else { assert false; return }
+        // Poison vm by closing a scope from 'other' onto 'vm'
+        let wrong_s = other.enter_scope()
+        vm.exit_scope(move wrong_s)
+        // Now vm is poisoned AND still suspended with 1 pending native_cont!
+        let still_susp = vm.is_suspended()
+        let cancel_res = provide { ProtoHost(log) } { try vm.cancel(tok) }
+        let pending_left = log.with_mutex { l => l.pending_conts.len() }
+        // Confirming the bug: still_susp == true, cancel_res.is_err() == true, pending_left == 1!
+        assert still_susp
+        assert cancel_res.is_err()
+        assert pending_left == 1u64
+    }
+}
+
+test "probe finding 3: resume with foreign HostValue abandons suspended VM" {
+    provide { std.sys.Clock.Fixed } {
+        let log = Shared.new_mutex(HostLog {})
+        defer log.release_mutex()
+        let lim = runnable.Limits { max_steps: 200000, max_memory_bytes: 1048576, max_call_depth: 32, max_duration_ms: 2000 }
+        let vm = runnable.Vm.new(lim)
+        let other = runnable.Vm.new(lim)
+        let s0 = vm.enter_scope()
+        defer vm.exit_scope(move s0)
+        let s1 = other.enter_scope()
+        defer other.exit_scope(move s1)
+        let foreign_str = other.str_val("from_other")?
+        let prog = runnable.compile_with("cb.wrap(fn () => io.wait());", ["io", "cb"])?
+        let io_ns = vm.namespace("io", ["wait"])?
+        let cb_ns = vm.namespace("cb", ["wrap"])?
+        let b = runnable.Bindings.new()
+        b.inject("io", io_ns)
+        b.inject("cb", cb_ns)
+        let .Suspended(tok) = provide { ProtoHost(log) } { vm.start_with(prog, b)? } else { assert false; return }
+        let r = provide { ProtoHost(log) } { try vm.resume(tok, foreign_str) }
+        assert r.is_err()
+        // Notice: vm is NO LONGER suspended (it was abandoned with Terminal!), unlike stale token which preserves suspension!
+        assert !vm.is_suspended()
+        let tags = log.with_mutex { l => l.completed_conts.clone() }
+        assert tags.len() == 1u64 && tags[0].1 == 2u8 // Terminal
+    }
+}

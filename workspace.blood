@@ -1,3 +1,3 @@
 Workspace {
-    members: ["runnable", "cli", "examples/*", "benches", "fuzz", "conformance_runner"]
+    members: ["runnable", "cli", "examples/*", "benches", "fuzz", "conformance_runner", "verification/*"]
 }
